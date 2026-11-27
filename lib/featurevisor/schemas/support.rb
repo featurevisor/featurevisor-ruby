@@ -227,13 +227,13 @@ module Featurevisor
       end
     end
 
-    # Schema patterns, written for JavaScript's RegExp without flags, compiled to
-    # mean the same in Ruby's Onigmo. Without the rewrites, Onigmo's ^ and $ match
-    # at every line, its . takes \r, its \s misses NBSP and the BOM, \h is a hex
-    # digit, and && inside a class intersects.
-    #
-    # One difference stays: JavaScript without flags reads a string in UTF-16
-    # units, so ^.$ refuses an emoji there and accepts it here.
+    # Schema patterns, written for JavaScript's RegExp with the u flag, compiled to
+    # mean the same in Ruby's Onigmo. Both read code points, so ^.$ takes an emoji
+    # in each. Without the rewrites, Onigmo's ^ and $ match at every line, its .
+    # takes \r, its \s misses NBSP and the BOM, \h is a hex digit, and && inside a
+    # class intersects. What the u flag rejects, such as an escaped letter without
+    # a meaning or a lone brace, does not compile here either, so it fails every
+    # value as it does in JavaScript.
     module Patterns
       SPACES = "\\t\\n\\x0B\\f\\r \\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000\\uFEFF"
       NOT_SPACES = "\\x00-\\x08\\x0E-\\x1F\\x21-\\x7F\\u0080-\\u009F\\u00A1-\\u167F\\u1681-\\u1FFF\\u200B-\\u2027\\u202A-\\u202E" \
@@ -251,7 +251,8 @@ module Featurevisor
         cached = @mutex.synchronize { @cache[source] }
         if cached.nil?
           cached = begin
-            Regexp.new(translate(source))
+            translated = translate(source)
+            translated ? Regexp.new(translated) : FAILED
           rescue RegexpError, ArgumentError
             FAILED
           end
@@ -272,16 +273,40 @@ module Featurevisor
         index < source.length && source[index] == "}" ? index : nil
       end
 
-      # JavaScript's pattern in Onigmo's syntax.
+      # Characters the u flag lets an escape name as themselves, besides - in a class.
+      SYNTAX = "^$\\.*+?()[]{}|/"
+
+      # JavaScript's pattern in Onigmo's syntax, or nil for one the u flag rejects.
       def translate(source)
         out = +""
         in_class = false
+        # The class's last item, which a dash can make the low end of a range, and whether one waits for its high end.
+        last_atom = nil
+        range_pending = false
+        # Notes an item of a class, refusing a range bounded by a class such as \d, as u does.
+        class_item = lambda do |atom|
+          next true unless in_class
+
+          if range_pending
+            next false if atom == :class_escape || last_atom == :class_escape
+
+            last_atom = nil
+            range_pending = false
+          else
+            last_atom = atom
+          end
+          true
+        end
         index = 0
         while index < source.length
           current = source[index]
-          if current == "\\" && index + 1 < source.length
+          if current == "\\"
+            return nil if index + 1 >= source.length
+
             code = source[index + 1]
             index += 2
+            return nil unless class_item.call("dDwWsS".include?(code) ? :class_escape : :character)
+
             out << case code
                    when "d" then in_class ? "0-9" : "[0-9]"
                    when "D" then in_class ? NOT_DIGITS : "[^0-9]"
@@ -291,36 +316,49 @@ module Featurevisor
                    when "S" then in_class ? NOT_SPACES : "[^#{SPACES}]"
                    when "v" then "\\x0B"
                    when "b" then in_class ? "\\x08" : "\\b"
-                   when "B" then in_class ? "B" : "\\B"
+                   when "B"
+                     return nil if in_class
+
+                     "\\B"
                    when "n", "r", "t", "f" then "\\#{code}"
                    when "u"
                      hexadecimal = source[index, 4]
                      if hexadecimal&.match?(/\A\h{4}\z/)
                        index += 4
                        "\\u#{hexadecimal}"
+                     elsif source[index] == "{" && (finish = source.index("}", index)) &&
+                           source[(index + 1)...finish].match?(/\A\h+\z/) &&
+                           source[(index + 1)...finish].hex <= 0x10FFFF
+                       digits = source[(index + 1)...finish]
+                       index = finish + 1
+                       "\\u{#{digits}}"
                      else
-                       "u"
+                       return nil
                      end
                    when "x"
                      hexadecimal = source[index, 2]
-                     if hexadecimal&.match?(/\A\h{2}\z/)
-                       index += 2
-                       "\\x#{hexadecimal}"
-                     else
-                       "x"
-                     end
+                     return nil unless hexadecimal&.match?(/\A\h{2}\z/)
+
+                     index += 2
+                     "\\x#{hexadecimal}"
                    when "c"
                      letter = source[index]
-                     if letter&.match?(/\A[A-Za-z]\z/)
-                       index += 1
-                       format("\\x%02X", letter.ord % 32)
-                     else
-                       "\\\\c"
-                     end
-                   when "0" then "\\x00"
-                   when /\A[0-9]\z/ then "\\#{code}"
-                   when /\A\p{L}\z/ then code
-                   else Regexp.escape(code)
+                     return nil unless letter&.match?(/\A[A-Za-z]\z/)
+
+                     index += 1
+                     format("\\x%02X", letter.ord % 32)
+                   when "0"
+                     return nil if source[index]&.match?(/[0-9]/)
+
+                     "\\x00"
+                   when /\A[1-9]\z/
+                     # A back reference, which lint refuses in delivered schemas.
+                     "\\#{code}"
+                   else
+                     # The u flag rejects an escape without a meaning, such as \a or \- outside a class.
+                     return nil unless SYNTAX.include?(code) || (in_class && code == "-")
+
+                     Regexp.escape(code).then { |escaped| escaped == code ? "\\#{code}" : escaped }
                    end
             next
           end
@@ -328,7 +366,15 @@ module Featurevisor
             if current == "]"
               in_class = false
               out << "]"
-            elsif current == "[" || current == "&"
+              index += 1
+              next
+            end
+            if current == "-" && last_atom && !range_pending && index + 1 < source.length && source[index + 1] != "]"
+              range_pending = true
+            elsif !class_item.call(:character)
+              return nil
+            end
+            if current == "[" || current == "&"
               # Onigmo nests classes on [ and intersects them on &&, where JavaScript reads the characters.
               out << "\\" << current
             else
@@ -351,6 +397,8 @@ module Featurevisor
               next
             end
             in_class = true
+            last_atom = nil
+            range_pending = false
             out << "["
             if source[index + 1] == "^"
               out << "^"
@@ -361,13 +409,11 @@ module Featurevisor
           when "." then out << "[^\\n\\r\\u2028\\u2029]"
           when "{"
             finish = quantifier_end(source, index)
-            if finish
-              out << source[index..finish]
-              index = finish
-            else
-              out << "\\{"
-            end
-          when "}" then out << "\\}"
+            return nil unless finish
+
+            out << source[index..finish]
+            index = finish
+          when "}", "]" then return nil
           else out << current
           end
           index += 1

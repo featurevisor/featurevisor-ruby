@@ -33,7 +33,9 @@ module Featurevisor
       MAX_REFERENCE_DEPTH = 128
 
       # Issues after which an object's issues could not trust the values they compare.
-      SHAPE_CODES = %w[type required enum const additionalProperties oneOf schemaNotFound].freeze
+      # Issues after which an object's issues could not trust the values they compare, format among them,
+      # since the operators that read timestamps and versions cannot compare a value that is neither.
+      SHAPE_CODES = %w[type required enum const additionalProperties oneOf schemaNotFound format].freeze
       TYPES = %w[string integer number boolean array object].freeze
       NOTHING = ->(_value, _run, _at) {}
 
@@ -252,7 +254,9 @@ module Featurevisor
         required = node[:required].is_a?(Array) ? node[:required].grep(String) : []
         has_additional = node.key?(:additionalProperties)
         additional = node[:additionalProperties]
-        compiled_additional = has_additional && additional != true ? compile_node(additional, resolver) : nil
+        compiled_additional = additional.is_a?(Hash) ? compile_node(additional, resolver) : nil
+        # Anything but true or a schema, false included, takes no key beyond properties.
+        closed = has_additional && additional != true && compiled_additional.nil?
         lambda do |value, run, at|
           if properties
             required.each do |key|
@@ -271,7 +275,7 @@ module Featurevisor
               next
             elsif compiled_additional
               compiled_additional.call(child, run, Position.new(at.path + [key], lookup(at.lookup.mpath + ["*"], at.lookup.scopes)))
-            elsif properties
+            elsif properties || closed
               # An extra key has no field of its own, so the object that rejects it words its issue, without a title.
               report(run, at, "additionalProperties", { key: key }, at.path + [key], lookup(at.lookup.mpath, at.lookup.scopes))
             elsif !Values.primitive?(child)

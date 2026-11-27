@@ -36,8 +36,11 @@ RSpec.describe "Featurevisor::Schemas validation conformance" do
     it test_case["name"] do
       datafile = { schemaVersion: "4", revision: "1", segments: test_case["segments"] || {}, features: {}, variables: {},
                    schemas: test_case["schemas"] }
+      diagnostics = []
+      # Errors reach on_diagnostic only at their own level or below.
       f = Featurevisor.create_featurevisor(datafile: JSON.generate(datafile),
-                                           context: (test_case["context"] || {}).transform_keys(&:to_sym), log_level: "fatal")
+                                           context: (test_case["context"] || {}).transform_keys(&:to_sym), log_level: "error",
+                                           on_diagnostic: ->(diagnostic) { diagnostics << diagnostic[:code] })
       schemas = Featurevisor::Schemas.create(f)
       expected = test_case["issues"].map { |issue| canonical(issue.slice("code", "path", "params", "mutation")) }.sort
       # Twice, so a compiled schema answers as a fresh one does.
@@ -45,19 +48,25 @@ RSpec.describe "Featurevisor::Schemas validation conformance" do
         actual = schemas.validate(test_case["schema"], test_case["value"]).issues.map { |issue| portable(issue) }.sort
         expect(actual).to eq(expected)
       end
+      # The error diagnostics the case reports, each once, when it gives them.
+      expect(diagnostics.sort).to eq(test_case["diagnostics"].sort) if test_case.key?("diagnostics")
     end
   end
 end
 
-# A datafile the CLI built, with conditions as JSON text, against what the
-# JavaScript package answers for it, messages included. Regenerate
-# built-datafile-expected.json with the JavaScript package when the datafile changes.
+# conformance/schemas-datafile.json: a datafile the CLI built, with conditions
+# as JSON text, against what the JavaScript package answers for it, messages
+# and handle members included.
 RSpec.describe "Featurevisor::Schemas on a built datafile" do
   include SchemasSpecHelpers
 
-  directory = File.expand_path("fixtures/schemas", __dir__)
-  datafile = File.read(File.join(directory, "built-datafile.json"), encoding: "UTF-8")
-  expected = JSON.parse(File.read(File.join(directory, "built-datafile-expected.json"), encoding: "UTF-8"))
+  expected = JSON.parse(File.read(File.expand_path("../conformance/schemas-datafile.json", __dir__), encoding: "UTF-8"))
+  datafile = JSON.generate(expected["datafile"])
+
+  it "is the version this runner knows" do
+    expect(expected["kind"]).to eq("featurevisor.schemas-datafile")
+    expect(expected["schemaVersion"]).to eq(1)
+  end
 
   def schemas_for(datafile, context = {})
     Featurevisor::Schemas.create(Featurevisor.create_featurevisor(datafile: datafile, context: context.transform_keys(&:to_sym), log_level: "fatal"))

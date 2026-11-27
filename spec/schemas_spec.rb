@@ -120,18 +120,20 @@ RSpec.describe Featurevisor::Schemas do
     # A whitespace class takes JavaScript's whitespace, such as a no break space and the BOM.
     expect(schemas.valid?("spaced", "a b")).to be(true)
     expect(schemas.valid?("spaced", "a﻿b")).to be(true)
-    # A brace that starts no quantifier is a brace.
-    expect(schemas.valid?("braces", "a{")).to be(true)
+    # A brace that starts no quantifier does not compile with the u flag, so it fails every value, as in JavaScript.
+    expect(schemas.valid?("braces", "a{")).to be(false)
+    # The u flag reads code points, so a dot takes an emoji whole.
+    expect(schemas.valid?("dots", "a\u{1F600}b")).to be(true)
     # A dot refuses a carriage return, as JavaScript's does.
     expect(schemas.valid?("dots", "a\u0085b")).to be(true)
     expect(schemas.valid?("dots", "a\rb")).to be(false)
-    # An escape JavaScript does not know is the letter, not Onigmo's hex digit.
-    expect(schemas.valid?("hexless", "h")).to be(true)
+    # An escape without a meaning, such as \h, which is Onigmo's hex digit, does not compile with the u flag.
+    expect(schemas.valid?("hexless", "h")).to be(false)
     expect(schemas.valid?("hexless", "a")).to be(false)
     # A pattern Ruby cannot compile fails every value, and says so once.
     expect(schemas.validate("broken", "a").issues.map(&:code)).to eq(["pattern"])
     schemas.validate("broken", "b")
-    expect(diagnostics.count("schema_pattern_unsupported")).to eq(1)
+    expect(diagnostics.count("schema_pattern_unsupported")).to eq(3)
   end
 
   it "reports a missing schema or field as an issue, once" do

@@ -1025,6 +1025,10 @@ Checks run in order, after the rules. A lookup that finds nothing reports `enum`
 
 Handles are safe to share between threads. `close` on the instance stops its subscriptions and removes its module from the Featurevisor instance.
 
+### Patterns
+
+Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `^` and `$` are the start and end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with one `schema_pattern_unsupported` diagnostic. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and so does a schema that follows references more than 128 deep without reading deeper into the value, with `schema_reference_depth`.
+
 ## CLI usage
 
 After adding the gem to your Gemfile as shown in [Installation](#installation), install it with:
