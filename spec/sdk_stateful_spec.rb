@@ -7,6 +7,8 @@ RSpec.describe "Featurevisor stateful conformance" do
   def normalize_events(events)
     events.map do |event|
       details = event[:details].dup
+      # sections in datafile_set is not yet part of the portable fixtures, as in JavaScript.
+      details.delete(:sections)
       %i[features variables].each do |key|
         details[key] = details[key].map(&:to_s).sort if details.key?(key)
       end

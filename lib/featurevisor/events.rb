@@ -128,5 +128,27 @@ module Featurevisor
       }
     end
 
+
+    # The changed entries of every section in either datafile, by hash: added,
+    # changed or, on replace, removed. The first datafile reports every entry.
+    def self.get_changed_sections(previous_reader, new_reader)
+      names = (previous_reader.sections.select { |_, value| value.is_a?(Hash) }.keys +
+               new_reader.sections.select { |_, value| value.is_a?(Hash) }.keys).uniq
+      names.each_with_object({}) do |name, sections|
+        before = previous_reader.get_section(name) || {}
+        after = new_reader.get_section(name) || {}
+        sections[name.to_s] = if before.empty?
+                                after.keys.map(&:to_s)
+                              else
+                                changed = before.keys.select do |key|
+                                  entry = before[key]
+                                  next_entry = after[key]
+                                  !after.key?(key) || !entry.is_a?(Hash) || !next_entry.is_a?(Hash) ||
+                                    entry[:hash].to_s.empty? || next_entry[:hash].to_s.empty? || entry[:hash] != next_entry[:hash]
+                                end
+                                (changed + (after.keys - before.keys)).map(&:to_s)
+                              end
+      end
+    end
   end
 end

@@ -134,6 +134,7 @@ module Featurevisor
           )
           new_datafile.retain_normalized(@datafile, parsed_datafile) unless replace
           event = Featurevisor::Events.get_params_for_datafile_set_event(@datafile, new_datafile, replace, parsed_datafile)
+          event[:sections] = Featurevisor::Events.get_changed_sections(@datafile, new_datafile)
           @datafile = new_datafile
           @evaluation_generation += 1
           event
@@ -863,7 +864,16 @@ module Featurevisor
           **(previous[:variables] || {}),
           **(incoming[:variables] || {})
         }
-      }.compact
+      }.compact.tap do |merged|
+        # Sections merge by entry, as segments do. A top level value that is not an object is replaced whole.
+        [previous, incoming].each do |source|
+          source.each do |key, value|
+            next if InstanceEvaluationDataProvider::DATAFILE_KEYS.include?(key)
+            current = merged[key]
+            merged[key] = source.equal?(incoming) && value.is_a?(Hash) && current.is_a?(Hash) ? current.merge(value) : value
+          end
+        end
+      end
     end
 
     def create_module_api(mod)
@@ -882,7 +892,17 @@ module Featurevisor
           @module_diagnostic_subscriptions << subscription
           -> { @module_diagnostic_subscriptions.reject! { |item| item[:id] == subscription[:id] } }
         end,
-        report_diagnostic: ->(diagnostic) { report_diagnostic(diagnostic, mod) }
+        report_diagnostic: ->(diagnostic) { report_diagnostic(diagnostic, mod) },
+        # An entry of a datafile section, such as ("schemas", "signUp"), as stored with symbol keys, so treat it as read only.
+        get_entry: ->(section, key) { @datafile.get_section(section)&.[](key.to_sym) },
+        # The keys of a datafile section's entries, or an empty list for a missing section.
+        get_entry_keys: ->(section) { (@datafile.get_section(section) || {}).keys.map(&:to_s) },
+        # Answers a package's conditions with the instance's engine. Readers answer
+        # leaves only the package knows, such as input, returning
+        # Featurevisor::Conditions.missing_value for no value.
+        match_conditions: lambda do |conditions, context = {}, options = {}|
+          PackageConditions.match(instance, conditions, context, options, mod)
+        end
       }
     end
 

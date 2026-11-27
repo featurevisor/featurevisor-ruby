@@ -16,9 +16,27 @@ require_relative "featurevisor/evaluate"
 require_relative "featurevisor/instance"
 require_relative "featurevisor/child_instance"
 require_relative "featurevisor/events"
+require_relative "featurevisor/package_conditions"
 
 module Featurevisor
   class Error < StandardError; end
+
+  # Applies compiled operations, such as a schema mutation's, to a copy of a
+  # value, which is left unchanged. Raises ArgumentError for an operation the
+  # interpreter refuses.
+  def self.apply_variable_operations(value, operations)
+    Mutations.apply(value, operations)
+  end
+
+  # Whether the version operators can compare a value, as a schema's format "semver" asks.
+  def self.valid_version?(version)
+    return false unless version.is_a?(String) && !version.include?("\n")
+
+    compare_versions(version, version)
+    true
+  rescue StandardError
+    false
+  end
 
   private_constant :InstanceEvaluationDataProvider
   private_constant :DiagnosticReporter

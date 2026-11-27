@@ -49,13 +49,13 @@ RSpec.describe "set_datafile acceptance result" do
         expect(events).to eq([{
           revision: "2", previousRevision: "1", revisionChanged: true,
           features: replace ? [:original, :next] : [:next],
-          variables: replace ? [:original, :next] : [:next], replaced: replace
+          variables: replace ? [:original, :next] : [:next], replaced: replace, sections: {}
         }])
         expect(sdk.set_datafile(input, replace)).to be(true)
         expect(events.length).to eq(2)
         expect(events.last).to eq({
           revision: "2", previousRevision: "2", revisionChanged: false,
-          features: [], variables: [], replaced: replace
+          features: [], variables: [], replaced: replace, sections: {}
         })
       ensure
         child&.close

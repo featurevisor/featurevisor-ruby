@@ -46,6 +46,10 @@ Use the Featurevisor Ruby SDK to evaluate flags, variations and variables in Rub
 - [Child instance](#child-instance)
 - [Close](#close)
 - [OpenFeature](#openfeature)
+- [Schemas](#schemas)
+  - [Handles](#handles)
+  - [Messages](#messages)
+  - [Checks in code](#checks-in-code)
 - [CLI usage](#cli-usage)
   - [Test](#test)
   - [Test against local monorepo's example-1](#test-against-local-monorepos-example-1)
@@ -820,6 +824,8 @@ remove_module.call
 f.remove_module('my-custom-module')
 ```
 
+The API `setup` receives also reads a datafile's sections, the top level keys besides Featurevisor's own whose values are objects, such as `schemas`. `get_entry` returns an entry as stored, with symbol keys, so treat it as read only, and `get_entry_keys` lists a section's keys. `match_conditions` answers a package's own conditions with the instance's engine, segments and feature leaves included, and `readers` answer leaves only the package knows, such as `input`, returning `Featurevisor::Conditions.missing_value` for no value. Feature and variable leaves reach modules as dependencies, with `dependency_of` naming the package's entry by `type` and `key`. This is how [schemas](#schemas) read their schemas.
+
 ## Child instance
 
 A child snapshots the parent keys that exist when it is spawned. Child values win for those keys. Parent keys introduced later are still inherited. Calling `close` removes both child-owned listeners and subscriptions delegated to the parent.
@@ -941,6 +947,83 @@ An invalid initial datafile in an owned instance fails `set_provider_and_wait` w
 Root `conditions_unmet` outcomes map to OpenFeature `DISABLED`. Composed values and matched overrides map to `TARGETING_MATCH`. The provider does not decode composed JSON values again.
 
 See the [OpenFeature provider guide](https://featurevisor.com/docs/sdks/openfeature/) for resolution reasons, errors, metadata, tracking, lifecycle, and providers for other languages.
+
+## Schemas
+
+Schemas validate data against the [schemas](https://featurevisor.com/docs/schemas/) a datafile carries, such as a sign up form's params, with the same rules, messages and conditions as `@featurevisor/schemas` in JavaScript. They are a separate gem, with the same version as the SDK:
+
+```ruby
+gem "featurevisor-schemas"
+```
+
+Create one instance per Featurevisor instance, and validate by a schema's key:
+
+```ruby
+require "featurevisor-schemas"
+
+schemas = Featurevisor::Schemas.create(f)
+
+result = schemas.validate("signUp", params)
+
+unless result.valid?
+  result.issues.each { |issue| puts "#{issue.field}: #{issue.message}" }
+end
+```
+
+A value can be hashes with string or symbol keys, arrays and primitives, or a Struct. `parse` returns the value when it passes and raises `Featurevisor::Schemas::ValidationError` with the issues when it does not. `flatten` on a result or an error groups the messages by field name, such as `displayName` or `items.0.name`, for an error response.
+
+Every call reads the current datafile, so a new datafile takes effect at the next validation. `validate(key, value, context: { country: "nl" })` merges a context over the instance's, for rules that change by segment.
+
+### Handles
+
+`schemas["signUp"]` returns a schema's handle, and `at` a field's, such as `address.city` or `items[].name`. A handle describes what its rules imply for rendering a form:
+
+```ruby
+sign_up = schemas["signUp"]
+
+sign_up.field_keys                     # ["accountType", "displayName", "taxId"], in the schema's order
+sign_up.at("displayName").constraints  # required, min_length and max_length
+sign_up.at("accountType").options      # personal and business, with their titles
+sign_up.at("accountType").kind         # "select"
+```
+
+`constraints.attributes` gives them as HTML attributes, such as `required` and `maxlength`, for a view. `with_input(values)` returns the same handle for the values a form has so far, so its members describe the rules every matching mutation sets, such as a VAT number that becomes required for a business account.
+
+### Messages
+
+Issues are worded by the form's messages, then the schema's, then the application's, then a default in English:
+
+```ruby
+schemas = Featurevisor::Schemas.create(
+  f,
+  messages: { required: "{title} is required" },
+  translate: ->(issue, info) { I18n.t("schemas.#{issue.code}", **issue.params, default: nil) }
+)
+```
+
+A message can also be a lambda of the params and the info. A translator returning `nil` keeps the chosen message.
+
+### Checks in code
+
+Refinements check what rules cannot express, and option sources check a value against choices from the application. Both run after the rules, only where the rules found nothing:
+
+```ruby
+sign_up = schemas.get(
+  "signUp",
+  refine: [
+    Featurevisor::Schemas::Refinement.new(key: "usernameFree", path: "username",
+                                          check: ->(value, info) { !User.exists?(username: value) })
+  ],
+  option_sources: [
+    Featurevisor::Schemas::OptionSource.new(key: "cities", path: "city",
+                                            lookup: ->(value, info) { City.find_by(slug: value)&.then { |city| { title: city.name } } })
+  ]
+)
+```
+
+Checks run in order, after the rules. A lookup that finds nothing reports `enum`, and a check that raises reports `refineError`. `search(query)` on the field's handle returns the source's suggestions.
+
+Handles are safe to share between threads. `close` on the instance stops its subscriptions and removes its module from the Featurevisor instance.
 
 ## CLI usage
 

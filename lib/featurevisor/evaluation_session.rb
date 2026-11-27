@@ -121,6 +121,8 @@ module Featurevisor
       identity[:type] = options[:type] unless options[:type].nil?
       identity[:feature_key] = options[:feature_key] unless options[:feature_key].nil?
       identity[:variable_key] = options[:variable_key] unless options[:variable_key].nil?
+      # A package's entry, such as a schema, whose conditions read features and variables.
+      identity[:key] = options[:__featurevisor_entry_key] unless options[:__featurevisor_entry_key].nil?
       identity
     end
 

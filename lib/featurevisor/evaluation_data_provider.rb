@@ -12,6 +12,9 @@ module Featurevisor
     # @param options [Hash] Options hash containing datafile and diagnostics
     # @option options [Hash] :datafile Datafile content
     # @option options [DiagnosticReporter] :diagnostics Diagnostic reporter
+    # The datafile's own keys. Every other top level key is a section or carried as it is.
+    DATAFILE_KEYS = %i[schemaVersion revision featurevisorVersion segments features variables].freeze
+
     def initialize(options)
       datafile = options[:datafile]
       @diagnostics = options[:diagnostics]
@@ -22,6 +25,8 @@ module Featurevisor
       @segments = (datafile[:segments] || {}).transform_keys(&:to_sym)
       @features = (datafile[:features] || {}).transform_keys(&:to_sym)
       @variables = (datafile[:variables] || {}).transform_keys(&:to_sym)
+      # Every other top level key, such as a schemas section, kept as the datafile has it.
+      @sections = datafile.reject { |key, _| DATAFILE_KEYS.include?(key) }
       @normalized = { feature: {}, segment: {}, variable: {} }
       @normalization_slots = { feature: {}, segment: {}, variable: {} }
       @normalization_mutex = Mutex.new
@@ -52,7 +57,15 @@ module Featurevisor
         segments: @segments,
         features: @features,
         variables: @variables
-      }.compact
+      }.compact.merge(@sections)
+    end
+
+    attr_reader :sections
+
+    # A section by name, such as "schemas": a top level key besides the SDK's own whose value is an object.
+    def get_section(name)
+      section = @sections[name.to_sym]
+      section.is_a?(Hash) ? section : nil
     end
 
     # Get a segment by key

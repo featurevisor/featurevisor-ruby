@@ -1,0 +1,203 @@
+# frozen_string_literal: true
+
+require "json"
+
+module Featurevisor
+  module Schemas
+    # What a Schemas instance reads through its Featurevisor instance: the module
+    # API, and schemas compiled by the entry the datafile holds, so a datafile that
+    # changes one compiles it again and references resolve at call time.
+    class Store
+      SECTION = "schemas"
+      NAME = "@featurevisor/schemas"
+      # The object ids of Featurevisor instances whose schemas module holds the
+      # package's name, which only one module on an instance can. Ids, not
+      # instances, so an instance nobody closes is still collected.
+      NAMED = {}
+      NAMED_MUTEX = Mutex.new
+
+      attr_reader :f, :api
+
+      def initialize(f)
+        unless f.respond_to?(:add_module)
+          raise ArgumentError, "Featurevisor::Schemas takes the instance create_featurevisor returns, not a child. " \
+                               "Pass a child's context to validate instead."
+        end
+
+        @f = f
+        @mutex = Mutex.new
+        @compiled = {}
+        @reported = {}
+        captured = nil
+        takes_name = NAMED_MUTEX.synchronize { NAMED.key?(f.object_id) ? false : (NAMED[f.object_id] = true) }
+        # A module without evaluation hooks costs evaluations nothing.
+        remove = f.add_module({ name: takes_name ? NAME : nil, setup: ->(api) { captured = api } }.compact)
+        if remove.nil? && takes_name
+          # A module of the same name was added by hand.
+          NAMED_MUTEX.synchronize { NAMED.delete(f.object_id) }
+          takes_name = false
+          remove = f.add_module({ setup: ->(api) { captured = api } })
+        end
+        @holds_name = takes_name
+        @remove = remove
+        unless captured.is_a?(Hash) && captured[:get_entry] && captured[:match_conditions]
+          close
+          raise ArgumentError, "featurevisor-schemas needs a featurevisor gem whose modules can read datafile sections"
+        end
+        @api = captured
+      end
+
+      def close
+        @remove&.call
+        @remove = nil
+        NAMED_MUTEX.synchronize { NAMED.delete(@f.object_id) } if @holds_name
+        @holds_name = false
+      end
+
+      def entry(key)
+        value = @api[:get_entry].call(SECTION, key)
+        value.is_a?(Hash) ? value : nil
+      end
+
+      def keys
+        @api[:get_entry_keys].call(SECTION).sort
+      end
+
+      # What changes when the schema does, through the schemas it references too, since its hash covers them.
+      def version(key)
+        node = entry(key)
+        node && (node[:hash] || node.object_id)
+      end
+
+      # A schema's node, without compiling it, for what reads a node: references, annotations and messages.
+      def node(key)
+        entry(key)
+      end
+
+      # The schema's node and validator, compiled once per entry. Compiling reads only the nodes of the
+      # schemas it references, so a schema that references itself compiles.
+      def resolve(key)
+        node = entry(key)
+        return nil unless node
+
+        cached = @mutex.synchronize { @compiled[key] }
+        return [node, cached.last] if cached && cached.first.equal?(node)
+
+        validate = Engine.compile_node(node, self)
+        @mutex.synchronize { @compiled[key] = [node, validate] }
+        [node, validate]
+      end
+
+      def match(conditions, context, reader, schema)
+        # Conditions read through the SDK, so a segment means in a schema what it means in a flag.
+        @api[:match_conditions].call(conditions, context, { type: "schema", key: schema, readers: { "input" => reader } })
+      end
+
+      def once?(id)
+        @mutex.synchronize { @reported.key?(id) ? false : (@reported[id] = true) }
+      end
+
+      def unsupported_pattern(pattern)
+        return unless once?("pattern #{pattern}")
+
+        @api[:report_diagnostic].call(level: "error", code: "schema_pattern_unsupported",
+                                      message: "Pattern #{JSON.generate(pattern)} does not compile in Ruby, so it fails every value.",
+                                      details: { pattern: pattern })
+      end
+
+      def mutation_failed(schema, error)
+        return unless once?("mutation #{schema}")
+
+        @api[:report_diagnostic].call(level: "error", code: "schema_mutation_error",
+                                      message: "A mutation of schema #{JSON.generate(schema)} cannot be applied, so the rules it changes fail every value.",
+                                      original_error: error, details: { schemaKey: schema })
+      end
+
+      def reference_too_deep(schema)
+        return unless once?("depth #{schema}")
+
+        @api[:report_diagnostic].call(level: "error", code: "schema_reference_depth",
+                                      message: "Schema #{JSON.generate(schema)} follows references more than 128 deep, " \
+                                               "so it fails the value. A schema that references itself must read deeper " \
+                                               "into the value each time.",
+                                      details: { schemaKey: schema })
+      end
+
+      # Reports schema_not_found once per key.
+      def report_missing(key)
+        return unless once?("missing #{key}")
+
+        @api[:report_diagnostic].call(level: "warn", code: "schema_not_found",
+                                      message: "Schema \"#{key}\" is not in the datafile. Check that a target delivers it.",
+                                      details: { schemaKey: key })
+      end
+
+      Location = Struct.new(:node, :mpath, :scopes, :value, :required)
+      Walk = Struct.new(:value, :start, :adjust)
+
+      # Follows a path from a node, through references, properties, array items
+      # and the values an open object allows. It stops at oneOf, and gives nil for
+      # a path the schema does not describe. In a view, each node on the way, and
+      # each schema it references, has its matching mutations applied for the value there.
+      def self.locate(resolver, root, steps, mpath = [], scopes = [], walk = nil)
+        node = root
+        value = walk&.value
+        required = false
+        mpath = mpath.dup
+        scopes = scopes.dup
+        steps.each_with_index do |step, index|
+          adjust = walk && index >= walk.start ? walk.adjust : nil
+          # The node's messages, then those of each schema it references, at the same depth.
+          seen = []
+          resolved = adjust ? adjust.call(node, value) : node
+          loop do
+            return nil unless resolved.is_a?(Hash)
+
+            scopes << Messages::Scope.new(resolved[:messages], mpath.length) if resolved[:messages].is_a?(Hash)
+            key = resolved[:schema]
+            break unless key.is_a?(String)
+            return nil if seen.include?(key)
+
+            seen << key
+            target = resolver.node(key)
+            resolved = adjust ? adjust.call(target, value) : target
+          end
+          return nil if resolved[:oneOf].is_a?(Array)
+
+          in_view = walk && index >= walk.start
+          required = false
+          case step.kind
+          when :key
+            properties = resolved[:properties]
+            if properties.is_a?(Hash) && properties.key?(step.key.to_sym)
+              node = properties[step.key.to_sym]
+              mpath << step.key
+              required = resolved[:required].is_a?(Array) && resolved[:required].include?(step.key)
+            elsif resolved[:additionalProperties].is_a?(Hash)
+              node = resolved[:additionalProperties]
+              mpath << "*"
+            else
+              return nil
+            end
+            value = value.is_a?(Hash) ? value[step.key] : nil if in_view
+          when :values
+            return nil unless resolved[:additionalProperties].is_a?(Hash)
+
+            node = resolved[:additionalProperties]
+            mpath << "*"
+            # * names no one value.
+            value = nil if in_view
+          else
+            # An index or []: every item of an array is described alike.
+            return nil unless resolved[:type] == "array"
+
+            node = resolved.key?(:items) ? resolved[:items] : { type: "string" }
+            mpath << "[]"
+            value = step.kind == :index && value.is_a?(Array) ? value[step.index] : nil if in_view
+          end
+        end
+        Location.new(node, mpath, scopes, value, required)
+      end
+    end
+  end
+end

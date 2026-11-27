@@ -235,6 +235,13 @@ module Featurevisor
     end
     private_class_method :portable_date
 
+    # A portable timestamp, as before, after and a schema's format "date-time" read
+    # it, to the millisecond, or nil: years 0001 to 9999, offsets up to 14 hours,
+    # and fractions up to nine digits.
+    def self.portable_timestamp(value)
+      portable_date(value)
+    end
+
     def self.normalize_portable_regex(pattern)
       inside = {
         'd' => '0-9', 'D' => '\\u{0}-\\u{2F}\\u{3A}-\\u{10FFFF}',
