@@ -47,9 +47,14 @@ module Featurevisor
     end
     private_class_method :get_value_with_presence
 
+    # A number as JavaScript reads it, a double, so integers above 2^53 compare as JavaScript compares them.
+    def self.binary64(number)
+      number.to_f
+    end
+
     def self.strict_equal?(left, right)
       return true if left.nil? && right.nil?
-      return left == right if left.is_a?(Numeric) && right.is_a?(Numeric)
+      return binary64(left) == binary64(right) if left.is_a?(Numeric) && right.is_a?(Numeric)
       return left == right if left.is_a?(String) && right.is_a?(String)
       return left == right if (left == true || left == false) && (right == true || right == false)
 
@@ -164,17 +169,18 @@ module Featurevisor
       when "greaterThan", "greaterThanOrEquals", "lessThan", "lessThanOrEquals"
         # numeric operations
         if context_value_from_path.is_a?(Numeric) && value.is_a?(Numeric)
-          value_in_context = context_value_from_path
+          value_in_context = binary64(context_value_from_path)
+          compared = binary64(value)
 
           case operator
           when "greaterThan"
-            value_in_context > value
+            value_in_context > compared
           when "greaterThanOrEquals"
-            value_in_context >= value
+            value_in_context >= compared
           when "lessThan"
-            value_in_context < value
+            value_in_context < compared
           when "lessThanOrEquals"
-            value_in_context <= value
+            value_in_context <= compared
           end
         else
           false
@@ -242,12 +248,29 @@ module Featurevisor
       portable_date(value)
     end
 
-    def self.normalize_portable_regex(pattern)
+    # JavaScript's whitespace and line terminators, for \s.
+    PORTABLE_SPACES = '\t\n\x0B\f\r \u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF'
+    # Everything else, for \S inside a class.
+    PORTABLE_NOT_SPACES = '\x00-\x08\x0E-\x1F\x21-\x7F\u0080-\u009F\u00A1-\u167F\u1681-\u1FFF\u200B-\u2027' \
+                          '\u202A-\u202E\u2030-\u205E\u2060-\u2FFF\u3001-\uFEFE\uFF00-\u{10FFFF}'
+
+    # A portable pattern in Onigmo's syntax, meaning what it means in JavaScript
+    # with the same flags: \d and \w are ASCII, \s is JavaScript's whitespace, a
+    # dot refuses only JavaScript's line terminators, and without m, ^ and $
+    # match at the start and end of the value only, where Onigmo's match at every
+    # line.
+    def self.normalize_portable_regex(pattern, flags = '')
+      multiline = flags.to_s.include?('m')
+      dot_all = flags.to_s.include?('s')
       inside = {
-        'd' => '0-9', 'D' => '\\u{0}-\\u{2F}\\u{3A}-\\u{10FFFF}',
-        'w' => 'A-Za-z0-9_', 'W' => '\\u{0}-\\u{2F}\\u{3A}-\\u{40}\\u{5B}-\\u{5E}\\u{60}\\u{7B}-\\u{10FFFF}'
+        'd' => '0-9', 'D' => '\u{0}-\u{2F}\u{3A}-\u{10FFFF}',
+        'w' => 'A-Za-z0-9_', 'W' => '\u{0}-\u{2F}\u{3A}-\u{40}\u{5B}-\u{5E}\u{60}\u{7B}-\u{10FFFF}',
+        's' => PORTABLE_SPACES, 'S' => PORTABLE_NOT_SPACES
       }
-      outside = { 'd' => '[0-9]', 'D' => '[^0-9]', 'w' => '(?-i:[A-Za-z0-9_])', 'W' => '(?-i:[^A-Za-z0-9_])' }
+      outside = {
+        'd' => '[0-9]', 'D' => '[^0-9]', 'w' => '(?-i:[A-Za-z0-9_])', 'W' => '(?-i:[^A-Za-z0-9_])',
+        's' => "[#{PORTABLE_SPACES}]", 'S' => "[^#{PORTABLE_SPACES}]"
+      }
       output = +''
       in_class = false
       index = 0
@@ -259,9 +282,21 @@ module Featurevisor
           index += 2
           next
         end
-        in_class = true if char == '[' && !in_class
-        in_class = false if char == ']' && in_class
-        output << char
+        if in_class
+          in_class = false if char == ']'
+          output << char
+        elsif char == '['
+          in_class = true
+          output << char
+        elsif char == '^' && !multiline
+          output << '\A'
+        elsif char == '$' && !multiline
+          output << '\z'
+        elsif char == '.' && !dot_all
+          output << '[^\n\r\u2028\u2029]'
+        else
+          output << char
+        end
         index += 1
       end
       output

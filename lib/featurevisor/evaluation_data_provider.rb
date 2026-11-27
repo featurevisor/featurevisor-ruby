@@ -191,7 +191,7 @@ module Featurevisor
       invalid_flags = flags.delete("gimsuy")
       raise ArgumentError, "invalid regular expression flags: #{invalid_flags}" unless invalid_flags.empty?
 
-      regex = Regexp.new(Conditions.normalize_portable_regex(regex_string), ruby_flags)
+      regex = Regexp.new(Conditions.normalize_portable_regex(regex_string, flags), ruby_flags)
       @regex_cache[cache_key] = regex
       @regex_cache[cache_key]
     end
