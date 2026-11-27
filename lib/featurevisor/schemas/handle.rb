@@ -37,8 +37,8 @@ module Featurevisor
       # primitives, or a Struct. Checks in code run in order, after the rules.
       def validate(value, context: nil)
         input = Values.plain(value)
-        run = new_run(context)
-        located = apply_rules(input, run)
+        # The rules run in the schema's evaluation, and checks in code after it.
+        run, located = evaluated(context) { |current| [current, apply_rules(input, current)] }
         checks = located ? self.checks : []
         return Result.new(value, run.issues.freeze) if checks.empty?
 
@@ -81,9 +81,10 @@ module Featurevisor
 
       # The schema's own rules, without checks in code.
       def validate_rules(value, context: nil)
-        run = new_run(context)
-        apply_rules(Values.plain(value), run)
-        Result.new(value, run.issues.freeze)
+        evaluated(context) do |run|
+          apply_rules(Values.plain(value), run)
+          Result.new(value, run.issues.freeze)
+        end
       end
 
       # Whether the handle has checks in code.
@@ -173,7 +174,7 @@ module Featurevisor
         source = source(:search)
         return [] unless source
 
-        answer = source.search.call(query, CheckInfo.new(@view&.values, new_run(context).sources.info.context))
+        answer = source.search.call(query, CheckInfo.new(@view&.values, evaluated(context) { |run| run.sources.info.context }))
         raise ArgumentError, "The search of option source #{source.key.inspect} must return a list" unless answer.is_a?(Array)
 
         answer.map do |item|
@@ -196,7 +197,7 @@ module Featurevisor
         return nil unless source
 
         value = Values.plain(value)
-        answer = source.lookup.call(value, CheckInfo.new(@view&.values, new_run(context).sources.info.context))
+        answer = source.lookup.call(value, CheckInfo.new(@view&.values, evaluated(context) { |run| run.sources.info.context }))
         return nil unless found?(answer)
 
         answer = Values.plain(answer)
@@ -225,12 +226,15 @@ module Featurevisor
         @schemas.send(:store)
       end
 
-      def new_run(given)
-        # A view's context, with one given to the call merged over it.
+      # Runs the block with a run in the schema's package evaluation, so modules see it and
+      # its conditions read the context they leave. A view's context comes first, with one
+      # given to the call merged over it.
+      def evaluated(given)
         merged = @view&.context ? @view.context.merge(given || {}) : given
-        f = store.f
-        info = MessageInfo.new(-> { f.get_context(merged || {}) })
-        Engine::Run.new(@key, Messages::Sources.new(@form, @schemas.send(:messages), info), @schemas.send(:translate))
+        store.evaluate(@key, merged) do |context, match|
+          info = MessageInfo.new(-> { context })
+          yield Engine::Run.new(@key, Messages::Sources.new(@form, @schemas.send(:messages), info), @schemas.send(:translate), match)
+        end
       end
 
       # Where this handle's field sits in its schema, or nil when the datafile lacks
@@ -257,7 +261,7 @@ module Featurevisor
           return entry[1..]
         end
         walk = Store::Walk.new(Views.place(@view.values, @steps[@view.start..], value), @view.start,
-                               Views.adjuster(store, run.sources.info.context, @key))
+                               Views.adjuster(run.match))
         field = Store.locate(store, node, @steps, [], [], walk)
         field && [Engine.compile_node(field.node, store), field.node, Engine.lookup(field.mpath, field.scopes)]
       end
@@ -341,10 +345,11 @@ module Featurevisor
         root = store.resolve(@key)
         return [] unless root
 
-        run = new_run(given)
-        run.translate = nil
-        root.last.call(input, run, Engine::Position.new([], Engine.lookup([], [])))
-        run.issues
+        evaluated(given) do |run|
+          run.translate = nil
+          root.last.call(input, run, Engine::Position.new([], Engine.lookup([], [])))
+          run.issues
+        end
       end
 
       def report_check(run, located, code, check, path)
@@ -352,7 +357,7 @@ module Featurevisor
         field = Store.locate(store, node, Paths.steps_of(path), found.mpath, found.scopes)
         lookup = field ? Engine.lookup(field.mpath, field.scopes, Engine.title_of(field.node, store)) : Engine.lookup(found.mpath + path.map(&:to_s), found.scopes)
         params = check.kind == :refine ? { refine: check.key } : { optionSource: check.key }
-        reporting = Engine::Run.new(run.schema, run.sources, run.translate)
+        reporting = Engine::Run.new(run.schema, run.sources, run.translate, run.match)
         Engine.report(reporting, Engine::Position.new(path, lookup), code, params, path, lookup, code == "refineError" ? nil : check.message)
         reporting.issues
       end
@@ -382,9 +387,12 @@ module Featurevisor
           field = Store.locate(store, root.first, @steps)
           return field && [field.node, field.required]
         end
-        adjust = Views.adjuster(store, store.f.get_context(view.context || {}), @key)
-        field = Store.locate(store, root.first, @steps, [], [], Store::Walk.new(view.values, view.start, adjust))
-        field && [Views.resolve_tree(field.node, field.value, adjust, store), field.required]
+        # A view's mutations match in the schema's evaluation, with the view's context.
+        store.evaluate(@key, view.context) do |_context, match|
+          adjust = Views.adjuster(match)
+          field = Store.locate(store, root.first, @steps, [], [], Store::Walk.new(view.values, view.start, adjust))
+          field && [Views.resolve_tree(field.node, field.value, adjust, store), field.required]
+        end
       end
 
       # What a member derives from the node, kept until the datafile changes.

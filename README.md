@@ -824,7 +824,7 @@ remove_module.call
 f.remove_module('my-custom-module')
 ```
 
-The API `setup` receives also reads a datafile's sections, the top level keys besides Featurevisor's own whose values are objects, such as `schemas`. `get_entry` returns an entry as stored, with symbol keys, so treat it as read only, and `get_entry_keys` lists a section's keys. `match_conditions` answers a package's own conditions with the instance's engine, segments and feature leaves included, and `readers` answer leaves only the package knows, such as `input`, returning `Featurevisor::Conditions.missing_value` for no value. Feature and variable leaves reach modules as dependencies, with `dependency_of` naming the package's entry by `type` and `key`. This is how [schemas](#schemas) read their schemas.
+The API `setup` receives also reads a datafile's sections, the top level keys besides Featurevisor's own whose values are objects, such as `schemas`. `get_entry` returns an entry as stored, with symbol keys, so treat it as read only, and `get_entry_keys` lists a section's keys. `match_conditions` answers a package's own conditions with the instance's engine, segments and feature leaves included, and `readers` answer leaves only the package knows, such as `input`, returning `Featurevisor::Conditions.missing_value` for no value. `evaluate.call({ type:, key:, context: }) { |scope| ... }` evaluates a package's own entry as a getter evaluates a feature: every module's `before_evaluation` runs first, with `type` and `key` naming the entry, and the conditions the block answers with `scope.match_conditions(conditions, readers)` read the context the modules leave, in one dependency session. The block's result is returned. Feature and variable leaves reach modules as dependencies, with `dependency_of` naming the package's entry by `type` and `key`. This is how [schemas](#schemas) read their schemas.
 
 ## Child instance
 
@@ -972,7 +972,7 @@ end
 
 A value can be hashes with string or symbol keys, arrays and primitives, or a Struct. `parse` returns the value when it passes and raises `Featurevisor::Schemas::ValidationError` with the issues when it does not. `flatten` on a result or an error groups the messages by field name, such as `displayName` or `items.0.name`, for an error response.
 
-Every call reads the current datafile, so a new datafile takes effect at the next validation. `validate(key, value, context: { country: "nl" })` merges a context over the instance's, for rules that change by segment.
+Every call reads the current datafile, so a new datafile takes effect at the next validation. `validate(key, value, context: { country: "nl" })` merges a context over the instance's, for rules that change by segment. Validation runs as the schema's evaluation, so a module's `before_evaluation` sees `type` `schema` and the schema's `key`, and context it adds reaches every condition, as it does for flags.
 
 ### Handles
 

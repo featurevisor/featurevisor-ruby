@@ -8,13 +8,13 @@ module Featurevisor
     module Views
       module_function
 
-      # Applies a node's mutations whose conditions match the value at it and the context.
-      def adjuster(resolver, context, schema)
+      # Applies a node's mutations whose conditions match the value at it, in the schema's package evaluation.
+      def adjuster(match)
         lambda do |node, value|
           next node unless Engine.mutations?(node)
 
           begin
-            Engine.mutated_rules(node, Engine.matching_mutations(node, value, context, resolver, schema))
+            Engine.mutated_rules(node, Engine.matching_mutations(node, value, match))
           rescue StandardError
             node
           end

@@ -40,7 +40,7 @@ module Featurevisor
         end
         @holds_name = takes_name
         @remove = remove
-        unless captured.is_a?(Hash) && captured[:get_entry] && captured[:match_conditions]
+        unless captured.is_a?(Hash) && captured[:get_entry] && captured[:evaluate]
           close
           raise ArgumentError, "featurevisor-schemas needs a featurevisor gem whose modules can read datafile sections"
         end
@@ -88,9 +88,14 @@ module Featurevisor
         [node, validate]
       end
 
-      def match(conditions, context, reader, schema)
-        # Conditions read through the SDK, so a segment means in a schema what it means in a flag.
-        @api[:match_conditions].call(conditions, context, { type: "schema", key: schema, readers: { "input" => reader } })
+      # Runs the block in the schema's package evaluation, so modules see it as they see a
+      # getter, and its conditions read the context they leave. Conditions read through the
+      # SDK, so a segment means in a schema what it means in a flag. The block gets the
+      # context and a matcher of conditions and an input reader.
+      def evaluate(schema, context)
+        @api[:evaluate].call({ type: "schema", key: schema, context: context || {} }) do |scope|
+          yield scope.context, ->(conditions, reader) { scope.match_conditions(conditions, { "input" => reader }) }
+        end
       end
 
       def once?(id)

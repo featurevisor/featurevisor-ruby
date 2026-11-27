@@ -31,6 +31,80 @@ module Featurevisor
       false
     end
 
+    # What a package evaluation's block reads with: the context after every
+    # module's before_evaluation, as a getter's conditions see it, and conditions
+    # answered with it in the evaluation's one dependency session.
+    class Scope
+      attr_reader :context
+
+      def initialize(context, match)
+        @context = context
+        @match = match
+      end
+
+      # Answers conditions as the module API's match_conditions does, with readers
+      # for leaves only the package knows, such as input.
+      def match_conditions(conditions, readers = {})
+        @match.call(conditions, readers)
+      end
+    end
+
+    def self.evaluate(instance, request, mod)
+      request ||= {}
+      type = (request[:type] || request["type"]).to_s
+      key = request[:key] || request["key"]
+      details = { type: type, key: key }.compact
+      dependencies = instance.send(:get_evaluation_dependencies, request[:context] || request["context"] || {})
+      session = dependencies[:__featurevisor_session] ||= EvaluationSession.new
+      # One session for every condition the package answers in this evaluation.
+      session.run({ type: type, __featurevisor_entry_key: key }) do
+        options = dependencies.merge(type: type, key: key)
+        evaluated = before_modules(instance, options, mod, details)
+        match = lambda do |conditions, readers|
+          walk(conditions, evaluated, (readers || {}).transform_keys(&:to_s))
+        rescue StandardError, SystemStackError => error
+          report(instance, error, details, mod, "matchConditions failed")
+          false
+        end
+        yield Scope.new(evaluated[:context], match)
+      end
+    end
+
+    # Every module's before_evaluation in registration order, as a getter runs them,
+    # keeping the private options and the sticky sources they would otherwise lose.
+    def self.before_modules(instance, options, mod, details)
+      modules_manager = options[:modules_manager]
+      return options unless modules_manager && !modules_manager.get_all.empty?
+
+      private_options = options.select { |name, _| Evaluate.private_evaluation_option?(name) }
+      public_options = options.reject { |name, _| Evaluate.private_evaluation_option?(name) }
+      evaluated = modules_manager.run_before_evaluation_modules(public_options)
+      evaluated = evaluated.reject { |name, _| Evaluate.private_evaluation_option?(name) }.merge(private_options)
+      { sticky: :__featurevisor_sticky_features_source,
+        sticky_variables: :__featurevisor_sticky_variables_source }.each do |field, source|
+        next if evaluated[field].equal?(options[field])
+
+        replacement = evaluated[field]
+        evaluated[source] = -> { replacement }
+      end
+      evaluated
+    rescue StandardError => error
+      report(instance, error, details, mod, "beforeEvaluation failed")
+      options
+    end
+    private_class_method :before_modules
+
+    def self.report(instance, error, details, mod, message)
+      instance.send(:report_diagnostic, {
+        level: "error",
+        code: "evaluation_error",
+        message: message,
+        original_error: error,
+        details: details
+      }, mod)
+    end
+    private_class_method :report
+
     def self.walk(conditions, dependencies, readers)
       case conditions
       when String

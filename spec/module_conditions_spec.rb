@@ -73,6 +73,35 @@ RSpec.describe "match_conditions on the module API" do
     expect(seen).to eq([["paid", { type: "schema", key: "signUp" }]])
   end
 
+  it "evaluates the entry with the modules a getter runs, and answers in one session" do
+    before = []
+    after = []
+    geo = {
+      name: "geo",
+      before_evaluation: lambda do |options|
+        before << [options[:type], options[:key], options[:context][:country]] if options[:key]
+        # A module that adds context, as one reading a request's country would.
+        options.merge(context: options[:context].merge(country: "nl"))
+      end,
+      after_evaluation: ->(evaluation, options) { after << [evaluation[:feature_key], options[:dependency_of]]; evaluation }
+    }
+    api = setup_api([geo])
+
+    result = api[:evaluate].call({ type: "schema", key: "signUp", context: { country: "de" } }) do |scope|
+      {
+        country: scope.context[:country],
+        dutch: scope.match_conditions("dutch"),
+        paid: scope.match_conditions([{ feature: "paid" }]),
+        paying_dutch: scope.match_conditions("payingDutch")
+      }
+    end
+
+    expect(result).to eq(country: "nl", dutch: true, paid: true, paying_dutch: true)
+    expect(before).to eq([["schema", "signUp", "de"]])
+    # The feature is read once in the evaluation's session, for the entry.
+    expect(after).to eq([["paid", { type: "schema", key: "signUp" }]])
+  end
+
   it "reports evaluation_error for a condition that cannot be answered" do
     api = setup_api
     broken = { readers: { input: ->(_path) { raise "broken reader" } } }

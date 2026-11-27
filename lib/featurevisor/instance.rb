@@ -902,6 +902,13 @@ module Featurevisor
         # Featurevisor::Conditions.missing_value for no value.
         match_conditions: lambda do |conditions, context = {}, options = {}|
           PackageConditions.match(instance, conditions, context, options, mod)
+        end,
+        # Evaluates a package's own entry as a getter evaluates a feature: every
+        # module's before_evaluation runs first, with type and key naming the entry,
+        # and the block answers conditions with the context the modules leave, in
+        # one dependency session. The block's result is returned.
+        evaluate: lambda do |request, callback = nil, &block|
+          PackageConditions.evaluate(instance, request, mod, &(callback || block))
         end
       }
     end

@@ -38,6 +38,35 @@ RSpec.describe Featurevisor::Schemas do
 
   Request = Struct.new(:username, :password)
 
+  it "gives the context a module adds to mutations, issue entries and views, as it gives it to flags" do
+    seen = []
+    dutch = [{ attribute: "country", operator: "equals", value: "nl" }]
+    sign_up = {
+      signUp: {
+        hash: "s1", type: "object",
+        properties: { taxId: { type: "string" }, name: { type: "string" } },
+        mutations: [{ key: "dutch", conditions: dutch, operations: [{ op: "appendUnique", path: ["required"], value: "taxId" }] }],
+        issues: [{ key: "noAda", conditions: ["dutch", { input: "name", operator: "equals", value: "Ada" }], path: "name", message: "Pick another name" }]
+      }
+    }
+    content = { schemaVersion: "4", revision: "1", features: {}, variables: {}, segments: { dutch: { conditions: dutch } }, schemas: sign_up }
+    geo = lambda do |options|
+      seen << [options[:type], options[:key]]
+      options.merge(context: options[:context].merge(country: "nl"))
+    end
+    instance = Featurevisor.create_featurevisor(datafile: JSON.generate(content), log_level: "fatal",
+                                                modules: [{ name: "geo", before_evaluation: geo }])
+    schemas = described_class.create(instance)
+    codes = ->(result) { result.issues.map { |issue| [issue.code, issue.path.join(".")] } }
+
+    expect(codes.call(schemas.validate("signUp", { "name" => "Ada" }))).to eq([["required", "taxId"]])
+    expect(codes.call(schemas.validate("signUp", { "name" => "Ada", "taxId" => "x" }))).to eq([["refine", "name"]])
+    expect(schemas.get("signUp").with_input({}).at("taxId").constraints.required).to be(true)
+    # One evaluation per validation and per view, each the schema's own.
+    expect(seen).not_to be_empty
+    expect(seen.uniq).to eq([["schema", "signUp"]])
+  end
+
   it "validates hashes with string or symbol keys, and structs" do
     schemas = described_class.create(f)
     expect(schemas.validate("signUp", valid)).to be_valid

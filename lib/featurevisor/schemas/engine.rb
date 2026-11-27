@@ -6,13 +6,15 @@ module Featurevisor
     module Engine
       # One validation: where issues go and how they are worded.
       class Run
-        attr_reader :schema, :sources, :issues
+        attr_reader :schema, :sources, :issues, :match
         attr_accessor :translate, :failed, :shape, :trial, :depth
 
-        def initialize(schema, sources, translate, trial: false, shape: 0, depth: 0)
+        # match answers conditions in the schema's package evaluation, with the context its modules leave.
+        def initialize(schema, sources, translate, match, trial: false, shape: 0, depth: 0)
           @schema = schema
           @sources = sources
           @translate = translate
+          @match = match
           @issues = []
           @trial = trial
           @failed = false
@@ -22,7 +24,7 @@ module Featurevisor
         end
 
         def trial_run
-          Run.new(schema, sources, translate, trial: true, shape: shape, depth: depth)
+          Run.new(schema, sources, translate, match, trial: true, shape: shape, depth: depth)
         end
       end
 
@@ -439,11 +441,11 @@ module Featurevisor
       end
 
       # Which of a node's mutations match the value at it, as an id such as "0,2,".
-      def matching_mutations(node, value, context, resolver, schema)
+      def matching_mutations(node, value, match)
         # input reads the value at this node, so a mutation in address reads the address's own fields.
         reader = input_reader(value)
         node[:mutations].each_with_index.map do |mutation, index|
-          resolver.match(mutation.is_a?(Hash) ? mutation[:conditions] : nil, context, reader, schema) ? "#{index}," : ""
+          match.call(mutation.is_a?(Hash) ? mutation[:conditions] : nil, reader) ? "#{index}," : ""
         end.join
       end
 
@@ -467,7 +469,7 @@ module Featurevisor
         variants = {}
         mutex = Mutex.new
         lambda do |value, run, at|
-          id = matching_mutations(node, value, run.sources.info.context, resolver, run.schema)
+          id = matching_mutations(node, value, run.match)
           variant = mutex.synchronize { variants[id] }
           unless variant
             matched = id.split(",").map(&:to_i)
@@ -521,7 +523,7 @@ module Featurevisor
 
           reader = input_reader(value)
           entries.each do |entry|
-            next unless entry.is_a?(Hash) && resolver.match(entry[:conditions], run.sources.info.context, reader, run.schema)
+            next unless entry.is_a?(Hash) && run.match.call(entry[:conditions], reader)
 
             parts = entry[:path].is_a?(String) && !entry[:path].empty? ? entry[:path].split(".") : []
             scopes = at.lookup.scopes.dup
