@@ -141,10 +141,26 @@ RSpec.describe FeaturevisorCLI::Commands::Test do
       end
 
       expect(command).to receive(:execute_command)
-        .with(satisfy { |cmd| cmd.last(5) == ["list", "--tests", "--execution-protocol", "--json", "--keyPattern=ready"] })
+        .with(satisfy { |cmd| cmd.last(6) == ["list", "--tests", "--execution-protocol", "--json", "--with-schemas", "--keyPattern=ready"] })
         .and_return(JSON.generate(valid))
       options.key_pattern = "ready"
       expect(command.send(:get_tests, nil)).to eq(valid[:tests])
+    end
+
+    it "asks again without schema specs when the Node.js CLI predates them" do
+      command = described_class.new(options)
+      listings = []
+      allow(command).to receive(:execute_command) do |cmd|
+        listings << cmd.include?("--with-schemas")
+        if cmd.include?("--with-schemas")
+          raise FeaturevisorCLI::Commands::Test::InfrastructureError, "Unknown arguments: with-schemas, withSchemas"
+        end
+
+        JSON.generate(kind: "featurevisor.test-execution", schemaVersion: 1, tests: [])
+      end
+      2.times { expect(command.send(:get_tests, nil)).to eq([]) }
+      # Asked with the option once, then without it for the rest of the run.
+      expect(listings).to eq([true, false, false])
     end
   end
 
@@ -626,7 +642,7 @@ RSpec.describe FeaturevisorCLI::Commands::Test do
         ])
         expect(stderr).to include("Running tests...")
         expect(File.read(log, encoding: "UTF-8")).to include(
-          "list --tests --execution-protocol --json --case=opaque case"
+          "list --tests --execution-protocol --json --with-schemas --case=opaque case"
         )
       end
     end
@@ -762,7 +778,7 @@ RSpec.describe FeaturevisorCLI::Commands::Test do
         stdout, stderr, status = Open3.capture3(env, RbConfig.ruby, "bin/featurevisor", "test", "--projectDirectoryPath=#{directory}", "--set=staging", "--entityType=scenario", "--onlyFailures")
         expect(status.exitstatus).to eq(1), stdout + stderr
         expect(stdout).to include("scenario spec requires assertions")
-        expect(stdout).to include("requires exactly one of feature, variable, segment or scenario")
+        expect(stdout).to include("requires exactly one of feature, variable, segment, scenario or schema")
 
         File.write(log, "")
         env["FAKE_MODE"] = "protocol"

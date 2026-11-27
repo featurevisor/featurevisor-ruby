@@ -214,14 +214,24 @@ module FeaturevisorCLI
       end
 
       def get_tests(set = @active_set)
+        # Schema specs come too, validated with the featurevisor-schemas gem.
         arguments = ["list", "--tests", "--execution-protocol", "--json"]
+        arguments << "--with-schemas" unless @schema_specs_rejected
         arguments << "--keyPattern=#{@options.key_pattern}" if @options.key_pattern && !@options.key_pattern.empty?
         if @options.assertion_pattern && !@options.assertion_pattern.empty?
           arguments << "--assertionPattern=#{@options.assertion_pattern}"
         end
         arguments << "--entityType=#{@options.entity_type}" if @options.entity_type && !@options.entity_type.empty?
         arguments << "--case=#{@options.case_id}" if @options.case_id
-        tests_output = execute_command(node_command(*arguments, *set_arguments(set)))
+        tests_output = begin
+          execute_command(node_command(*arguments, *set_arguments(set)))
+        rescue InfrastructureError => e
+          # A CLI from before schema specs rejects the option, and has none to list.
+          raise unless arguments.include?("--with-schemas") && e.message.include?("Unknown argument") && e.message.include?("with-schemas")
+
+          @schema_specs_rejected = true
+          execute_command(node_command(*(arguments - ["--with-schemas"]), *set_arguments(set)))
+        end
 
         begin
           payload = JSON.parse(tests_output, symbolize_names: true)
@@ -302,7 +312,7 @@ module FeaturevisorCLI
         report = empty_report
 
         tests.each do |test|
-          discriminators = %i[feature variable segment scenario].select { |key| test.key?(key) }
+          discriminators = %i[feature variable segment scenario schema].select { |key| test.key?(key) }
           type = discriminators.first
           invalid_discriminator = discriminators.length != 1
           assertions = test[:assertions] || []
@@ -311,7 +321,7 @@ module FeaturevisorCLI
           elsif type == :scenario && assertions.empty?
             assertions = [{ description: "malformed scenario spec", __missing_assertions: true }]
           end
-          if !invalid_discriminator && %i[feature variable scenario].include?(type) && !@options.targets.empty?
+          if !invalid_discriminator && %i[feature variable scenario schema].include?(type) && !@options.targets.empty?
             assertions = assertions.select { |assertion| assertion[:target].nil? || @options.targets.include?(assertion[:target]) }
             next if assertions.empty?
           end
@@ -354,10 +364,11 @@ module FeaturevisorCLI
 
       def execute_assertion(test, type, assertion, datafiles_by_key, segments_by_key, level, set)
         if assertion[:__invalid_discriminator]
-          return { has_error: true, errors: "      ✘ test spec requires exactly one of feature, variable, segment or scenario\n", duration: 0 }
+          return { has_error: true, errors: "      ✘ test spec requires exactly one of feature, variable, segment, scenario or schema\n", duration: 0 }
         end
 
         datafile = resolve_datafile_for_assertion(assertion, datafiles_by_key)
+        return run_test_schema(test[:schema], assertion, datafile) if type == :schema
         if type == :segment
           if !datafile && ((assertion[:environment].is_a?(String) && !assertion[:environment].empty?) || assertion[:target])
             return { has_error: true, errors: "      ✘ no datafile found for assertion target/environment combination\n", duration: 0 }
@@ -415,6 +426,110 @@ module FeaturevisorCLI
             FeaturevisorCLI::TestChecks.preflight!(datafile, child[:checks], owner_variable: owner, segments: segments)
           end
         end
+      end
+
+      # A schema spec's assertion: validates its value with the featurevisor-schemas gem
+      # against the datafile its environment and Target build, under its context, as the
+      # JavaScript CLI does, so a test proves what applications see.
+      def run_test_schema(schema, assertion, datafile)
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        errors = []
+        record = ->(message, expected, actual) { errors << { type: "schema", message: message, expected: expected, actual: actual } }
+        environment = assertion[:environment]
+        target = assertion[:target]
+        if !datafile
+          message = if environment.is_a?(String) && !environment.empty?
+                      %(datafile not found for environment "#{environment}"#{target ? %( and target "#{target}") : ""})
+                    elsif target
+                      %(datafile not found for target "#{target}")
+                    else
+                      "No datafile without an environment. When the project configures environments, add environment to the assertion."
+                    end
+          record.call(message, "datafile", nil)
+        elsif !(datafile[:schemas].is_a?(Hash) && datafile[:schemas].key?(schema.to_sym))
+          record.call(%(Target "#{target || "undefined"}" does not deliver schema "#{schema}". Tag the schema for it, or list it in its includeSchemas.), schema, nil)
+        elsif !schemas_gem?
+          record.call("Schema specs need the featurevisor-schemas gem. Add it beside featurevisor.", "featurevisor-schemas", nil)
+        else
+          issues = validate_schema(schema, assertion, datafile)
+          valid = issues.empty?
+          if [true, false].include?(assertion[:expectedToBeValid]) && assertion[:expectedToBeValid] != valid
+            message = if valid
+                        "Expected the value to be invalid, and it is valid."
+                      else
+                        count = issues.length == 1 ? "an issue" : "#{issues.length} issues"
+                        "Expected the value to be valid, and it has #{count}:\n" + issues.map { |issue| "       #{JSON.generate(issue)}" }.join("\n")
+                      end
+            record.call(message, assertion[:expectedToBeValid], valid)
+          end
+          if assertion[:expectedIssues].is_a?(Array)
+            # Each expected issue pairs with one issue found, and every issue found must be expected.
+            left = issues.dup
+            missing = []
+            assertion[:expectedIssues].each do |expected|
+              index = left.index { |actual| issue_matches?(expected, actual) }
+              index ? left.delete_at(index) : missing << expected
+            end
+            unless missing.empty? && left.empty?
+              lines = missing.map { |issue| "       missing: #{JSON.generate(issue)}" } +
+                      left.map { |issue| "       unexpected: #{JSON.generate(issue)}" }
+              record.call("The issues differ from expectedIssues:\n" + lines.join("\n"), assertion[:expectedIssues], issues)
+            end
+          end
+        end
+        duration = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+        { has_error: !errors.empty?, errors: errors.empty? ? "" : errors, duration: duration }
+      end
+
+      # Whether the featurevisor-schemas gem loads, which the featurevisor gem does not depend on.
+      def schemas_gem?
+        return @schemas_gem unless @schemas_gem.nil?
+
+        @schemas_gem = begin
+          require "featurevisor-schemas"
+          true
+        rescue LoadError
+          false
+        end
+      end
+
+      # The issues a value has, as a test result shows them, without the schema key every issue repeats.
+      def validate_schema(schema, assertion, datafile)
+        instance = Featurevisor.create_featurevisor(datafile: datafile, context: assertion[:context] || {}, log_level: "fatal")
+        schemas = Featurevisor::Schemas.create(instance)
+        schemas.validate(schema, assertion[:value]).issues.map do |issue|
+          described = { path: issue.path, code: issue.code }
+          described[:mutation] = issue.mutation unless issue.mutation.nil?
+          described.merge(message: issue.message, params: issue.params)
+        end
+      ensure
+        schemas&.close
+        instance&.close
+      end
+
+      # Whether an issue has every field an expected issue gives, params by JSON equality.
+      def issue_matches?(expected, actual)
+        return false unless expected.is_a?(Hash)
+        return false if expected.key?(:path) && JSON.generate(expected[:path]) != JSON.generate(actual[:path])
+        return false if %i[code mutation message].any? { |field| expected.key?(field) && expected[field] != actual[field] }
+
+        params = actual[:params] || {}
+        (expected[:params] || {}).all? do |name, value|
+          found = params.key?(name) ? params[name] : params[name.to_s]
+          (params.key?(name) || params.key?(name.to_s)) && json_equal?(value, found)
+        end
+      end
+
+      def json_equal?(left, right)
+        normalize = lambda do |value|
+          case value
+          when Float then value == value.to_i ? value.to_i : value
+          when Hash then value.to_h { |key, item| [key.to_s, normalize.call(item)] }
+          when Array then value.map { |item| normalize.call(item) }
+          else value
+          end
+        end
+        normalize.call(left) == normalize.call(right)
       end
 
       def run_test_variable(assertion, variable_key, instance, datafile, diagnostics, segments = {})
@@ -1262,6 +1377,7 @@ module FeaturevisorCLI
                    []
                  end
         error[:path] = path + suffix unless suffix.empty?
+        error[:path] = path if error[:type] == "schema"
         error[:message] ||= "expected #{format_test_value(error[:expected])}, received #{format_test_value(error[:actual])}"
         error
       end
