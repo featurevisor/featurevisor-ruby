@@ -83,11 +83,11 @@ RSpec.describe "Featurevisor::Schemas on a built datafile" do
 
   it "describes fields as JavaScript does" do
     schemas = schemas_for(datafile)
-    sign_up = schemas["signUp"]
+    sign_up = schemas.get("signUp")
     business = sign_up.with_input({ "accountType" => "business" })
     handles = { "signUp" => sign_up, "accountType" => sign_up.at("accountType"), "displayName" => sign_up.at("displayName"),
                 "taxId" => sign_up.at("taxId"), "businessTaxId" => business.at("taxId"), "business" => business,
-                "checkout" => schemas["checkout"], "register" => schemas["register"] }
+                "checkout" => schemas.get("checkout"), "register" => schemas.get("register") }
     constraints = lambda do |value|
       { "required" => value.required || nil, "minLength" => value.min_length, "maxLength" => value.max_length,
         "min" => value.min, "max" => value.max, "step" => value.step, "multiple" => value.multiple || nil }.compact
@@ -95,7 +95,7 @@ RSpec.describe "Featurevisor::Schemas on a built datafile" do
     handles.each do |name, handle|
       wanted = expected["members"][name]
       expect(handle.path).to eq(wanted["path"]), name
-      expect(handle.field_keys).to eq(wanted["fieldKeys"]), name
+      expect(handle.fields.map(&:name)).to eq(wanted["fieldKeys"]), name
       expect(handle.kind).to eq(wanted["kind"]), name
       expect(handle.reads).to eq(wanted["reads"]), name
       expect(canonical(handle.annotations)).to eq(canonical(wanted["annotations"])), name

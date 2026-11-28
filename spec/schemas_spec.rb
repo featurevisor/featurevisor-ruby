@@ -102,7 +102,7 @@ RSpec.describe Featurevisor::Schemas do
       Featurevisor::Schemas::Refinement.new(key: "usernameFree", path: "username", check: ->(value, _info) { value != "taken" }),
       Featurevisor::Schemas::Refinement.new(key: "broken", path: "city", check: ->(_value, _info) { raise "down" })
     ])
-    expect(sign_up.checks?).to be(true)
+    expect(sign_up.send(:checks?)).to be(true)
     expect(sign_up.validate(valid)).to be_valid
     result = sign_up.validate({ "username" => "taken", "password" => "long enough", "confirm" => "other", "city" => "Utrecht" })
     expect(result.issues.map(&:code)).to eq(%w[refine refine refineError])
@@ -112,7 +112,7 @@ RSpec.describe Featurevisor::Schemas do
     # A rule's issue at the field, or in a field a check reads, holds the check back.
     held = sign_up.validate({ "username" => "ab", "password" => "short", "confirm" => "other" })
     expect(held.issues.map(&:code)).to eq(%w[minLength minLength])
-    expect(sign_up.validate_rules({ "username" => "taken", "password" => "long enough" })).to be_valid
+    expect(sign_up.send(:validate_rules, { "username" => "taken", "password" => "long enough" })).to be_valid
   end
 
   it "looks up values and suggests choices from option sources" do
@@ -172,7 +172,7 @@ RSpec.describe Featurevisor::Schemas do
     expect(missing.issues.first.message).to eq('Schema "nothing" was not found.')
     schemas.validate("nothing", {})
     expect(diagnostics.count("schema_not_found")).to eq(1)
-    expect(schemas["signUp"].at("address.city").validate("x").issues.first.params).to eq({ schema: "signUp", field: "address.city" })
+    expect(schemas.get("signUp").at("address.city").validate("x").issues.first.params).to eq({ schema: "signUp", field: "address.city" })
     expect(schemas.keys).to eq(%w[braces broken dots hexless signUp spaced])
     expect(schemas.key?("signUp")).to be(true)
     expect(schemas.key?("nothing")).to be(false)
@@ -180,8 +180,8 @@ RSpec.describe Featurevisor::Schemas do
 
   it "reads the current datafile and tells when a schema changes" do
     schemas = described_class.create(f)
-    sign_up = schemas["signUp"]
-    expect(sign_up).to equal(schemas["signUp"])
+    sign_up = schemas.get("signUp")
+    expect(sign_up).to equal(schemas.get("signUp"))
     expect(sign_up.at("username")).to equal(sign_up.at("username"))
     changes = []
     stop = sign_up.subscribe { changes << 1 }
@@ -223,7 +223,7 @@ RSpec.describe Featurevisor::Schemas do
   end
 
   it "validates from many threads at once" do
-    sign_up = described_class.create(f)["signUp"]
+    sign_up = described_class.create(f).get("signUp")
     results = Array.new(8) do |index|
       Thread.new do
         Array.new(50) { |step| (index + step).even? ? sign_up.valid?(valid) : !sign_up.valid?({ "username" => "a", "password" => "b" }) }

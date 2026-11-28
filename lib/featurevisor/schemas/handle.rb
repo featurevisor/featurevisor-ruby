@@ -222,6 +222,8 @@ module Featurevisor
 
       private
 
+      private :validate_rules, :checks?, :child, :field_keys
+
       def store
         @schemas.send(:store)
       end

@@ -168,10 +168,6 @@ module Featurevisor
         @mutex.synchronize { @handles[key] ||= Handle.new(self, key) }
       end
 
-      def [](key)
-        get(key)
-      end
-
       def validate(key, value, context: nil)
         get(key).validate(value, context: context)
       end
@@ -230,3 +226,9 @@ require_relative "schemas/engine"
 require_relative "schemas/store"
 require_relative "schemas/derived"
 require_relative "schemas/handle"
+
+module Featurevisor
+  module Schemas
+    private_constant :Derived, :Engine, :Messages, :Paths, :Patterns, :Store, :Values, :Views
+  end
+end
