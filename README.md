@@ -22,7 +22,7 @@ The Featurevisor Ruby SDK evaluates flags, variations and variables in Ruby appl
   - [Refresh on an interval](#refresh-on-an-interval)
 - [Child instances](#child-instances)
 - [Events](#events)
-  - [`datafile_set`](#datafile-set)
+  - [`datafile_set`](#datafile_set)
   - [`context_set`](#context_set)
   - [`sticky_features_set`](#sticky_features_set)
   - [`sticky_variables_set`](#sticky_variables_set)
@@ -402,9 +402,11 @@ Emitted for every accepted datafile:
 unsubscribe = f.on('datafile_set') do |event|
   revision = event[:revision]
   previous_revision = event[:previousRevision]
+  revision_changed = event[:revisionChanged]
   replaced = event[:replaced]
   features = event[:features]
   variables = event[:variables]
+  segments = event[:segments]
 
   # evaluate the listed features and variables again
 end
@@ -412,15 +414,46 @@ end
 unsubscribe.call
 ```
 
-`replaced` says whether the datafile replaced the previous one or merged into it. `features` and `variables` list the keys whose results may have changed: those added, updated or removed, and those that depend on them through conditions, segments and composition sources, however indirectly. `sections` lists the changed entries of each [datafile section](#read-the-datafile-from-a-module), such as `schemas`.
+`replaced` says whether the datafile replaced the previous one or merged into it. `features` and `variables` list the keys whose results may have changed: those added, updated or removed, and those that depend on them through conditions, segments and composition sources, however indirectly. Evaluate those again and you have everything that changed.
+
+`segments` lists the segments whose definitions were added, changed or, on a replace, removed. If a new datafile has the `netherlands` segment take Belgium too, `segments` is `[:netherlands]`, and `features` and `variables` include `checkout` and `supportEmail`, whose conditions read it. The first datafile lists every feature, global variable and segment. `sections` lists the changed entries of each [datafile section](#read-the-datafile-from-a-module), such as `schemas`.
 
 ### `context_set`
 
-Emitted by `set_context`, with the new `context` and `replaced`:
+Emitted by `set_context`:
 
 ```ruby
-f.on('context_set') { |event| puts event[:context] }
+f.on('context_set') do |event|
+  context = event[:context] # the new instance context
+  keys = event[:keys] # the top level keys whose values changed
+end
 ```
+
+`keys` compares values, so a key set again to the value it already holds is not listed. Starting from the instance context `{ userId: 'user-4', country: 'nl' }`:
+
+```ruby
+f.set_context(
+  country: 'de'
+)
+# keys: [:country]
+
+f.set_context(
+  country: 'de',
+  plan: 'paid'
+)
+# keys: [:plan]
+
+f.set_context(
+  {
+    userId: 'user-4',
+    country: 'de'
+  },
+  true
+)
+# keys: [:plan]
+```
+
+A replace also lists the keys it removed, as `plan` above. Hashes and arrays compare item by item, and numbers by value, so `30` and `30.0` are the same, but a hash or array given again as the same object counts as changed, since it may have been changed in place.
 
 ### `sticky_features_set`
 

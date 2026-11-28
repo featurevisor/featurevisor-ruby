@@ -275,6 +275,7 @@ module Featurevisor
     # @param context [Hash] Context to set
     # @param replace [Boolean] Whether to replace existing context
     def set_context(context, replace = false)
+      previous = @context
       if replace
         @context = context
       else
@@ -282,19 +283,19 @@ module Featurevisor
       end
       @evaluation_generation += 1
 
-      @emitter.trigger("context_set", {
-        context: @context,
-        replaced: replace
-      })
+      details = { context: @context, replaced: replace }
+      # Only a listener or a debug diagnostic receiver reads the changed keys, so
+      # only then are they worked out.
+      if @emitter.listeners["context_set"]&.any? || diagnostic_interested?("debug", nil)
+        details[:keys] = Events.get_changed_context_keys(previous, @context, replace ? nil : context)
+      end
+      @emitter.trigger("context_set", details)
 
       report_diagnostic(
         level: "debug",
         code: "context_set",
         message: replace ? "Context replaced" : "Context updated",
-        details: {
-          context: @context,
-          replaced: replace
-        }
+        details: details
       )
     end
 

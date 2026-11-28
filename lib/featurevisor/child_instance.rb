@@ -46,9 +46,15 @@ module Featurevisor
     end
 
     def set_context(context, replace = false)
+      previous = @context
       @context = replace ? context : { **@context, **context }
       @evaluation_generation += 1
-      @emitter.trigger("context_set", context: @context, replaced: replace)
+      details = { context: @context, replaced: replace }
+      # Only a listener reads the changed keys, so only then are they worked out.
+      if @emitter.listeners["context_set"]&.any?
+        details[:keys] = Events.get_changed_context_keys(previous, @context, replace ? nil : context)
+      end
+      @emitter.trigger("context_set", details)
     end
 
     def get_context(context = nil)
