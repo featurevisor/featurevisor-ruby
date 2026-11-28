@@ -248,11 +248,13 @@ module Featurevisor
 
     # Subscribe to an event
     # @param event_name [String] Event name
-    # @param callback [Proc] Callback function
+    # @param callback [Proc] Callback function, or a block
     # @return [Proc] Unsubscribe function
-    def on(event_name, callback)
+    def on(event_name, callback = nil, &block)
       return -> {} if @closed
 
+      # A block or a callable, as a child takes them.
+      callback = block if block_given?
       @emitter.on(event_name, callback)
     end
 
