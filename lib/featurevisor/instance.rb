@@ -133,8 +133,15 @@ module Featurevisor
             diagnostics: @diagnostics
           )
           new_datafile.retain_normalized(@datafile, parsed_datafile) unless replace
-          event = Featurevisor::Events.get_params_for_datafile_set_event(@datafile, new_datafile, replace, parsed_datafile)
-          event[:sections] = Featurevisor::Events.get_changed_sections(@datafile, new_datafile)
+          # Only a datafile_set listener or an info diagnostic receiver reads the
+          # details, so only then are they and the dependency closure worked out.
+          # Without them the new provider keeps no index, and the next update
+          # that is read builds it again from the datafile it has.
+          event = nil
+          if @emitter.listeners["datafile_set"]&.any? || diagnostic_interested?("info", nil)
+            event = Featurevisor::Events.get_params_for_datafile_set_event(@datafile, new_datafile, replace, parsed_datafile)
+            event[:sections] = Featurevisor::Events.get_changed_sections(@datafile, new_datafile)
+          end
           @datafile = new_datafile
           @evaluation_generation += 1
           event
@@ -142,13 +149,15 @@ module Featurevisor
 
         normalization_errors.each { |diagnostic| report_diagnostic(diagnostic) }
 
-        report_diagnostic(
-          level: "info",
-          code: "datafile_set",
-          message: "Datafile set",
-          details: details
-        )
-        @emitter.trigger("datafile_set", details)
+        if details
+          report_diagnostic(
+            level: "info",
+            code: "datafile_set",
+            message: "Datafile set",
+            details: details
+          )
+          @emitter.trigger("datafile_set", details)
+        end
         true
       rescue => e
         report_diagnostic(

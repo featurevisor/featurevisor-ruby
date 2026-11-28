@@ -78,6 +78,8 @@ RSpec.describe "incremental dependency indexing" do
         features: size.times.to_h { |i| ["f#{i}".to_sym, feature(conditions: "s#{i}")] },
         variables: { source: { type: "integer", defaultValue: 1, hash: "1" } }
       ))
+      # The index exists for datafile_set details, which a listener reads.
+      sdk.on("datafile_set") { |_details| nil }
       expect(sdk.set_datafile(datafile("warm"))).to be(true)
       index = sdk.instance_variable_get(:@datafile).dependency_index
       expect(index).to receive(:dependents).exactly(2).times.and_call_original
