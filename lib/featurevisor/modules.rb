@@ -23,6 +23,24 @@ module Featurevisor
         @setup.call(api) if @setup
       end
 
+      # Which evaluation phases the module takes part in. A module without hooks,
+      # such as a package's, takes part in none.
+      def before_evaluation?
+        !@before_evaluation.nil?
+      end
+
+      def after_evaluation?
+        !@after_evaluation.nil?
+      end
+
+      def bucket_key?
+        !@bucket_key.nil?
+      end
+
+      def bucket_value?
+        !@bucket_value.nil?
+      end
+
       def call_before_evaluation(options)
         return options unless @before_evaluation
 
@@ -56,7 +74,7 @@ module Featurevisor
       attr_reader :modules
 
       def initialize(options = {})
-        @modules = []
+        assign([])
         @on_change = options[:on_change]
         @report_diagnostic = options[:report_diagnostic]
         @module_api_factory = options[:module_api_factory]
@@ -102,7 +120,7 @@ module Featurevisor
           return nil
         end
         # Replace membership so an active phase keeps its starting list.
-        @modules = @modules + [mod]
+        assign(@modules + [mod])
         @on_change&.call
 
         -> { remove(mod) }
@@ -110,11 +128,11 @@ module Featurevisor
 
       def remove(name_or_module)
         removed = []
-        @modules = @modules.reject do |mod|
+        assign(@modules.reject do |mod|
           matches = name_or_module.equal?(mod) || mod.name == name_or_module
           removed << mod if matches
           matches
-        end
+        end)
         @on_change&.call unless removed.empty?
 
         removed.each do |mod|
@@ -125,6 +143,24 @@ module Featurevisor
 
       def get_all
         @modules
+      end
+
+      # Whether any module takes part in a phase. A getter skips a phase no
+      # module takes part in, so a module without hooks costs evaluations nothing.
+      def before_evaluation?
+        @before_evaluation
+      end
+
+      def after_evaluation?
+        @after_evaluation
+      end
+
+      def bucket_key?
+        @bucket_key
+      end
+
+      def bucket_value?
+        @bucket_value
       end
 
       def run_before_evaluation_modules(options)
@@ -161,10 +197,19 @@ module Featurevisor
           @clear_module_diagnostic_subscriptions.call(mod) if @clear_module_diagnostic_subscriptions
           close_module(mod)
         end
-        @modules = []
+        assign([])
       end
 
       private
+
+      # The list is replaced whole on every change, so the phases are known up front.
+      def assign(modules)
+        @modules = modules
+        @before_evaluation = modules.any?(&:before_evaluation?)
+        @after_evaluation = modules.any?(&:after_evaluation?)
+        @bucket_key = modules.any?(&:bucket_key?)
+        @bucket_value = modules.any?(&:bucket_value?)
+      end
 
       def close_module(mod)
         mod.call_close

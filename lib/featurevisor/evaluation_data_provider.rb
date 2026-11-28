@@ -5,7 +5,8 @@ require "json"
 module Featurevisor
   # Private datafile and matching adapter used by the evaluator.
   class InstanceEvaluationDataProvider
-    attr_reader :schema_version, :revision, :featurevisor_version, :segments, :features, :variables, :diagnostics, :regex_cache, :normalized
+    attr_reader :schema_version, :revision, :featurevisor_version, :segments, :features, :variables, :diagnostics, :regex_cache, :normalized,
+                :package_conditions
     attr_accessor :dependency_index
 
     # Initialize a new evaluation data provider.
@@ -31,6 +32,9 @@ module Featurevisor
       @normalization_slots = { feature: {}, segment: {}, variable: {} }
       @normalization_mutex = Mutex.new
       @regex_cache = {}
+      # A package's conditions as Core writes them, JSON text, parsed once per text
+      # for this datafile.
+      @package_conditions = {}
       @conditions_cache = {}
       @segments_cache = {}
       @attribute_conditions_cache = {}

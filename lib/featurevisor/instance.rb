@@ -587,7 +587,7 @@ module Featurevisor
         session_options = options[:__featurevisor_prerequisite] ? global_variable_session_options(evaluation_options, options) : evaluation_options
         return session.run(session_options,
                            prerequisite: options[:__featurevisor_prerequisite]) do
-        unless @modules_manager.get_all.empty?
+        if @modules_manager.before_evaluation?
           evaluation_options = @modules_manager.run_before_evaluation_modules(evaluation_options)
         end
         session.update_current(evaluation_options)
@@ -658,7 +658,7 @@ module Featurevisor
         if !evaluation.key?(:variable_value) && evaluation_options.key?(:default_variable_value)
           evaluation[:variable_value] = evaluation_options[:default_variable_value]
         end
-        unless @modules_manager.get_all.empty?
+        if @modules_manager.after_evaluation?
           evaluation = @modules_manager.run_after_evaluation_modules(evaluation, evaluation_options)
         end
         report_diagnostic(level: "debug", code: evaluation[:reason], message: "Global variable evaluated", details: evaluation)

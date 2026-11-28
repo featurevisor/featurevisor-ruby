@@ -102,6 +102,40 @@ RSpec.describe "match_conditions on the module API" do
     expect(after).to eq([["paid", { type: "schema", key: "signUp" }]])
   end
 
+  it "parses JSON text once per datafile" do
+    match = setup_api[:match_conditions]
+    text = '{"attribute": "country", "operator": "equals", "value": "nl"}'
+    allow(JSON).to receive(:parse).and_call_original
+
+    expect(match.call(text, {})).to be(true)
+    expect(match.call(text, { country: "de" })).to be(false)
+    expect(JSON).to have_received(:parse).with(text, anything).once
+  end
+
+  it "reports JSON text that does not parse on every call, and does not match" do
+    match = setup_api[:match_conditions]
+
+    expect(match.call('{"attribute":', {})).to be(false)
+    expect(match.call('{"attribute":', {})).to be(false)
+    expect(diagnostics.count("conditions_parse_error")).to eq(2)
+  end
+
+  it "runs no evaluation phase for a module without hooks" do
+    f = Featurevisor.create_featurevisor(datafile: datafile, log_level: "fatal", context: { country: "nl" })
+    f.add_module(name: "package", setup: ->(_api) {})
+    manager = f.instance_variable_get(:@modules_manager)
+
+    expect(manager.before_evaluation?).to be(false)
+    expect(manager.after_evaluation?).to be(false)
+    expect(f.is_enabled("paid")).to be(true)
+
+    f.add_module(name: "observer", after_evaluation: ->(evaluation, _options) { evaluation })
+    expect(manager.after_evaluation?).to be(true)
+    expect(manager.before_evaluation?).to be(false)
+    f.remove_module("observer")
+    expect(manager.after_evaluation?).to be(false)
+  end
+
   it "reports evaluation_error for a condition that cannot be answered" do
     api = setup_api
     broken = { readers: { input: ->(_path) { raise "broken reader" } } }

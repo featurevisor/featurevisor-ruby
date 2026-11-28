@@ -74,7 +74,7 @@ module Featurevisor
     # keeping the private options and the sticky sources they would otherwise lose.
     def self.before_modules(instance, options, mod, details)
       modules_manager = options[:modules_manager]
-      return options unless modules_manager && !modules_manager.get_all.empty?
+      return options unless modules_manager&.before_evaluation?
 
       private_options = options.select { |name, _| Evaluate.private_evaluation_option?(name) }
       public_options = options.reject { |name, _| Evaluate.private_evaluation_option?(name) }
@@ -105,6 +105,32 @@ module Featurevisor
     end
     private_class_method :report
 
+    # JSON text parsed once per text for the current datafile. Text that does not
+    # parse is reported on every call, as JavaScript does, and never kept.
+    def self.parsed_text(conditions, text, dependencies)
+      cache = dependencies[:datafile].respond_to?(:package_conditions) ? dependencies[:datafile].package_conditions : nil
+      return cache[conditions] if cache&.key?(conditions)
+
+      # Frozen, since every later call shares it.
+      parsed = JSON.parse(text, symbolize_names: true, freeze: true)
+      if cache
+        # Text a package makes up at run time cannot grow the cache without bound.
+        cache.clear if cache.size >= 1000
+        cache[conditions] = parsed
+      end
+      parsed
+    rescue JSON::ParserError => error
+      dependencies[:__featurevisor_instance]&.send(:report_diagnostic, {
+        level: "error",
+        code: "conditions_parse_error",
+        message: "Error parsing conditions",
+        original_error: error,
+        details: { conditions: conditions }
+      })
+      nil
+    end
+    private_class_method :parsed_text
+
     def self.walk(conditions, dependencies, readers)
       case conditions
       when String
@@ -113,11 +139,9 @@ module Featurevisor
         text = conditions.lstrip
         # Conditions written as JSON text, as Core writes them by default. A bare segment key stays a key.
         if text.start_with?("{", "[", "\"")
-          parsed = begin
-            JSON.parse(text, symbolize_names: true)
-          rescue JSON::ParserError
-            return false
-          end
+          parsed = parsed_text(conditions, text, dependencies)
+          return false if parsed.nil?
+
           return walk(parsed, dependencies, readers)
         end
         UnifiedConditions.matches?(conditions, dependencies)
