@@ -102,7 +102,6 @@ RSpec.describe Featurevisor::Schemas do
       Featurevisor::Schemas::Refinement.new(key: "usernameFree", path: "username", check: ->(value, _info) { value != "taken" }),
       Featurevisor::Schemas::Refinement.new(key: "broken", path: "city", check: ->(_value, _info) { raise "down" })
     ])
-    expect(sign_up.send(:checks?)).to be(true)
     expect(sign_up.validate(valid)).to be_valid
     result = sign_up.validate({ "username" => "taken", "password" => "long enough", "confirm" => "other", "city" => "Utrecht" })
     expect(result.issues.map(&:code)).to eq(%w[refine refine refineError])
@@ -112,7 +111,6 @@ RSpec.describe Featurevisor::Schemas do
     # A rule's issue at the field, or in a field a check reads, holds the check back.
     held = sign_up.validate({ "username" => "ab", "password" => "short", "confirm" => "other" })
     expect(held.issues.map(&:code)).to eq(%w[minLength minLength])
-    expect(sign_up.send(:validate_rules, { "username" => "taken", "password" => "long enough" })).to be_valid
   end
 
   it "looks up values and suggests choices from option sources" do

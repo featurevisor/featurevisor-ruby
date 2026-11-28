@@ -79,19 +79,6 @@ module Featurevisor
         value
       end
 
-      # The schema's own rules, without checks in code.
-      def validate_rules(value, context: nil)
-        evaluated(context) do |run|
-          apply_rules(Values.plain(value), run)
-          Result.new(value, run.issues.freeze)
-        end
-      end
-
-      # Whether the handle has checks in code.
-      def checks?
-        !checks.empty?
-      end
-
       # The handle for a field at a path, such as "address.city", "items[].name" or "labels.*".
       def at(path)
         handle(path) { Paths.parse(path) }
@@ -222,7 +209,7 @@ module Featurevisor
 
       private
 
-      private :validate_rules, :checks?, :child, :field_keys
+      private :child, :field_keys
 
       def store
         @schemas.send(:store)
