@@ -59,7 +59,9 @@ RSpec.describe Featurevisor::Schemas do
     schemas = described_class.create(instance)
     codes = ->(result) { result.issues.map { |issue| [issue.code, issue.path.join(".")] } }
 
-    expect(codes.call(schemas.validate("signUp", { "name" => "Ada" }))).to eq([["required", "taxId"]])
+    # The entry about the name reads no field, so a missing VAT number does not hold it back.
+
+    expect(codes.call(schemas.validate("signUp", { "name" => "Ada" }))).to eq([["required", "taxId"], ["refine", "name"]])
     expect(codes.call(schemas.validate("signUp", { "name" => "Ada", "taxId" => "x" }))).to eq([["refine", "name"]])
     expect(schemas.get("signUp").with_input({}).at("taxId").constraints.required).to be(true)
     # One evaluation per validation and per view, each the schema's own.

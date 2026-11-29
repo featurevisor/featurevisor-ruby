@@ -244,7 +244,8 @@ module Featurevisor
         result
       end
 
-      # The keys of an object's fields, the ones its order lists first, then the rest as written.
+      # The keys of an object's fields, the ones its order lists first, then the rest in name order,
+      # by code point, as every SDK orders them.
       def field_keys(node, resolver)
         properties = Engine.resolve_node(node, resolver)&.[](:properties)
         return [] unless properties.is_a?(Hash)
@@ -252,7 +253,7 @@ module Featurevisor
         keys = properties.keys.map(&:to_s)
         order = Engine.annotations_of(node, resolver)&.[](:order)
         first = (order.is_a?(Array) ? order : []).select { |key| keys.include?(key) }.uniq
-        first + (keys - first)
+        first + (keys - first).sort
       end
 
       def annotations(node, resolver)

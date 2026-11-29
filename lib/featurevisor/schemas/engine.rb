@@ -7,10 +7,10 @@ module Featurevisor
       # One validation: where issues go and how they are worded.
       class Run
         attr_reader :schema, :sources, :issues, :match
-        attr_accessor :translate, :failed, :shape, :trial, :depth
+        attr_accessor :translate, :failed, :shapes, :trial, :depth
 
         # match answers conditions in the schema's package evaluation, with the context its modules leave.
-        def initialize(schema, sources, translate, match, trial: false, shape: 0, depth: 0)
+        def initialize(schema, sources, translate, match, trial: false, depth: 0)
           @schema = schema
           @sources = sources
           @translate = translate
@@ -18,13 +18,14 @@ module Featurevisor
           @issues = []
           @trial = trial
           @failed = false
-          @shape = shape
+          # The paths of the issues of shape found so far, which hold back the issues entries that read them.
+          @shapes = []
           # How many references the walk follows at this point, which only a value nested as deep can need.
           @depth = depth
         end
 
         def trial_run
-          Run.new(schema, sources, translate, match, trial: true, shape: shape, depth: depth)
+          Run.new(schema, sources, translate, match, trial: true, depth: depth)
         end
       end
 
@@ -49,7 +50,7 @@ module Featurevisor
 
       def report(run, at, code, params, path = at.path, found = at.lookup, own = nil)
         run.failed = true
-        run.shape += 1 if SHAPE_CODES.include?(code)
+        run.shapes << path if SHAPE_CODES.include?(code)
         return if run.trial
 
         # The field's title, so a message can say {title} is required.
@@ -511,18 +512,34 @@ module Featurevisor
         end
       end
 
-      # An object's issues: after its own rules, unless an issue of shape sits
-      # anywhere inside it, each entry whose conditions match reports its issue at
-      # its path, with that field's title and the messages around it.
+      # Whether inner, a path relative to an object, is outer or a path inside it.
+      def at_or_inside?(inner, outer)
+        inner.length >= outer.length && outer.each_with_index.all? { |part, index| inner[index].to_s == part }
+      end
+
+      # An object's issues: after its own rules, each entry whose conditions match
+      # reports its issue at its path, with that field's title and the messages
+      # around it. An entry waits while an issue of shape sits at or inside its
+      # path, or anywhere in the object for an entry without one, as a check in
+      # code does, or at or inside a field its conditions read.
       def compile_issues(node, rules, resolver)
         entries = node[:issues]
-        lambda do |value, run, at|
-          shape = run.shape
-          rules.call(value, run, at)
-          next if run.shape != shape || !value.is_a?(Hash)
+        waits = entries.map do |entry|
+          next [[]] unless entry.is_a?(Hash)
 
+          own = [entry[:path].is_a?(String) && !entry[:path].empty? ? entry[:path].split(".") : []]
+          Views.inputs_of(entry[:conditions]) { |path| own << path.split(".") if path.is_a?(String) }
+          own
+        end
+        lambda do |value, run, at|
+          before = run.shapes.length
+          rules.call(value, run, at)
+          next unless value.is_a?(Hash)
+
+          found = run.shapes[before..].map { |path| path.drop(at.path.length) }
           reader = input_reader(value)
-          entries.each do |entry|
+          entries.each_with_index do |entry, index|
+            next if found.any? { |path| waits[index].any? { |wait| at_or_inside?(path, wait) } }
             next unless entry.is_a?(Hash) && run.match.call(entry[:conditions], reader)
 
             parts = entry[:path].is_a?(String) && !entry[:path].empty? ? entry[:path].split(".") : []

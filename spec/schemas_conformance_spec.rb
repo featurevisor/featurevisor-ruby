@@ -88,7 +88,8 @@ RSpec.describe "Featurevisor::Schemas on a built datafile" do
     handles = { "signUp" => sign_up, "accountType" => sign_up.at("accountType"), "displayName" => sign_up.at("displayName"),
                 "taxId" => sign_up.at("taxId"), "businessTaxId" => business.at("taxId"), "business" => business,
                 "newsletter" => sign_up.at("newsletter"), "businessNewsletter" => business.at("newsletter"),
-                "checkout" => schemas.get("checkout"), "register" => schemas.get("register") }
+                "checkout" => schemas.get("checkout"), "register" => schemas.get("register"),
+                "profile" => schemas.get("profile") }
     constraints = lambda do |value|
       { "required" => value.required || nil, "minLength" => value.min_length, "maxLength" => value.max_length,
         "min" => value.min, "max" => value.max, "step" => value.step, "multiple" => value.multiple || nil }.compact
