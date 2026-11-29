@@ -31,11 +31,13 @@ module Featurevisor
 
       Position = Struct.new(:path, :lookup)
 
+      # The nodes a oneOf's branches resolved to, and the branch that takes each kind of value when no two take the same.
+      OneOfKinds = Struct.new(:nodes, :by_kind)
+
       # References a walk follows inside one another. Only a schema that references itself
       # without reading deeper into the value gets this far, so the walk fails closed there.
       MAX_REFERENCE_DEPTH = 128
 
-      # Issues after which an object's issues could not trust the values they compare.
       # Issues after which an object's issues could not trust the values they compare, format among them,
       # since the operators that read timestamps and versions cannot compare a value that is neither.
       SHAPE_CODES = %w[type required enum const additionalProperties oneOf schemaNotFound format].freeze
@@ -48,7 +50,10 @@ module Featurevisor
         Messages::Lookup.new(mpath, scopes, title, own)
       end
 
-      def report(run, at, code, params, path = at.path, found = at.lookup, own = nil)
+      # Reports an issue at a position, worded by the messages around it. An own message, a check's, wins over every other.
+      def report(run, at, code, params, own = nil)
+        path = at.path
+        found = at.lookup
         run.failed = true
         run.shapes << path if SHAPE_CODES.include?(code)
         return if run.trial
@@ -109,14 +114,15 @@ module Featurevisor
 
       # The node a reference resolves to, through any chain of references.
       def resolve_node(node, resolver)
-        seen = []
+        # The references followed, kept only for a node that is one.
+        seen = nil
         current = node
         while current.is_a?(Hash)
           key = current[:schema]
           return current unless key.is_a?(String)
-          return nil if seen.include?(key)
+          return nil if seen&.include?(key)
 
-          seen << key
+          (seen ||= []) << key
           current = resolver.node(key)
         end
         nil
@@ -156,16 +162,32 @@ module Featurevisor
 
         branch_nodes = node[:oneOf]
         branches = branch_nodes.map { |branch| compile_node(branch, resolver) }
-        lambda do |value, run, at|
-          # The kinds each branch takes, read each time, since a branch's reference can resolve to another schema.
-          kinds = branch_nodes.map { |branch| (resolved = resolve_node(branch, resolver)) ? branch_kinds(resolved) : nil }
-          disjoint = kinds.all? && kinds.each_with_index.all? do |set, index|
-            kinds.each_with_index.all? { |other, other_index| other_index == index || (set & other).empty? }
+        cached = nil
+        # What the branches take, read each time the nodes they resolve to change, since a branch's reference can resolve to another schema.
+        kinds_now = lambda do
+          nodes = branch_nodes.map { |branch| resolve_node(branch, resolver) }
+          current = cached
+          next current if current && current.nodes.each_with_index.all? { |resolved, index| resolved.equal?(nodes[index]) }
+
+          # Disjoint when every branch can say what it takes and no kind repeats across them.
+          by_kind = {}
+          disjoint = true
+          nodes.each_with_index do |resolved, index|
+            kinds = resolved && branch_kinds(resolved)
+            if kinds.nil?
+              disjoint = false
+            else
+              kinds.each { |kind| by_kind.key?(kind) ? (disjoint = false) : (by_kind[kind] = index) }
+            end
+            break unless disjoint
           end
-          if disjoint
+          cached = OneOfKinds.new(nodes, disjoint ? by_kind : nil)
+        end
+        lambda do |value, run, at|
+          by_kind = kinds_now.call.by_kind
+          if by_kind
             # The value's type selects a branch, whose own issues are the ones reported.
-            kind = Values.kind_of(value)
-            selected = kinds.index { |set| set.include?(kind) }
+            selected = by_kind[Values.kind_of(value)]
             if selected
               branches[selected].call(value, run, at)
             else
@@ -193,9 +215,7 @@ module Featurevisor
         source = node[:pattern].is_a?(String) ? node[:pattern] : nil
         pattern = source && Patterns.compile(source)
         lambda do |value, run, at|
-          if format == "date-time" && Featurevisor::Conditions.portable_timestamp(value).nil?
-            report(run, at, "format", { format: format })
-          elsif format == "semver" && !Featurevisor.valid_version?(value)
+          if format == "date-time" ? Featurevisor::Conditions.portable_timestamp(value).nil? : format == "semver" && !Featurevisor.valid_version?(value)
             report(run, at, "format", { format: format })
           end
           if min_length || max_length
@@ -204,13 +224,9 @@ module Featurevisor
             report(run, at, "maxLength", { maxLength: max_length, length: length }) if max_length && length > max_length
           end
           if source
-            if pattern.nil?
-              # A pattern Ruby cannot compile fails closed, since no value can be shown to match it.
-              resolver.unsupported_pattern(source)
-              report(run, at, "pattern", { pattern: source })
-            elsif !Patterns.match?(pattern, value)
-              report(run, at, "pattern", { pattern: source })
-            end
+            # A pattern Ruby cannot compile fails closed, since no value can be shown to match it.
+            resolver.unsupported_pattern(source) if pattern.nil?
+            report(run, at, "pattern", { pattern: source }) if pattern.nil? || !Patterns.match?(pattern, value)
           end
         end
       end
@@ -258,8 +274,6 @@ module Featurevisor
         has_additional = node.key?(:additionalProperties)
         additional = node[:additionalProperties]
         compiled_additional = additional.is_a?(Hash) ? compile_node(additional, resolver) : nil
-        # Anything but true or a schema, false included, takes no key beyond properties.
-        closed = has_additional && additional != true && compiled_additional.nil?
         lambda do |value, run, at|
           if properties
             required.each do |key|
@@ -268,7 +282,8 @@ module Featurevisor
               # A missing key's issue is at the key, worded by the messages for that field, with its title.
               mpath = at.lookup.mpath + [key]
               scopes = own_scopes(fields[key], mpath.length, resolver, at.lookup.scopes.dup)
-              report(run, at, "required", { key: key }, at.path + [key], lookup(mpath, scopes, title_of(fields[key], resolver)))
+              missing = Position.new(at.path + [key], lookup(mpath, scopes, title_of(fields[key], resolver)))
+              report(run, missing, "required", { key: key })
             end
           end
           value.each do |key, child|
@@ -278,16 +293,21 @@ module Featurevisor
               next
             elsif compiled_additional
               compiled_additional.call(child, run, Position.new(at.path + [key], lookup(at.lookup.mpath + ["*"], at.lookup.scopes)))
-            elsif properties || closed
-              # An extra key has no field of its own, so the object that rejects it words its issue, without a title.
-              report(run, at, "additionalProperties", { key: key }, at.path + [key], lookup(at.lookup.mpath, at.lookup.scopes))
+            elsif properties || has_additional
+              # Anything but true or a schema, false included, takes no key beyond properties. An extra key
+              # has no field of its own, so the object that rejects it words its issue, without a title.
+              report(run, untitled(at, key), "additionalProperties", { key: key })
             elsif !Values.primitive?(child)
               # Without properties or additionalProperties, an object is flat.
-              report(run, at, "type", { type: "primitive", received: Values.kind_of(child) }, at.path + [key],
-                     lookup(at.lookup.mpath, at.lookup.scopes))
+              report(run, untitled(at, key), "type", { type: "primitive", received: Values.kind_of(child) })
             end
           end
         end
+      end
+
+      # Where a key an object has no field for sits, worded by the object's messages, without a title of its own.
+      def untitled(at, key)
+        Position.new(at.path + [key], lookup(at.lookup.mpath, at.lookup.scopes))
       end
 
       def type_matches?(type, value)
@@ -393,6 +413,7 @@ module Featurevisor
         end
       end
 
+      # Readers for input leaves, which read the value at the node whose conditions they answer.
       def input_reader(value)
         ->(path) { read_input(value, path) }
       end
@@ -450,15 +471,23 @@ module Featurevisor
         end.join
       end
 
-      # A node's rules with the mutations an id names applied in order, without mutations.
-      def mutated_rules(node, id)
-        rules = node.reject { |key, _| key == :mutations }
-        id.split(",").each do |index|
-          rules = Featurevisor.apply_variable_operations(rules, node[:mutations][index.to_i][:operations])
-        end
-        raise ArgumentError, "Mutations of a schema node must keep it an object" unless rules.is_a?(Hash)
+      # The indexes of the mutations an id such as "0,2," names, in order.
+      def matched_of(id)
+        id.split(",").map(&:to_i)
+      end
 
-        rules
+      # A node's rules with the mutations an id names applied in order, without mutations. The store keeps
+      # them, so a view's nodes are the same object for the same mutations and their validators are kept.
+      def mutated_rules(node, id, resolver)
+        resolver.mutated(node, id) do
+          rules = node.reject { |key, _| key == :mutations }
+          matched_of(id).each do |index|
+            rules = Featurevisor.apply_variable_operations(rules, node[:mutations][index][:operations])
+          end
+          raise ArgumentError, "Mutations of a schema node must keep it an object" unless rules.is_a?(Hash)
+
+          rules
+        end
       end
 
       # A node whose rules change under conditions: each value is validated
@@ -473,9 +502,9 @@ module Featurevisor
           id = matching_mutations(node, value, run.match)
           variant = mutex.synchronize { variants[id] }
           unless variant
-            matched = id.split(",").map(&:to_i)
+            matched = matched_of(id)
             variant = begin
-              rules = mutated_rules(node, id)
+              rules = mutated_rules(node, id, resolver)
               [compile_node(rules, resolver), rules, matched, nil]
             rescue StandardError => error
               [nil, {}, [], error]
@@ -491,6 +520,7 @@ module Featurevisor
           end
           start = run.issues.length
           validate.call(value, run, at)
+          # Without a matching mutation, no issue names one.
           next if matched.empty?
 
           (start...run.issues.length).each do |position|
@@ -498,23 +528,23 @@ module Featurevisor
             # A mutation inside the node applies last, so its claim stands.
             next unless issue.mutation.nil?
 
-            rule, whole = rule_of(rules, issue.path[at.path.length..] || [], issue.code)
+            # An issue entry's issue sits at its own path, so the mutation is one that changed issues.
+            sets = if issue.code == "refine"
+                     ->(path) { path.include?("issues") }
+                   else
+                     rule, whole = rule_of(rules, issue.path[at.path.length..] || [], issue.code)
+                     ->(path) { reaches?(path, rule, whole) }
+                   end
             matched.reverse_each do |index|
               mutation = mutations[index]
               paths = (mutation[:operations] || []).map { |operation| operation.is_a?(Hash) ? operation[:path] || [] : [] }
-              sets = issue.code == "refine" ? paths.any? { |path| path.include?("issues") } : paths.any? { |path| reaches?(path, rule, whole) }
-              next unless sets
+              next unless paths.any?(&sets)
 
               run.issues[position] = issue.with(mutation: mutation[:key])
               break
             end
           end
         end
-      end
-
-      # Whether inner, a path relative to an object, is outer or a path inside it.
-      def at_or_inside?(inner, outer)
-        inner.length >= outer.length && outer.each_with_index.all? { |part, index| inner[index].to_s == part }
       end
 
       # An object's issues: after its own rules, each entry whose conditions match
@@ -528,7 +558,7 @@ module Featurevisor
           next [[]] unless entry.is_a?(Hash)
 
           own = [entry[:path].is_a?(String) && !entry[:path].empty? ? entry[:path].split(".") : []]
-          Views.inputs_of(entry[:conditions]) { |path| own << path.split(".") if path.is_a?(String) }
+          Views.inputs_of(entry[:conditions]) { |path| own << path.split(".") }
           own
         end
         lambda do |value, run, at|
@@ -539,19 +569,21 @@ module Featurevisor
           found = run.shapes[before..].map { |path| path.drop(at.path.length) }
           reader = input_reader(value)
           entries.each_with_index do |entry, index|
-            next if found.any? { |path| waits[index].any? { |wait| at_or_inside?(path, wait) } }
+            next if found.any? { |path| waits[index].any? { |wait| Paths.at_or_inside?(path, wait) } }
             next unless entry.is_a?(Hash) && run.match.call(entry[:conditions], reader)
 
-            parts = entry[:path].is_a?(String) && !entry[:path].empty? ? entry[:path].split(".") : []
+            # The entry's own path, read once with the fields it waits for.
+            parts = waits[index].first
             scopes = at.lookup.scopes.dup
             field = node
-            parts.each_with_index do |part, index|
+            parts.each_with_index do |part, depth|
               field = resolve_node(field, resolver)&.dig(:properties, part.to_sym)
-              own_scopes(field, at.lookup.mpath.length + index + 1, resolver, scopes)
+              own_scopes(field, at.lookup.mpath.length + depth + 1, resolver, scopes)
             end
             title = parts.empty? ? at.lookup.title : title_of(field, resolver)
-            report(run, at, "refine", { refine: entry[:key] }, at.path + parts,
-                   lookup(at.lookup.mpath + parts, scopes, title, entry[:message].is_a?(String) ? entry[:message] : nil))
+            target = Position.new(at.path + parts, lookup(at.lookup.mpath + parts, scopes, title,
+                                                          entry[:message].is_a?(String) ? entry[:message] : nil))
+            report(run, target, "refine", { refine: entry[:key] })
           end
         end
       end

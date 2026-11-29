@@ -23,11 +23,17 @@ module Featurevisor
 
       module_function
 
-      def step(text)
+      # A step's text is *, an index or a key, read before a bracket's quotes go, so ["0"] is the key 0.
+      def step(text, name = text)
         return VALUES if text == "*"
         return Step.new(:index, nil, text.to_i) if INDEX.match?(text)
 
-        Step.new(:key, text, nil)
+        Step.new(:key, name, nil)
+      end
+
+      # Whether parse reads a key as that one key, so 2fa does and 2, * and a.b do not.
+      def reads_as_key?(key)
+        !key.empty? && key != "*" && !INDEX.match?(key) && !key.match?(/[.\[\]]/)
       end
 
       # A number after a dot or in brackets is an index, so items.0 and items[0] are the same.
@@ -47,11 +53,7 @@ module Featurevisor
             key = +""
             finish = path.index("]", index)
             inside = finish ? path[(index + 1)...finish] : path[(index + 1)..]
-            steps << if inside.empty? then ITEMS
-                     elsif inside == "*" then VALUES
-                     elsif INDEX.match?(inside) then Step.new(:index, nil, inside.to_i)
-                     else Step.new(:key, inside.delete_prefix('"').delete_prefix("'").delete_suffix('"').delete_suffix("'"), nil)
-                     end
+            steps << (inside.empty? ? ITEMS : step(inside, inside.delete_prefix('"').delete_prefix("'").delete_suffix('"').delete_suffix("'")))
             index = finish ? finish + 1 : path.length
           else
             key << character
@@ -63,7 +65,12 @@ module Featurevisor
       end
 
       def format_steps(steps)
-        steps.map(&:part).join(".").gsub(".[]", "[]")
+        format_path(steps.map(&:part)).gsub(".[]", "[]")
+      end
+
+      # The keys and indexes of a path joined with dots.
+      def format_path(path)
+        path.map(&:to_s).join(".")
       end
 
       # A field's message path: keys, [] for items and * for an open object's values.
@@ -155,7 +162,7 @@ module Featurevisor
       end
 
       def subject(path)
-        path.empty? ? "Value" : "Value at #{JSON.generate(path.map(&:to_s).join("."))}"
+        path.empty? ? "Value" : "Value at #{JSON.generate(Paths.format_path(path))}"
       end
 
       # The default wording of each issue, in lint's English.
@@ -196,6 +203,11 @@ module Featurevisor
         end
       end
 
+      # Only text or a function words an issue, so any other value from the application or a form is passed over.
+      def wording?(message)
+        message.is_a?(String) || message.is_a?(Symbol) || message.respond_to?(:call)
+      end
+
       def fits?(message, listless)
         !listless || !message.is_a?(String) || !LIST_PLACEHOLDER.match?(message)
       end
@@ -210,7 +222,7 @@ module Featurevisor
         # An option source's enum names no list, so a wording that fills one in is passed over.
         listless = code == "enum" && !params.key?(:options) && !params.key?(:titles)
         form = sources.form.dig(lookup.mpath.join(SEPARATOR), code)
-        return apply(form, params, sources.info) if !form.nil? && fits?(form, listless)
+        return apply(form, params, sources.info) if wording?(form) && fits?(form, listless)
 
         lookup.scopes.each do |scope|
           next if scope.base > lookup.mpath.length
@@ -221,7 +233,7 @@ module Featurevisor
         return fill(lookup.own, params) if lookup.own.is_a?(String) && fits?(lookup.own, listless)
 
         app = sources.app[code]
-        return apply(app, params, sources.info) if !app.nil? && fits?(app, listless)
+        return apply(app, params, sources.info) if wording?(app) && fits?(app, listless)
 
         default_message(code, params, path)
       end

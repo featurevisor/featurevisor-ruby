@@ -115,6 +115,14 @@ RSpec.describe Featurevisor::Schemas do
     expect(held.issues.map(&:code)).to eq(%w[minLength minLength])
   end
 
+  it "runs a check without a path on the whole value, only when the value has no issue" do
+    whole = Featurevisor::Schemas::Refinement.new(key: "total", check: ->(value, _info) { value["password"] == value["confirm"] })
+    sign_up = described_class.create(f).get("signUp", refine: [whole])
+    expect(sign_up.validate(valid).issues.map(&:code)).to eq([])
+    expect(sign_up.validate(valid.merge("confirm" => "other")).issues.map { |issue| [issue.code, issue.path] }).to eq([["refine", []]])
+    expect(sign_up.validate({ "username" => "ab", "password" => "long enough", "confirm" => "other" }).issues.map(&:code)).to eq(["minLength"])
+  end
+
   it "looks up values and suggests choices from option sources" do
     cities = { "utrecht" => "Utrecht", "rotterdam" => "Rotterdam", "amsterdam" => "Amsterdam" }
     source = Featurevisor::Schemas::OptionSource.new(
@@ -220,6 +228,92 @@ RSpec.describe Featurevisor::Schemas do
     expect(third.valid?("signUp", valid)).to be(true)
     third.close
     expect(diagnostics).not_to include("duplicate_module")
+  end
+
+  it "passes over an application or form message that is neither text nor a function" do
+    odd = described_class.create(f, messages: { required: 5, minLength: { text: "no" }, type: [], enum: false })
+    expect(odd.validate("signUp", { "password" => "x" }).issues.map(&:message))
+      .to eq(['Value at "username" is required.', 'Value at "password" must be at least 8 characters long (got 1).'])
+    form = odd.get("signUp", messages: { "password" => { minLength: 3 } })
+    expect(form.validate({ "username" => "ada", "password" => "x" }).issues.map(&:message))
+      .to eq(['Value at "password" must be at least 8 characters long (got 1).'])
+    # Text and a symbol still word the issue.
+    expect(described_class.create(f, messages: { required: :Needed }).validate("signUp", {}).issues.first.message).to eq("Needed")
+  end
+
+  it "gives a field whose key starts with a digit the handle at gives" do
+    schemas = described_class.create(instance('{"account":{"hash":"a1","type":"object","properties":{"2fa":{"type":"boolean"},"01":{"type":"string"},"3d":{"type":"string"}}}}'))
+    account = schemas.get("account")
+    expect(account.fields.map(&:name)).to eq(%w[01 2fa 3d])
+    expect(account.fields).to eq(%w[01 2fa 3d].map { |key| account.at(key) })
+    expect(account.fields.map { |field| field.equal?(account.at(field.name)) }).to all(be(true))
+  end
+
+  it "keeps a field named like a built in member of a hash when flattening issues" do
+    schemas = described_class.create(instance('{"closed":{"hash":"c1","type":"object","properties":{"name":{"type":"string"}},"additionalProperties":false}}'))
+    names = %w[constructor __proto__ to_s hash class default]
+    result = schemas.validate("closed", names.to_h { |name| [name, 1] })
+    flattened = result.flatten
+    expect(flattened.field_errors.keys).to eq(names)
+    expect(flattened.field_errors.values.map(&:length)).to all(eq(1))
+    expect(flattened.field_errors["__proto__"]).to eq(['Value at "__proto__" is not allowed.'])
+  end
+
+  it "compiles a node once for every handle of the instance, views and fields of views included" do
+    schemas = described_class.create(f)
+    sign_up = schemas.get("signUp")
+    engine = described_class.const_get(:Engine)
+    values = valid.merge("tags" => %w[a b])
+    sign_up.with_input(values).validate(values)
+    sign_up.with_input(values).at("username").validate("ada")
+    sign_up.at("tags[]").validate("x")
+    compiled = 0
+    allow(engine).to receive(:compile_node).and_wrap_original do |original, *arguments|
+      compiled += 1
+      original.call(*arguments)
+    end
+    3.times do
+      sign_up.with_input(values).validate(values)
+      sign_up.with_input(values).at("username").validate("ada")
+      sign_up.at("tags[]").validate("x")
+      schemas.get("signUp").at("tags[]").validate("y")
+    end
+    expect(compiled).to eq(0)
+  end
+
+  it "keeps compiled nodes across datafile changes that keep the schema entries, and drops those unused for two" do
+    schemas = described_class.create(f)
+    sign_up = schemas.get("signUp")
+    engine = described_class.const_get(:Engine)
+    sign_up.validate(valid)
+    compiled = 0
+    allow(engine).to receive(:compile_node).and_wrap_original do |original, *arguments|
+      compiled += 1
+      original.call(*arguments)
+    end
+    patch = ->(revision) { %({"schemaVersion":"4","revision":"#{revision}","segments":{},"features":{},"variables":{}}) }
+    # A merge whose patch leaves the schemas section out keeps the entry objects.
+    f.set_datafile(patch.call("2"))
+    expect(sign_up.validate(valid)).to be_valid
+    expect(compiled).to eq(0)
+    # Unused through two changes, the node is gone and compiles again.
+    f.set_datafile(patch.call("3"))
+    f.set_datafile(patch.call("4"))
+    expect(sign_up.validate(valid)).to be_valid
+    expect(compiled).to be > 0
+  end
+
+  it "selects a oneOf branch by the value's kind, and by matches when kinds overlap" do
+    schemas = described_class.create(instance(<<~JSON))
+      {"nullable": {"hash": "n1", "oneOf": [{"type": "string", "minLength": 2}, {"type": "integer"}, {"const": null}]},
+       "overlap": {"hash": "o1", "oneOf": [{"type": "number", "minimum": 5}, {"type": "integer"}]}}
+    JSON
+    expect(schemas.valid?("nullable", nil)).to be(true)
+    expect(schemas.valid?("nullable", "ab")).to be(true)
+    expect(schemas.validate("nullable", "a").issues.map(&:code)).to eq(["minLength"])
+    expect(schemas.validate("nullable", true).issues.map(&:params)).to eq([{ matches: 0 }])
+    expect(schemas.validate("overlap", 7).issues.map(&:params)).to eq([{ matches: 2 }])
+    expect(schemas.valid?("overlap", 1)).to be(true)
   end
 
   it "validates from many threads at once" do

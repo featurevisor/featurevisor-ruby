@@ -14,7 +14,7 @@ module Featurevisor
     Issue = Struct.new(:message, :path, :code, :params, :schema, :mutation) do
       # The path as a field name with dots, such as "items.0.name".
       def field
-        path.map(&:to_s).join(".")
+        Paths.format_path(path)
       end
 
       def with(message: self.message, mutation: self.mutation)

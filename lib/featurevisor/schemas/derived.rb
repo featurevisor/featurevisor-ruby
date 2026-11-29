@@ -9,12 +9,12 @@ module Featurevisor
       module_function
 
       # Applies a node's mutations whose conditions match the value at it, in the schema's package evaluation.
-      def adjuster(match)
+      def adjuster(match, resolver)
         lambda do |node, value|
           next node unless Engine.mutations?(node)
 
           begin
-            Engine.mutated_rules(node, Engine.matching_mutations(node, value, match))
+            Engine.mutated_rules(node, Engine.matching_mutations(node, value, match), resolver)
           rescue StandardError
             node
           end
@@ -88,8 +88,9 @@ module Featurevisor
         return unless conditions.is_a?(Hash)
 
         leaf = conditions.transform_keys(&:to_sym)
-        found.call(leaf[:input])
-        found.call(leaf[:valueFrom].transform_keys(&:to_sym)[:input]) if leaf[:valueFrom].is_a?(Hash)
+        found.call(leaf[:input]) if leaf[:input].is_a?(String)
+        compared = leaf[:valueFrom].is_a?(Hash) ? leaf[:valueFrom].transform_keys(&:to_sym)[:input] : nil
+        found.call(compared) if compared.is_a?(String)
         %i[and or not].each { |group| inputs_of(leaf[group], &found) }
       end
 
@@ -106,7 +107,7 @@ module Featurevisor
 
             list.each do |entry|
               inputs_of(entry.is_a?(Hash) ? entry[:conditions] : nil) do |path|
-                reads << join.call(at, path) if path.is_a?(String) && !reads.include?(join.call(at, path))
+                reads << join.call(at, path) unless reads.include?(join.call(at, path))
               end
             end
           end
@@ -177,7 +178,10 @@ module Featurevisor
         end
       end
 
-      def field_constraints(node, resolver)
+      # What the block finds for each field of an object, by dot path, with nested objects walked too.
+      # Arrays stop here, since a row's handle has its own. The block gets the field's node and whether
+      # the object around it requires it, and a field it finds nothing for is left out.
+      def by_path(node, resolver)
         result = {}
         collect = lambda do |current, prefix, depth|
           next unless current[:properties].is_a?(Hash) && depth <= 64
@@ -185,7 +189,8 @@ module Featurevisor
           required = current[:required].is_a?(Array) ? current[:required] : []
           current[:properties].each do |key, child|
             path = "#{prefix}#{key}"
-            result[path] = constraints(child, required.include?(key.to_s), resolver)
+            found = yield(child, required.include?(key.to_s))
+            result[path] = found unless found.nil?
             resolved = Engine.resolve_node(child, resolver)
             collect.call(resolved, "#{path}.", depth + 1) if object_node?(resolved)
           end
@@ -193,6 +198,10 @@ module Featurevisor
         resolved = Engine.resolve_node(node, resolver)
         collect.call(resolved, "", 0) if object_node?(resolved)
         result
+      end
+
+      def field_constraints(node, resolver)
+        by_path(node, resolver) { |child, required| constraints(child, required, resolver) }
       end
 
       def choices(node, resolver, branch = false, depth = 0)
@@ -227,21 +236,7 @@ module Featurevisor
       end
 
       def field_options(node, resolver)
-        result = {}
-        collect = lambda do |current, prefix, depth|
-          next unless current[:properties].is_a?(Hash) && depth <= 64
-
-          current[:properties].each do |key, child|
-            path = "#{prefix}#{key}"
-            found = choices(child, resolver)
-            result[path] = found if found
-            resolved = Engine.resolve_node(child, resolver)
-            collect.call(resolved, "#{path}.", depth + 1) if object_node?(resolved)
-          end
-        end
-        resolved = Engine.resolve_node(node, resolver)
-        collect.call(resolved, "", 0) if object_node?(resolved)
-        result
+        by_path(node, resolver) { |child, _required| choices(child, resolver) }
       end
 
       # The keys of an object's fields, the ones its order lists first, then the rest in name order,

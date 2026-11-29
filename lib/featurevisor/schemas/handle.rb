@@ -24,7 +24,7 @@ module Featurevisor
         @view = view
         @mutex = Mutex.new
         @handles = {}
-        @compiled = nil
+        @located = nil
         @memo = nil
       end
 
@@ -51,8 +51,11 @@ module Featurevisor
         info = CheckInfo.new(check_input, run.sources.info.context)
         issues = rule_issues.dup
         checks.each do |check|
+          # An issue in a field the check reads holds back every target, so it is looked for once.
+          next if check.reads.any? { |read| read_issues.any? { |issue| Paths.matches_steps?(issue.path, read) } }
+
           expand(input, check.steps, [], []).each do |target_path, target|
-            next if blocked?(target_path, check, rule_issues, read_issues)
+            next if rule_issues.any? { |issue| Paths.at_or_inside?(issue.path, target_path) }
 
             code = begin
               answer = check.callable.call(target, info)
@@ -88,7 +91,7 @@ module Featurevisor
       # gives when the key reads as itself, and its own for a key such as "a.b",
       # "*" or "2024", which a path would read otherwise.
       def child(key)
-        return at(key) if key.match?(/\A[^.\[\]*\d][^.\[\]]*\z/)
+        return at(key) if Paths.reads_as_key?(key)
 
         handle("\u0000#{key}") { [Paths::Step.new(:key, key, nil)] }
       end
@@ -161,7 +164,7 @@ module Featurevisor
         source = source(:search)
         return [] unless source
 
-        answer = source.search.call(query, CheckInfo.new(@view&.values, evaluated(context) { |run| run.sources.info.context }))
+        answer = source.search.call(query, CheckInfo.new(@view&.values, source_context(context)))
         raise ArgumentError, "The search of option source #{source.key.inspect} must return a list" unless answer.is_a?(Array)
 
         answer.map do |item|
@@ -184,7 +187,7 @@ module Featurevisor
         return nil unless source
 
         value = Values.plain(value)
-        answer = source.lookup.call(value, CheckInfo.new(@view&.values, evaluated(context) { |run| run.sources.info.context }))
+        answer = source.lookup.call(value, CheckInfo.new(@view&.values, source_context(context)))
         return nil unless found?(answer)
 
         answer = Values.plain(answer)
@@ -219,17 +222,26 @@ module Featurevisor
       # its conditions read the context they leave. A view's context comes first, with one
       # given to the call merged over it.
       def evaluated(given)
-        merged = @view&.context ? @view.context.merge(given || {}) : given
-        store.evaluate(@key, merged) do |context, match|
+        store.evaluate(@key, context_for(given)) do |context, match|
           info = MessageInfo.new(-> { context })
           yield Engine::Run.new(@key, Messages::Sources.new(@form, @schemas.send(:messages), info), @schemas.send(:translate), match)
         end
       end
 
+      # The context a call evaluates with: a view's, with one given to the call merged over it.
+      def context_for(given)
+        @view&.context ? @view.context.merge(given || {}) : given
+      end
+
+      # The context a source's function gets, evaluated as a validation is.
+      def source_context(given)
+        store.evaluate(@key, context_for(given)) { |context, _match| context }
+      end
+
       # Where this handle's field sits in its schema, or nil when the datafile lacks
       # it. In a view, the fields around it read the view's values, with the value
-      # being validated in the field's place.
-      def locate(value, run)
+      # being validated in the field's place. Its validator is the instance's, kept per node.
+      def field_for(value, run)
         root = store.resolve(@key)
         return nil unless root
 
@@ -237,26 +249,26 @@ module Featurevisor
         return [validate, node, Engine.lookup([], [])] if @steps.empty? && @view.nil?
 
         if @view.nil?
-          # A field's node is kept until its schema changes.
+          # A field's place is kept until its schema changes, and its validator is the instance's.
           version = store.version(@key)
-          cached = @mutex.synchronize { @compiled }
-          return cached[1..] if cached && cached.first == version
+          cached = @mutex.synchronize { @located }
+          return [store.compile(cached[1]), cached[1], cached[2]] if cached && cached.first == version
 
           field = Store.locate(store, node, @steps)
           return nil unless field
 
-          entry = [version, Engine.compile_node(field.node, store), field.node, Engine.lookup(field.mpath, field.scopes)]
-          @mutex.synchronize { @compiled = entry }
-          return entry[1..]
+          cached = [version, field.node, Engine.lookup(field.mpath, field.scopes)]
+          @mutex.synchronize { @located = cached }
+          return [store.compile(field.node), field.node, cached[2]]
         end
         walk = Store::Walk.new(Views.place(@view.values, @steps[@view.start..], value), @view.start,
-                               Views.adjuster(run.match))
+                               Views.adjuster(run.match, store))
         field = Store.locate(store, node, @steps, [], [], walk)
-        field && [Engine.compile_node(field.node, store), field.node, Engine.lookup(field.mpath, field.scopes)]
+        field && [store.compile(field.node), field.node, Engine.lookup(field.mpath, field.scopes)]
       end
 
       def apply_rules(value, run)
-        located = locate(value, run)
+        located = field_for(value, run)
         unless located
           store.report_missing(@key)
           params = { schema: @key }
@@ -272,8 +284,8 @@ module Featurevisor
         !@steps.empty? && @view && @view.start.zero?
       end
 
-      # Whether a source's step reaches a handle's: [] every index, * every key.
-      def reaches?(step, own)
+      # Whether a source's step covers a handle's: [] every index, * every key.
+      def covers?(step, own)
         case step.kind
         when :items then %i[items index].include?(own.kind)
         when :values then %i[values key].include?(own.kind)
@@ -292,7 +304,7 @@ module Featurevisor
           # A field's handle carries the checks at or inside it. One that reads other
           # fields needs the whole input, which only a view from the schema's root holds.
           next if (!parsed_reads.empty? && !root_view?) || owner_steps.length < @steps.length
-          next unless @steps.each_with_index.all? { |own, index| reaches?(owner_steps[index], own) }
+          next unless @steps.each_with_index.all? { |own, index| covers?(owner_steps[index], own) }
 
           result << Check.new(key, message, kind, owner_steps[@steps.length..], parsed_reads, callable)
         end
@@ -325,11 +337,6 @@ module Featurevisor
         !answer.nil? && answer != false
       end
 
-      def blocked?(target_path, check, rule_issues, read_issues)
-        rule_issues.any? { |issue| Paths.at_or_inside?(issue.path, target_path) } ||
-          check.reads.any? { |read| read_issues.any? { |issue| Paths.matches_steps?(issue.path, read) } }
-      end
-
       def root_rule_issues(input, given)
         root = store.resolve(@key)
         return [] unless root
@@ -347,7 +354,7 @@ module Featurevisor
         lookup = field ? Engine.lookup(field.mpath, field.scopes, Engine.title_of(field.node, store)) : Engine.lookup(found.mpath + path.map(&:to_s), found.scopes)
         params = check.kind == :refine ? { refine: check.key } : { optionSource: check.key }
         reporting = Engine::Run.new(run.schema, run.sources, run.translate, run.match)
-        Engine.report(reporting, Engine::Position.new(path, lookup), code, params, path, lookup, code == "refineError" ? nil : check.message)
+        Engine.report(reporting, Engine::Position.new(path, lookup), code, params, code == "refineError" ? nil : check.message)
         reporting.issues
       end
 
@@ -358,7 +365,7 @@ module Featurevisor
           steps = Paths.parse(source.path)
           exact = steps.length == @steps.length
           holder = steps.length == @steps.length + 1 && steps[@steps.length].kind == :items
-          (exact || holder) && @steps.each_with_index.all? { |own, index| reaches?(steps[index], own) }
+          (exact || holder) && @steps.each_with_index.all? { |own, index| covers?(steps[index], own) }
         end
       end
 
@@ -378,7 +385,7 @@ module Featurevisor
         end
         # A view's mutations match in the schema's evaluation, with the view's context.
         store.evaluate(@key, view.context) do |_context, match|
-          adjust = Views.adjuster(match)
+          adjust = Views.adjuster(match, store)
           field = Store.locate(store, root.first, @steps, [], [], Store::Walk.new(view.values, view.start, adjust))
           field && [Views.resolve_tree(field.node, field.value, adjust, store), field.required]
         end

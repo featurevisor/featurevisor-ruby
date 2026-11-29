@@ -15,6 +15,10 @@ module Featurevisor
       # instances, so an instance nobody closes is still collected.
       NAMED = {}
       NAMED_MUTEX = Mutex.new
+      # Compiled validators and mutated rules held at most, before they are dropped to be made again.
+      CACHE_LIMIT = 4096
+      # The items of an array without items, which are strings, as one object, so its validator is kept.
+      STRING_ITEMS = { type: "string" }.freeze
 
       attr_reader :f, :api
 
@@ -26,7 +30,11 @@ module Featurevisor
 
         @f = f
         @mutex = Mutex.new
-        @compiled = {}
+        @compiled = {}.compare_by_identity
+        @mutated = {}.compare_by_identity
+        @compiled_before = {}.compare_by_identity
+        @mutated_before = {}.compare_by_identity
+        @unlisten = f.on("datafile_set", ->(_details) { @mutex.synchronize { rotate_caches } })
         @reported = {}
         captured = nil
         takes_name = NAMED_MUTEX.synchronize { NAMED.key?(f.object_id) ? false : (NAMED[f.object_id] = true) }
@@ -48,6 +56,8 @@ module Featurevisor
       end
 
       def close
+        @unlisten&.call
+        @unlisten = nil
         @remove&.call
         @remove = nil
         NAMED_MUTEX.synchronize { NAMED.delete(@f.object_id) } if @holds_name
@@ -74,18 +84,33 @@ module Featurevisor
         entry(key)
       end
 
-      # The schema's node and validator, compiled once per entry. Compiling reads only the nodes of the
-      # schemas it references, so a schema that references itself compiles.
+      # The schema's node and validator. Compiling reads only the nodes of the schemas it references,
+      # so a schema that references itself compiles.
       def resolve(key)
         node = entry(key)
-        return nil unless node
+        node && [node, compile(node)]
+      end
 
-        cached = @mutex.synchronize { @compiled[key] }
-        return [node, cached.last] if cached && cached.first.equal?(node)
+      # A node's validator, compiled once per node object for every handle of the instance. A datafile
+      # that changes a schema holds a new node, so it compiles again, a view's nodes compile once since
+      # they are the same object for the same mutations, and references resolve when a value is validated.
+      def compile(node)
+        return Engine::NOTHING unless node.is_a?(Hash)
+
+        cached = @mutex.synchronize { current_caches && held(@compiled, @compiled_before, node) }
+        return cached if cached
 
         validate = Engine.compile_node(node, self)
-        @mutex.synchronize { @compiled[key] = [node, validate] }
-        [node, validate]
+        @mutex.synchronize { current_caches && (@compiled[node] = validate) }
+      end
+
+      # A node's rules with the mutations an id names applied, made by the block once per node and id.
+      def mutated(node, id)
+        found = @mutex.synchronize { current_caches && held(@mutated, @mutated_before, node)&.[](id) }
+        return found if found
+
+        rules = yield
+        @mutex.synchronize { current_caches && ((held(@mutated, @mutated_before, node) || (@mutated[node] = {}))[id] = rules) }
       end
 
       # Runs the block in the schema's package evaluation, so modules see it as they see a
@@ -137,6 +162,32 @@ module Featurevisor
                                       details: { schemaKey: key })
       end
 
+      # Two generations of each cache. A new datafile, or a full generation, makes the current maps the
+      # previous ones and starts new ones, so a node a datafile keeps survives it and one unused for two
+      # changes is dropped. Called with the mutex held.
+      def current_caches
+        rotate_caches if @compiled.size > CACHE_LIMIT || @mutated.size > CACHE_LIMIT
+        true
+      end
+
+      def rotate_caches
+        @compiled_before = @compiled
+        @mutated_before = @mutated
+        @compiled = {}.compare_by_identity
+        @mutated = {}.compare_by_identity
+      end
+
+      # A node's entry in the current generation, or the previous one, whose hit moves into the current.
+      def held(current, before, node)
+        found = current[node]
+        return found unless found.nil?
+
+        found = before[node]
+        current[node] = found unless found.nil?
+        found
+      end
+      private :current_caches, :rotate_caches, :held
+
       Location = Struct.new(:node, :mpath, :scopes, :value, :required)
       Walk = Struct.new(:value, :start, :adjust)
 
@@ -151,7 +202,9 @@ module Featurevisor
         mpath = mpath.dup
         scopes = scopes.dup
         steps.each_with_index do |step, index|
-          adjust = walk && index >= walk.start ? walk.adjust : nil
+          in_view = walk && index >= walk.start
+          adjust = in_view ? walk.adjust : nil
+          required = false
           # The node's messages, then those of each schema it references, at the same depth.
           seen = []
           resolved = adjust ? adjust.call(node, value) : node
@@ -169,8 +222,6 @@ module Featurevisor
           end
           return nil if resolved[:oneOf].is_a?(Array)
 
-          in_view = walk && index >= walk.start
-          required = false
           case step.kind
           when :key
             properties = resolved[:properties]
@@ -196,7 +247,7 @@ module Featurevisor
             # An index or []: every item of an array is described alike.
             return nil unless resolved[:type] == "array"
 
-            node = resolved.key?(:items) ? resolved[:items] : { type: "string" }
+            node = resolved.key?(:items) ? resolved[:items] : STRING_ITEMS
             mpath << "[]"
             value = step.kind == :index && value.is_a?(Array) ? value[step.index] : nil if in_view
           end
