@@ -29,12 +29,13 @@ module Featurevisor
     # Issues' messages grouped by field, in the shape of Zod's flattenError.
     Flattened = Struct.new(:form_errors, :field_errors)
 
-    def self.flatten(issues)
+    FLATTEN = lambda do |issues|
       form = []
       fields = Hash.new { |hash, key| hash[key] = [] }
       issues.each { |issue| issue.path.empty? ? form << issue.message : fields[issue.field] << issue.message }
       Flattened.new(form, Hash[fields])
     end
+    private_constant :FLATTEN
 
     # What validating a value found: the value as given, and its issues, empty when it passes.
     Result = Struct.new(:value, :issues) do
@@ -44,7 +45,7 @@ module Featurevisor
 
       # The issues by field, for showing them next to inputs or in an error response.
       def flatten
-        Schemas.flatten(issues)
+        FLATTEN.call(issues)
       end
     end
 
@@ -60,7 +61,7 @@ module Featurevisor
       end
 
       def flatten
-        Schemas.flatten(issues)
+        FLATTEN.call(issues)
       end
     end
 
