@@ -25,7 +25,7 @@ end
 RSpec.describe "Featurevisor::Schemas validation conformance" do
   include SchemasSpecHelpers
 
-  fixture = JSON.parse(File.read(File.expand_path("../conformance/schemas-validation.json", __dir__), encoding: "UTF-8"))
+  fixture = JSON.parse(File.read(File.expand_path("../conformance/schemas-validation.json", __dir__), encoding: "UTF-8"), max_nesting: false)
 
   it "is the version this runner knows" do
     expect(fixture["kind"]).to eq("featurevisor.schemas-validation")
@@ -60,7 +60,7 @@ end
 RSpec.describe "Featurevisor::Schemas on a built datafile" do
   include SchemasSpecHelpers
 
-  expected = JSON.parse(File.read(File.expand_path("../conformance/schemas-datafile.json", __dir__), encoding: "UTF-8"))
+  expected = JSON.parse(File.read(File.expand_path("../conformance/schemas-datafile.json", __dir__), encoding: "UTF-8"), max_nesting: false)
   datafile = JSON.generate(expected["datafile"])
 
   it "is the version this runner knows" do

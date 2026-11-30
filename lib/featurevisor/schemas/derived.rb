@@ -183,9 +183,13 @@ module Featurevisor
       # the object around it requires it, and a field it finds nothing for is left out.
       def by_path(node, resolver)
         result = {}
+        # The objects on the way to this one, so a schema that comes back to itself stops, while one
+        # used by two fields, such as an address, is walked for each.
+        way = []
         collect = lambda do |current, prefix, depth|
-          next unless current[:properties].is_a?(Hash) && depth <= 64
+          next unless current[:properties].is_a?(Hash) && depth <= 64 && way.none? { |seen| seen.equal?(current) }
 
+          way.push(current)
           required = current[:required].is_a?(Array) ? current[:required] : []
           current[:properties].each do |key, child|
             path = "#{prefix}#{key}"
@@ -194,6 +198,7 @@ module Featurevisor
             resolved = Engine.resolve_node(child, resolver)
             collect.call(resolved, "#{path}.", depth + 1) if object_node?(resolved)
           end
+          way.pop
         end
         resolved = Engine.resolve_node(node, resolver)
         collect.call(resolved, "", 0) if object_node?(resolved)
@@ -204,9 +209,12 @@ module Featurevisor
         by_path(node, resolver) { |child, required| constraints(child, required, resolver) }
       end
 
-      def choices(node, resolver, branch = false, depth = 0)
+      # The nodes on the way are kept, so a loop stops while two branches naming one schema both count.
+      def choices(node, resolver, branch = false, depth = 0, way = [])
         resolved = Engine.resolve_node(node, resolver)
-        return nil if resolved.nil? || depth > 64
+        return nil if resolved.nil? || depth > 64 || way.any? { |seen| seen.equal?(resolved) }
+
+        way += [resolved]
         return resolved[:enum].map { |value| SchemaOption.build(value, Engine.option_entry(resolved, value)) } if resolved[:enum].is_a?(Array)
         return [SchemaOption.build(resolved[:const], branch ? Engine.annotations_of(node, resolver) : nil)] if resolved.key?(:const)
 
@@ -215,14 +223,14 @@ module Featurevisor
           listed = Engine.const_list?(resolved, resolver)
           result = []
           resolved[:oneOf].each do |each|
-            found = choices(each, resolver, listed, depth + 1)
+            found = choices(each, resolver, listed, depth + 1, way)
             return nil if found.nil?
 
             found.each { |option| result << option unless result.any? { |other| Values.same?(other.value, option.value) } }
           end
           return result
         end
-        return choices(resolved[:items], resolver, false, depth + 1) if resolved[:type] == "array" && resolved.key?(:items)
+        return choices(resolved[:items], resolver, false, depth + 1, way) if resolved[:type] == "array" && resolved.key?(:items)
 
         nil
       end
@@ -256,9 +264,12 @@ module Featurevisor
       end
 
       # What a node's rules make a field, or nil for a oneOf of shapes.
-      def kind(node, resolver, depth = 0)
+      # The nodes on the way are kept, so a schema that comes back to itself, such as a list of such lists, stops.
+      def kind(node, resolver, depth = 0, way = [])
         resolved = Engine.resolve_node(node, resolver)
-        return nil if resolved.nil? || depth > 64
+        return nil if resolved.nil? || depth > 64 || way.any? { |seen| seen.equal?(resolved) }
+
+        way += [resolved]
 
         if resolved[:enum].is_a?(Array) || resolved.key?(:const) || Engine.const_list?(resolved, resolver)
           return boolean_choice?(values_of(resolved, resolver)) ? "boolean" : "select"
@@ -266,11 +277,11 @@ module Featurevisor
         if resolved[:oneOf].is_a?(Array)
           # A nullable field is what its other branch is.
           rules = non_null_branch(resolved, resolver)
-          return rules && kind(rules, resolver, depth + 1)
+          return rules && kind(rules, resolver, depth + 1, way)
         end
         case resolved[:type]
         when "string" then { "date-time" => "date-time", "semver" => "version" }.fetch(resolved[:format], "text")
-        when "array" then kind(resolved[:items], resolver, depth + 1) == "select" ? "multiselect" : "list"
+        when "array" then kind(resolved[:items], resolver, depth + 1, way) == "select" ? "multiselect" : "list"
         when "integer", "number" then "number"
         when "boolean" then "boolean"
         else object_node?(resolved) ? "object" : nil

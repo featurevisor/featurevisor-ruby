@@ -85,24 +85,32 @@ module Featurevisor
         end
       end
 
-      # A number as JavaScript writes it: 2 for 2.0, 0.0001, 1e+21.
+      # A number as JavaScript writes it: 2 for 2.0, 0.0001, 1e+21. The digits are the shortest that read
+      # back as the same double, which Float#to_s gives, placed as JavaScript places them.
       def number_text(value)
         return value.to_s if value.is_a?(Integer)
         return "NaN" if value.nan?
         return (value.positive? ? "Infinity" : "-Infinity") if value.infinite?
         return "0" if value.zero?
 
-        magnitude = value.abs
-        if magnitude >= 1e21 || magnitude < 1e-6
-          mantissa, exponent = format("%.17g", value).split("e")
-          mantissa = value.to_s.split("e").first if value.to_s.include?("e")
-          mantissa = mantissa.sub(/\.0\z/, "")
-          sign = exponent.start_with?("-") ? "-" : "+"
-          return "#{mantissa}e#{sign}#{exponent.delete("+-").to_i}"
-        end
-        return value.to_i.to_s if value == value.floor
+        match = /\A(-?)(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?\z/.match(value.to_s)
+        return value.to_s unless match
 
-        value.to_s
+        sign = match[1]
+        digits = "#{match[2]}#{match[3]}"
+        # Where the decimal point sits among the digits, once leading zeros are gone.
+        point = match[2].length + match[4].to_i
+        trimmed = digits.sub(/\A0+/, "")
+        point -= digits.length - trimmed.length
+        digits = trimmed.sub(/0+\z/, "")
+        count = digits.length
+        return "#{sign}#{digits}#{"0" * (point - count)}" if count <= point && point <= 21
+        return "#{sign}#{digits[0, point]}.#{digits[point..]}" if point.positive? && point <= 21
+        return "#{sign}0.#{"0" * -point}#{digits}" if point > -6 && point <= 0
+
+        exponent = point - 1
+        mantissa = count == 1 ? digits : "#{digits[0]}.#{digits[1..]}"
+        "#{sign}#{mantissa}e#{exponent.negative? ? "-" : "+"}#{exponent.abs}"
       end
 
       # JSON text as JavaScript's JSON.stringify writes it, for messages.

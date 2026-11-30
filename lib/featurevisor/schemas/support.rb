@@ -381,13 +381,16 @@ module Featurevisor
               index += 1
               next
             end
+            ranges = false
             if current == "-" && last_atom && !range_pending && index + 1 < source.length && source[index + 1] != "]"
               range_pending = true
+              ranges = true
             elsif !class_item.call(:character)
               return nil
             end
-            if current == "[" || current == "&"
+            if current == "[" || current == "&" || (current == "-" && !ranges)
               # Onigmo nests classes on [ and intersects them on &&, where JavaScript reads the characters.
+              # A dash that is no range is escaped too, since Onigmo warns about one it must guess at.
               out << "\\" << current
             else
               out << current

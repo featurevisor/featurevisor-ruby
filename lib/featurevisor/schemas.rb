@@ -166,7 +166,14 @@ module Featurevisor
           return Handle.new(self, key, { messages: messages, refine: refine, option_sources: option_sources })
         end
 
-        @mutex.synchronize { @handles[key] ||= Handle.new(self, key) }
+        # Kept only for a key the datafile has, so asking for keys it lacks keeps nothing.
+        @mutex.synchronize do
+          next @handles[key] if @handles.key?(key)
+
+          handle = Handle.new(self, key)
+          @handles[key] = handle if @store.entry(key)
+          handle
+        end
       end
 
       def validate(key, value, context: nil)

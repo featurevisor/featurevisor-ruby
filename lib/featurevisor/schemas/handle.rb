@@ -7,7 +7,7 @@ module Featurevisor
     # application, and handles are safe to share between threads.
     class Handle
       View = Struct.new(:values, :context, :start)
-      Check = Struct.new(:key, :message, :kind, :steps, :reads, :callable)
+      Check = Struct.new(:key, :message, :kind, :steps, :reads, :callable, :path)
 
       # The schema's key, such as "signUp".
       attr_reader :key
@@ -61,7 +61,9 @@ module Featurevisor
               answer = check.callable.call(target, info)
               passes = check.kind == :refine ? answer == true : found?(answer)
               passes ? nil : (check.kind == :refine ? "refine" : "enum")
-            rescue StandardError
+            rescue StandardError => error
+              # A check that raises fails closed, and says why once per datafile.
+              store.check_failed(@key, check.key, check.path, error)
               "refineError"
             end
             issues.concat(report_check(run, located, code, check, target_path)) if code
@@ -269,14 +271,17 @@ module Featurevisor
 
       def apply_rules(value, run)
         located = field_for(value, run)
-        unless located
-          store.report_missing(@key)
+        if located
+          located.first.call(value, run, Engine::Position.new([], located.last))
+        else
+          # A field the schema lacks is not a schema the datafile lacks.
+          store.report_missing(@key) unless store.entry(@key)
           params = { schema: @key }
           params[:field] = @path unless @steps.empty?
           Engine.report(run, Engine::Position.new([], Engine.lookup([], [])), "schemaNotFound", params)
-          return nil
         end
-        located.first.call(value, run, Engine::Position.new([], located.last))
+        # Last, once mutations have named their issues.
+        Engine.translate(run)
         located
       end
 
@@ -300,13 +305,13 @@ module Featurevisor
         add = lambda do |key, message, kind, path, reads, callable|
           owner_steps = Paths.parse(path)
           parsed_reads = (reads || []).map { |read| Paths.parse(read) }
-          next result << Check.new(key, message, kind, owner_steps, parsed_reads, callable) if @steps.empty?
+          next result << Check.new(key, message, kind, owner_steps, parsed_reads, callable, path.to_s) if @steps.empty?
           # A field's handle carries the checks at or inside it. One that reads other
           # fields needs the whole input, which only a view from the schema's root holds.
           next if (!parsed_reads.empty? && !root_view?) || owner_steps.length < @steps.length
           next unless @steps.each_with_index.all? { |own, index| covers?(owner_steps[index], own) }
 
-          result << Check.new(key, message, kind, owner_steps[@steps.length..], parsed_reads, callable)
+          result << Check.new(key, message, kind, owner_steps[@steps.length..], parsed_reads, callable, path.to_s)
         end
         (@options[:option_sources] || []).each do |source|
           add.call(source.key, source.message, :lookup, source.path, source.reads, source.lookup) if source.lookup
@@ -355,6 +360,7 @@ module Featurevisor
         params = check.kind == :refine ? { refine: check.key } : { optionSource: check.key }
         reporting = Engine::Run.new(run.schema, run.sources, run.translate, run.match)
         Engine.report(reporting, Engine::Position.new(path, lookup), code, params, code == "refineError" ? nil : check.message)
+        Engine.translate(reporting)
         reporting.issues
       end
 
@@ -391,21 +397,27 @@ module Featurevisor
         end
       end
 
-      # What a member derives from the node, kept until the datafile changes.
+      # What a member derives from the node, kept until the datafile changes. A view's is kept until the
+      # context or the sticky values change too, since its mutations' conditions read them.
       def derive(kind, otherwise)
         return otherwise unless store.entry(@key)
 
         version = store.version(@key)
         revision = store.api[:get_revision].call
+        context = @view && store.context_version
+        memo = nil
         cached = @mutex.synchronize do
-          @memo = { version: version, revision: revision, made: {} } unless @memo && @memo[:version] == version && @memo[:revision] == revision
-          @memo[:made].key?(kind) ? [@memo[:made][kind]] : nil
+          unless @memo && @memo[:version] == version && @memo[:revision] == revision && @memo[:context] == context
+            @memo = { version: version, revision: revision, context: context, made: {} }
+          end
+          memo = @memo
+          memo[:made].key?(kind) ? [memo[:made][kind]] : nil
         end
         return cached.first if cached
 
         described = describe(@view)
         made = yield(described&.first, described ? described.last : false)
-        @mutex.synchronize { @memo[:made][kind] = made if @memo && @memo[:version] == version }
+        @mutex.synchronize { memo[:made][kind] = made if @memo.equal?(memo) }
         made
       end
     end

@@ -36,6 +36,11 @@ module Featurevisor
         @mutated_before = {}.compare_by_identity
         @unlisten = f.on("datafile_set", ->(_details) { @mutex.synchronize { rotate_caches } })
         @reported = {}
+        @reported_revision = nil
+        @context_changes = 0
+        @context_unlisten = nil
+        @listen_mutex = Mutex.new
+        @closed = false
         captured = nil
         takes_name = NAMED_MUTEX.synchronize { NAMED.key?(f.object_id) ? false : (NAMED[f.object_id] = true) }
         # A module without evaluation hooks costs evaluations nothing.
@@ -56,8 +61,11 @@ module Featurevisor
       end
 
       def close
+        @closed = true
         @unlisten&.call
         @unlisten = nil
+        stops = @listen_mutex.synchronize { @context_unlisten.tap { @context_unlisten = nil } }
+        stops&.each(&:call)
         @remove&.call
         @remove = nil
         NAMED_MUTEX.synchronize { NAMED.delete(@f.object_id) } if @holds_name
@@ -123,8 +131,30 @@ module Featurevisor
         end
       end
 
+      # A number that changes when the instance's context or sticky values do, which a view's conditions
+      # read. It listens from the first call on, so an instance without a view never makes the SDK work out what changed.
+      def context_version
+        # Registered under a mutex of its own, so no lock of the instance is taken while this one is held.
+        @listen_mutex.synchronize do
+          if @context_unlisten.nil? && !@closed
+            bump = ->(_details) { @mutex.synchronize { @context_changes += 1 } }
+            @context_unlisten = %w[context_set sticky_features_set sticky_variables_set].map { |event| @f.on(event, bump) }
+          end
+        end
+        @mutex.synchronize { @context_changes }
+      end
+
+      # Whether this is the first report of the id in the current datafile. What was reported is
+      # forgotten when the datafile's revision changes.
       def once?(id)
-        @mutex.synchronize { @reported.key?(id) ? false : (@reported[id] = true) }
+        revision = @api[:get_revision].call
+        @mutex.synchronize do
+          if revision != @reported_revision
+            @reported_revision = revision
+            @reported.clear
+          end
+          @reported.key?(id) ? false : (@reported[id] = true)
+        end
       end
 
       def unsupported_pattern(pattern)
@@ -147,10 +177,19 @@ module Featurevisor
         return unless once?("depth #{schema}")
 
         @api[:report_diagnostic].call(level: "error", code: "schema_reference_depth",
-                                      message: "Schema #{JSON.generate(schema)} follows references more than 128 deep, " \
-                                               "so it fails the value. A schema that references itself must read deeper " \
-                                               "into the value each time.",
+                                      message: "Schema #{JSON.generate(schema)} fails the value closed, since the value is " \
+                                               "nested more than #{Engine::MAX_REFERENCE_DEPTH} references deep.",
                                       details: { schemaKey: schema })
+      end
+
+      # A check in code, or an option source's lookup, that raised: its value fails closed, said once per check.
+      def check_failed(schema, check, path, error)
+        return unless once?("check #{JSON.generate([schema, check])}")
+
+        @api[:report_diagnostic].call(level: "error", code: "schema_check_error",
+                                      message: "Check #{JSON.generate(check)} of schema #{JSON.generate(schema)} threw or rejected, " \
+                                               "so the value it checks fails closed.",
+                                      original_error: error, details: { schemaKey: schema, check: check, path: path || "" })
       end
 
       # Reports schema_not_found once per key.
@@ -225,10 +264,11 @@ module Featurevisor
           case step.kind
           when :key
             properties = resolved[:properties]
+            # A key required lists is required whatever properties holds.
+            required = resolved[:required].is_a?(Array) && resolved[:required].include?(step.key)
             if properties.is_a?(Hash) && properties.key?(step.key.to_sym)
               node = properties[step.key.to_sym]
               mpath << step.key
-              required = resolved[:required].is_a?(Array) && resolved[:required].include?(step.key)
             elsif resolved[:additionalProperties].is_a?(Hash)
               node = resolved[:additionalProperties]
               mpath << "*"

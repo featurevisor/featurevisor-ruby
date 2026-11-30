@@ -49,13 +49,10 @@ The Featurevisor Ruby SDK evaluates flags, variations and variables in Ruby appl
   - [Validate on the server](#validate-on-the-server)
   - [Listen for changes](#listen-for-changes)
   - [Patterns](#patterns)
+  - [Failing closed](#failing-closed)
+  - [Fields validated alone](#fields-validated-alone)
 - [Close](#close)
 - [OpenFeature](#openfeature)
-- [Schemas](#schemas)
-  - [Handles](#handles)
-  - [Messages](#messages)
-  - [Checks in code](#checks-in-code)
-  - [Patterns](#patterns)
 - [CLI usage](#cli-usage)
   - [Test](#test)
   - [Test against local monorepo's example-1](#test-against-local-monorepos-example-1)
@@ -700,7 +697,7 @@ end
 
 A value can be hashes with string or symbol keys, arrays and primitives, or a `Struct`.
 
-A key the datafile does not have fails closed, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `warn`, once per key.
+A key the datafile does not have fails closed, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `warn`, once per key and datafile. A field the schema lacks reports its `schemaNotFound` issue alone, since the schema is there. `s.get` keeps no handle for a key the datafile lacks.
 
 ### Read the issues
 
@@ -763,7 +760,7 @@ sign_up.at('displayName').constraints.attributes
 # { required: true, minlength: 2, maxlength: 40 }, for a view
 ```
 
-- `required`, when the key is required, so an input left empty fails
+- `required`, when the key is required, so an input left empty fails. A key `required` lists counts, whether or not `properties` holds it, so an object with `additionalProperties` only, or none at all, still reports each missing key as `required`
 - `min_length` and `max_length`, from the same rules on a string
 - `min` and `max`, from `minimum` and `maximum` on a number
 - `step` of 1, for an `integer`
@@ -917,7 +914,22 @@ A datafile whose schema is unchanged calls nothing. `s.close` stops every listen
 
 ### Patterns
 
-Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `^` and `$` are the start and end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with one `schema_pattern_unsupported` diagnostic. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and so does a schema that follows references more than 128 deep without reading deeper into the value, with `schema_reference_depth`.
+Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `^` and `$` are the start and end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value, as does a `type` the package does not know, which reports a `type` issue.
+
+### Failing closed
+
+A schema that fails values closed says why with an `error` [diagnostic](#diagnostics), once per datafile revision, so a new datafile reports again:
+
+- `schema_pattern_unsupported`, for a pattern that does not compile.
+- `schema_mutation_error`, with `refineError`, for a mutation whose operations cannot be applied.
+- `schema_reference_depth`, with `refineError`. Validation follows at most 128 references inside one another, which limits how deep a value can nest through them: a tree whose nodes each reference the tree's schema can be 128 levels deep, and the node at the 129th fails closed. The message reads `Schema "tree" fails the value closed, since the value is nested more than 128 references deep.`
+- `schema_check_error`, with `refineError`, for a [check in code](#check-in-code) or an option source's `lookup` that raises. Its `details` hold `schemaKey`, `check`, the check's key, and `path`, the check's path as written or an empty string, and the diagnostic carries the `originalError`. It is reported once per schema and check.
+
+### Fields validated alone
+
+A field's handle validates the field's value, so a check's `info.input` in a handle from `at` is the field's value, and only checks that read no other field run there. A handle from the schema's root with `with_input`, such as `with_input(values).at('city')`, gives the whole input. Ruby has no way to give a field handle no value, since `nil` is JSON null, which is a value, so a field validated with `nil` is checked as null and not read as absent.
+
+The message translator, `translate:`, runs last, once mutations have named the issues whose rules they set or changed, so it sees `issue.mutation`.
 
 ## Close
 
@@ -992,87 +1004,6 @@ Root `conditions_unmet` outcomes map to OpenFeature `DISABLED`. Composed values 
 
 See the [OpenFeature provider guide](https://featurevisor.com/docs/sdks/openfeature/) for resolution reasons, errors, metadata, tracking, lifecycle, and providers for other languages.
 
-## Schemas
-
-Schemas validate data against the [schemas](https://featurevisor.com/docs/schemas/) a datafile carries, such as a sign up form's params, with the same rules, messages and conditions as `@featurevisor/schemas` in JavaScript. They are a separate gem, with the same version as the SDK:
-
-```ruby
-gem "featurevisor-schemas"
-```
-
-Create one instance per Featurevisor instance, and validate by a schema's key:
-
-```ruby
-require "featurevisor-schemas"
-
-schemas = Featurevisor::Schemas.create(f)
-
-result = schemas.validate("signUp", params)
-
-unless result.valid?
-  result.issues.each { |issue| puts "#{issue.field}: #{issue.message}" }
-end
-```
-
-A value can be hashes with string or symbol keys, arrays and primitives, or a Struct. `parse` returns the value when it passes and raises `Featurevisor::Schemas::ValidationError` with the issues when it does not. `flatten` on a result or an error groups the messages by field name, such as `displayName` or `items.0.name`, for an error response.
-
-Every call reads the current datafile, so a new datafile takes effect at the next validation. `validate(key, value, context: { country: "nl" })` merges a context over the instance's, for rules that change by segment. Validation runs as the schema's evaluation, so a module's `before_evaluation` sees `type` `schema` and the schema's `key`, and context it adds reaches every condition, as it does for flags.
-
-### Handles
-
-`schemas.get("signUp")` returns a schema's handle, and `at` a field's, such as `address.city` or `items[].name`. A handle describes what its rules imply for rendering a form:
-
-```ruby
-sign_up = schemas.get("signUp")
-
-sign_up.fields.map(&:name)             # ["accountType", "displayName", "taxId"], in the schema's order
-sign_up.at("displayName").constraints  # required, min_length and max_length
-sign_up.at("accountType").options      # personal and business, with their titles
-sign_up.at("accountType").kind         # "select"
-```
-
-`constraints.attributes` gives them as HTML attributes, such as `required` and `maxlength`, for a view. `with_input(values)` returns the same handle for the values a form has so far, so its members describe the rules every matching mutation sets, such as a VAT number that becomes required for a business account.
-
-### Messages
-
-Issues are worded by the form's messages, then the schema's, then the application's, then a default in English:
-
-```ruby
-schemas = Featurevisor::Schemas.create(
-  f,
-  messages: { required: "{title} is required" },
-  translate: ->(issue, info) { I18n.t("schemas.#{issue.code}", **issue.params, default: nil) }
-)
-```
-
-A message can also be a lambda of the params and the info. A translator returning `nil` keeps the chosen message.
-
-### Checks in code
-
-Refinements check what rules cannot express, and option sources check a value against choices from the application. Both run after the rules, only where the rules found nothing:
-
-```ruby
-sign_up = schemas.get(
-  "signUp",
-  refine: [
-    Featurevisor::Schemas::Refinement.new(key: "usernameFree", path: "username",
-                                          check: ->(value, info) { !User.exists?(username: value) })
-  ],
-  option_sources: [
-    Featurevisor::Schemas::OptionSource.new(key: "cities", path: "city",
-                                            lookup: ->(value, info) { City.find_by(slug: value)&.then { |city| { title: city.name } } })
-  ]
-)
-```
-
-Checks run in order, after the rules. A lookup that finds nothing reports `enum`, and a check that raises reports `refineError`. `search(query)` on the field's handle returns the source's suggestions.
-
-Handles are safe to share between threads. `close` on the instance stops its subscriptions and removes its module from the Featurevisor instance.
-
-### Patterns
-
-Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `^` and `$` are the start and end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with one `schema_pattern_unsupported` diagnostic. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and so does a schema that follows references more than 128 deep without reading deeper into the value, with `schema_reference_depth`.
-
 ## CLI usage
 
 After adding the gem to your Gemfile as shown in [Install](#install), install it with:
@@ -1083,7 +1014,7 @@ bundle install
 
 Use `bundle exec featurevisor` for a bundled installation, `featurevisor` for a global gem installation, or `bin/featurevisor` from this SDK repository.
 
-The native test runner requires `@featurevisor/cli` 4.0.0 or later and Node.js 24 or later. Install the Node.js CLI in your Featurevisor project:
+The native test runner requires Node.js 24 or later. Install the Node.js CLI in your Featurevisor project:
 
 ```bash
 npm install --save-dev @featurevisor/cli@^4.0.0

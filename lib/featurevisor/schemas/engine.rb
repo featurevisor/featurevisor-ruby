@@ -34,8 +34,9 @@ module Featurevisor
       # The nodes a oneOf's branches resolved to, and the branch that takes each kind of value when no two take the same.
       OneOfKinds = Struct.new(:nodes, :by_kind)
 
-      # References a walk follows inside one another. Only a schema that references itself
-      # without reading deeper into the value gets this far, so the walk fails closed there.
+      # The most references a validation follows inside one another, which limits how deep a value can
+      # nest through them: a tree whose nodes each reference the tree's schema can be 128 levels deep. A loop
+      # of references at one value, which lint rejects, reaches the limit too. Past it, the walk fails closed.
       MAX_REFERENCE_DEPTH = 128
 
       # Issues after which an object's issues could not trust the values they compare, format among them,
@@ -61,12 +62,25 @@ module Featurevisor
         # The field's title, so a message can say {title} is required.
         params = params.merge(title: found.title) unless found.title.nil?
         message = Messages.choose(code, params, path, found, run.sources, own)
-        issue = Issue.new(message, path.dup.freeze, code, params.freeze, run.schema, nil)
-        if run.translate
+        run.issues << Issue.new(message, path.dup.freeze, code, params.freeze, run.schema, nil)
+      end
+
+      # Hands each issue from an index on to the instance's translate, the last step of its wording,
+      # once mutations have named theirs, so a translator sees the mutation too.
+      def translate(run, from = 0)
+        return unless run.translate
+
+        (from...run.issues.length).each do |index|
+          issue = run.issues[index]
           translated = run.translate.call(issue, run.sources.info)
-          issue = issue.with(message: translated) if translated.is_a?(String)
+          run.issues[index] = issue.with(message: translated) if translated.is_a?(String)
         end
-        run.issues << issue
+      end
+
+      # Where a missing field's issue sits: at the field, worded by the messages for that field, with its title.
+      def missing_field(path, mpath, scopes, field, resolver)
+        scopes = own_scopes(field, mpath.length, resolver, scopes.dup)
+        Position.new(path, lookup(mpath, scopes, title_of(field, resolver)))
       end
 
       # A node's annotations, over those of the schema it references, so the reference's own win.
@@ -275,16 +289,12 @@ module Featurevisor
         additional = node[:additionalProperties]
         compiled_additional = additional.is_a?(Hash) ? compile_node(additional, resolver) : nil
         lambda do |value, run, at|
-          if properties
-            required.each do |key|
-              next if value.key?(key)
+          # Each key required lists must be there, whatever properties holds.
+          required.each do |key|
+            next if value.key?(key)
 
-              # A missing key's issue is at the key, worded by the messages for that field, with its title.
-              mpath = at.lookup.mpath + [key]
-              scopes = own_scopes(fields[key], mpath.length, resolver, at.lookup.scopes.dup)
-              missing = Position.new(at.path + [key], lookup(mpath, scopes, title_of(fields[key], resolver)))
-              report(run, missing, "required", { key: key })
-            end
+            missing = missing_field(at.path + [key], at.lookup.mpath + [key], at.lookup.scopes, fields[key], resolver)
+            report(run, missing, "required", { key: key })
           end
           value.each do |key, child|
             if compiled.key?(key)
@@ -373,15 +383,16 @@ module Featurevisor
       # A node's rules by its type: the type itself, then the keywords that type takes.
       def compile_typed(node, resolver)
         type = node[:type].is_a?(String) ? node[:type] : nil
-        known = TYPES.include?(type)
+        # A type this port does not know, a value that is not text among them, fails every value.
+        unknown = node.key?(:type) && !TYPES.include?(type)
         # With a type, only its own keywords can apply, so only they are compiled.
         string = type.nil? || type == "string" ? compile_string(node, resolver) : nil
         number = type.nil? || type == "integer" || type == "number" ? compile_number(node) : nil
         array = type.nil? || type == "array" ? compile_array(node, resolver) : nil
         object = type.nil? || type == "object" ? compile_object(node, resolver) : nil
         lambda do |value, run, at|
-          if known && !type_matches?(type, value)
-            report(run, at, "type", { type: type, received: Values.kind_of(value) })
+          if unknown || (type && !type_matches?(type, value))
+            report(run, at, "type", { type: node[:type], received: Values.kind_of(value) })
             next
           end
           case value
