@@ -659,7 +659,7 @@ Schemas are experimental, so their API may change in a minor release, as in Java
 They are a separate gem, released with the same version as the SDK:
 
 ```ruby
-gem 'featurevisor-schemas', '~> 4.0'
+gem 'featurevisor-schemas', '~> 4.1'
 ```
 
 Create it from the SDK instance. Call it `s`, as the SDK instance is `f`:
@@ -1118,11 +1118,11 @@ Build and verify both gems with:
 $ make build
 ```
 
-The build produces `featurevisor-VERSION.gem` and `featurevisor-openfeature-VERSION.gem`. The artifact verifier confirms that OpenFeature code and dependencies are absent from the base gem and present only in the provider gem.
+The build produces `featurevisor-VERSION.gem`, `featurevisor-schemas-VERSION.gem` and `featurevisor-openfeature-VERSION.gem`. The artifact verifier confirms that OpenFeature code and dependencies are absent from the base gem and present only in the provider gem.
 
 ### Releasing
 
-The next breaking release is `4.0.0` for both gems. Keep both Gemfile lockfiles aligned with the shared version. Run `make test`, `make test-base` and `make build` before tagging. The artefact check verifies the provider's exact dependency on the base gem and their separate contents.
+The next release is `4.1.0` for all three gems. Keep both Gemfile lockfiles aligned with the shared version. Run `make test`, `make test-base` and `make build` before tagging. The artefact check verifies the provider's exact dependency on the base gem and their separate contents.
 
 - Update the shared version in `lib/featurevisor/version.rb`
 - Run `bundle install`
