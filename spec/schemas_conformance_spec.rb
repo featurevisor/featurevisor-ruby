@@ -98,10 +98,10 @@ RSpec.describe "Featurevisor::Schemas on a built datafile" do
       wanted = expected["members"][name]
       expect(handle.path).to eq(wanted["path"]), name
       expect(handle.fields.map(&:name)).to eq(wanted["fieldKeys"]), name
-      expect(handle.kind).to eq(wanted["kind"]), name
+      expect(handle.render_as).to eq(wanted["renderAs"]), name
       expect(handle.reads).to eq(wanted["reads"]), name
       expect(canonical(handle.annotations)).to eq(canonical(wanted["annotations"])), name
-      if handle.kind == "object"
+      if handle.render_as == "object"
         actual_constraints = handle.field_constraints.transform_values { |value| constraints.call(value) }
         actual_options = handle.field_options.transform_values { |options| options.map(&:fields) }
       else

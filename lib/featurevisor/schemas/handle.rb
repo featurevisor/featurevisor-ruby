@@ -151,9 +151,9 @@ module Featurevisor
         options.find { |option| Values.same?(option.value, value) }
       end
 
-      # What the rules make the field, such as "text", "select" or "date-time", or nil for a oneOf of shapes.
-      def kind
-        derive(:kind, nil) { |node| Derived.kind(node, store) }
+      # What the rules say the field renders as, such as "text", "select" or "date-time", or nil for a oneOf of shapes.
+      def render_as
+        derive(:render_as, nil) { |node| Derived.render_as(node, store) }
       end
 
       # Whether an option source suggests choices for this field.

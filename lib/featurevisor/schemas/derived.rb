@@ -123,7 +123,7 @@ module Featurevisor
       end
     end
 
-    # What a handle derives from its node: constraints, choices, kind, field order and annotations.
+    # What a handle derives from its node: constraints, choices, what a field renders as, field order and annotations.
     module Derived
       module_function
 
@@ -263,9 +263,9 @@ module Featurevisor
         Engine.annotations_of(node, resolver) || {}
       end
 
-      # What a node's rules make a field, or nil for a oneOf of shapes.
+      # What a node's rules say a field renders as, or nil for a oneOf of shapes.
       # The nodes on the way are kept, so a schema that comes back to itself, such as a list of such lists, stops.
-      def kind(node, resolver, depth = 0, way = [])
+      def render_as(node, resolver, depth = 0, way = [])
         resolved = Engine.resolve_node(node, resolver)
         return nil if resolved.nil? || depth > 64 || way.any? { |seen| seen.equal?(resolved) }
 
@@ -277,11 +277,11 @@ module Featurevisor
         if resolved[:oneOf].is_a?(Array)
           # A nullable field is what its other branch is.
           rules = non_null_branch(resolved, resolver)
-          return rules && kind(rules, resolver, depth + 1, way)
+          return rules && render_as(rules, resolver, depth + 1, way)
         end
         case resolved[:type]
         when "string" then { "date-time" => "date-time", "semver" => "version" }.fetch(resolved[:format], "text")
-        when "array" then kind(resolved[:items], resolver, depth + 1, way) == "select" ? "multiselect" : "list"
+        when "array" then render_as(resolved[:items], resolver, depth + 1, way) == "select" ? "multiselect" : "list"
         when "integer", "number" then "number"
         when "boolean" then "boolean"
         else object_node?(resolved) ? "object" : nil

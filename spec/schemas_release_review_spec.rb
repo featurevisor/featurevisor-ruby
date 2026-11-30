@@ -50,7 +50,7 @@ RSpec.describe "Featurevisor::Schemas release review" do
       _f, schemas = build(tree: { hash: "t1", type: "object", properties: { name: { type: "string" }, child: { schema: "tree" } } },
                           lists: { hash: "l1", type: "array", items: { schema: "lists" } })
       expect(schemas.get("tree").field_constraints.keys).to eq(%w[name child])
-      expect(schemas.get("lists").kind).to eq("list")
+      expect(schemas.get("lists").render_as).to eq("list")
       expect(schemas.get("lists").options).to eq([])
     end
   end
