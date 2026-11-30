@@ -9,6 +9,7 @@ require_relative "../lib/featurevisor/version"
 version = Featurevisor::VERSION
 base_path = "featurevisor-#{version}.gem"
 provider_path = "featurevisor-openfeature-#{version}.gem"
+schemas_path = "featurevisor-schemas-#{version}.gem"
 
 def inspect_gem(path)
   raise "Missing built gem: #{path}" unless File.file?(path)
@@ -29,6 +30,16 @@ raise "Base gem is missing its CLI" unless base_files.include?("bin/featurevisor
 raise "Provider leaked into base gem" if base_files.include?("lib/featurevisor/openfeature_provider.rb")
 raise "Provider entry point leaked into base gem" if base_files.include?("lib/featurevisor-openfeature.rb")
 raise "Base gem depends on OpenFeature" if base.dependencies.any? { |dependency| dependency.name == "openfeature-sdk" }
+
+schemas, schemas_files = inspect_gem(schemas_path)
+raise "Schemas gem version mismatch" unless schemas.version.to_s == version
+raise "Schemas gem Ruby requirement changed" unless schemas.required_ruby_version == Gem::Requirement.new(">= 3.0.0")
+raise "Schemas leaked into base gem" if base_files.any? { |file| file.start_with?("lib/featurevisor/schemas") || file == "lib/featurevisor-schemas.rb" }
+missing_schemas_files = %w[lib/featurevisor-schemas.rb lib/featurevisor/schemas.rb lib/featurevisor/schemas/engine.rb] - schemas_files
+raise "Schemas gem is missing: #{missing_schemas_files.join(', ')}" unless missing_schemas_files.empty?
+schemas_dependency = schemas.dependencies.find { |dependency| dependency.name == "featurevisor" }
+raise "Schemas must depend on matching Featurevisor version" unless schemas_dependency&.requirement == Gem::Requirement.new("= #{version}")
+raise "Schemas must depend on Featurevisor only" unless schemas.dependencies.map(&:name) == ["featurevisor"]
 
 expected_provider_files = %w[lib/featurevisor-openfeature.rb lib/featurevisor/openfeature_provider.rb]
 missing_provider_files = expected_provider_files - provider_files
@@ -80,6 +91,24 @@ Dir.mktmpdir("featurevisor-packaged-") do |directory|
     chdir: directory
   )
   raise "Packaged provider could not load its separate core gem: #{stdout}#{stderr}" unless status.success?
+
+  schemas_directory = File.join(directory, "schemas")
+  Gem::Package.new(schemas_path).extract_files(schemas_directory)
+  schemas_script = <<~RUBY
+    require "featurevisor-schemas"
+    instance = Featurevisor.create_featurevisor(log_level: "fatal", datafile: {
+      schemaVersion: "4", revision: "packaged", segments: {}, features: {},
+      schemas: { signUp: { type: "object", properties: { email: { type: "string" } }, required: ["email"] } }
+    })
+    schemas = Featurevisor::Schemas.create(instance)
+    abort "Packaged schemas validation failed" unless schemas.validate("signUp", {}).issues.map(&:code) == ["required"]
+  RUBY
+  stdout, stderr, status = Open3.capture3(
+    {"RUBYOPT" => nil, "RUBYLIB" => nil, "BUNDLE_GEMFILE" => nil},
+    RbConfig.ruby, "--disable-gems", "-I", File.join(base_directory, "lib"), "-I", File.join(schemas_directory, "lib"), "-e", schemas_script,
+    chdir: directory
+  )
+  raise "Packaged schemas could not load beside the core gem: #{stdout}#{stderr}" unless status.success?
 end
 
-puts "Verified #{base_path} and #{provider_path}"
+puts "Verified #{base_path}, #{provider_path} and #{schemas_path}"

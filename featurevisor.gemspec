@@ -19,7 +19,8 @@ Gem::Specification.new do |spec|
   }
 
   spec.files         = (Dir.glob("lib/**/*") + Dir.glob("bin/**/*") + %w[README.md LICENSE]).reject do |file|
-    file == "lib/featurevisor/openfeature_provider.rb" || file == "lib/featurevisor-openfeature.rb"
+    file == "lib/featurevisor/openfeature_provider.rb" || file == "lib/featurevisor-openfeature.rb" ||
+      file == "lib/featurevisor-schemas.rb" || file == "lib/featurevisor/schemas.rb" || file.start_with?("lib/featurevisor/schemas/")
   end
   spec.bindir        = "bin"
   spec.executables   = ["featurevisor"]

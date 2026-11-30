@@ -22,6 +22,23 @@ RSpec.describe "sdk: instance" do
     expect(sdk.get_feature_keys).to eq([])
   end
 
+  it "subscribes to events with a block or a callable" do
+    sdk = Featurevisor.create_featurevisor(log_level: "fatal")
+    seen = []
+
+    from_block = sdk.on("context_set") { |event| seen << [:block, event[:context]] }
+    sdk.on("context_set", ->(event) { seen << [:callable, event[:context]] })
+    sdk.set_context({ country: "nl" })
+    from_block.call
+    sdk.set_context({ country: "de" })
+
+    expect(seen).to eq([
+      [:block, { country: "nl" }],
+      [:callable, { country: "nl" }],
+      [:callable, { country: "de" }]
+    ])
+  end
+
   it "reports lifecycle mutation diagnostics" do
     diagnostics = []
     sdk = Featurevisor.create_featurevisor(

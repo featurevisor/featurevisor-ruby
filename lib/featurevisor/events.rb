@@ -49,6 +49,7 @@ module Featurevisor
           revisionChanged: previous_revision != new_revision,
           features: new_feature_keys,
           variables: new_variable_keys,
+          segments: new_reader.get_segment_keys,
           replaced: replace
         }
       end
@@ -124,9 +125,80 @@ module Featurevisor
         revisionChanged: previous_revision != new_revision,
         features: all_affected_features,
         variables: all_affected_variables,
+        # The dependency changes add features and variables only, so these are the changed definitions.
+        segments: changed_segments,
         replaced: replace
       }
     end
 
+    # How deep two context values are compared. A value nested deeper, such as
+    # one that contains itself, counts as changed.
+    ATTRIBUTE_VALUE_DEPTH = 64
+
+    # The top level keys whose values differ between two contexts, compared by
+    # value. A merge can change only the keys it carries, given as incoming, and
+    # a replace any key of either context. nil is a value, so a key set to nil
+    # where it was absent has changed.
+    def self.get_changed_context_keys(previous, next_context, incoming = nil)
+      if previous.equal?(next_context) || previous.equal?(incoming)
+        # The stored context given back may have been changed in place, so every
+        # key in it may have changed.
+        return previous.keys + next_context.keys.reject { |key| previous.key?(key) }
+      end
+
+      if incoming
+        return incoming.keys.select do |key|
+          !previous.key?(key) || !same_attribute_value?(previous[key], next_context[key], 0)
+        end
+      end
+
+      previous.keys.select do |key|
+        !next_context.key?(key) || !same_attribute_value?(previous[key], next_context[key], 0)
+      end + next_context.keys.reject { |key| previous.key?(key) }
+    end
+
+    # Whether an attribute keeps its value. Numbers compare by numeric value,
+    # hashes key by key and arrays item by item. A hash or array given again as
+    # the same object counts as changed, since it may have been changed in place.
+    def self.same_attribute_value?(before, after, depth)
+      return !(before.is_a?(Hash) || before.is_a?(Array)) if before.equal?(after)
+      return false if depth > ATTRIBUTE_VALUE_DEPTH
+
+      case before
+      when Hash
+        after.is_a?(Hash) && before.size == after.size &&
+          before.all? { |key, value| after.key?(key) && same_attribute_value?(value, after[key], depth + 1) }
+      when Array
+        after.is_a?(Array) && before.size == after.size &&
+          before.each_index.all? { |index| same_attribute_value?(before[index], after[index], depth + 1) }
+      when Numeric
+        after.is_a?(Numeric) && before == after
+      else
+        before.instance_of?(after.class) && before == after
+      end
+    end
+
+
+    # The changed entries of every section in either datafile, by hash: added,
+    # changed or, on replace, removed. The first datafile reports every entry.
+    def self.get_changed_sections(previous_reader, new_reader)
+      names = (previous_reader.sections.select { |_, value| value.is_a?(Hash) }.keys +
+               new_reader.sections.select { |_, value| value.is_a?(Hash) }.keys).uniq
+      names.each_with_object({}) do |name, sections|
+        before = previous_reader.get_section(name) || {}
+        after = new_reader.get_section(name) || {}
+        sections[name.to_s] = if before.empty?
+                                after.keys.map(&:to_s)
+                              else
+                                changed = before.keys.select do |key|
+                                  entry = before[key]
+                                  next_entry = after[key]
+                                  !after.key?(key) || !entry.is_a?(Hash) || !next_entry.is_a?(Hash) ||
+                                    entry[:hash].to_s.empty? || next_entry[:hash].to_s.empty? || entry[:hash] != next_entry[:hash]
+                                end
+                                (changed + (after.keys - before.keys)).map(&:to_s)
+                              end
+      end
+    end
   end
 end

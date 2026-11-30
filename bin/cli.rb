@@ -56,7 +56,7 @@ module FeaturevisorCLI
           options.key_pattern = v
         end
 
-        opts.on("--entity-type=TYPE", "--entityType=TYPE", %w[feature segment variable scenario], "Filter tests by entity type") do |v|
+        opts.on("--entity-type=TYPE", "--entityType=TYPE", %w[feature segment variable scenario schema], "Filter tests by entity type") do |v|
           options.entity_type = v
         end
 

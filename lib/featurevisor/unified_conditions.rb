@@ -36,7 +36,8 @@ module Featurevisor
         end
       end
       if conditions.key?(:feature)
-        clean = options.reject { |key, _| %i[feature_key variable_key default_variable_value default_variation_value].include?(key) }
+        # A package's entry key stays with the package, never with the features its conditions read.
+        clean = options.reject { |key, _| %i[feature_key variable_key default_variable_value default_variation_value key __featurevisor_entry_key].include?(key) }
         clean = clean.merge(__featurevisor_prerequisite: true, dependency_purpose: "condition")
         flag = Evaluate.evaluate_with_modules(clean.merge(type: "flag", feature_key: conditions[:feature]))
         enabled = conditions[:enabled].nil? ? true : conditions[:enabled]

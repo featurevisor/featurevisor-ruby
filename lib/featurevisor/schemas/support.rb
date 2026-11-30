@@ -1,0 +1,446 @@
+# frozen_string_literal: true
+
+require "json"
+
+module Featurevisor
+  module Schemas
+    # Field paths as form libraries write them: address.city, items.0.name, items[].name, labels.*.
+    module Paths
+      Step = Struct.new(:kind, :key, :index) do
+        def part
+          case kind
+          when :key then key
+          when :index then index.to_s
+          when :items then "[]"
+          else "*"
+          end
+        end
+      end
+
+      INDEX = /\A(?:0|[1-9][0-9]{0,8})\z/
+      ITEMS = Step.new(:items, nil, nil).freeze
+      VALUES = Step.new(:values, nil, nil).freeze
+
+      module_function
+
+      # A step's text is *, an index or a key, read before a bracket's quotes go, so ["0"] is the key 0.
+      def step(text, name = text)
+        return VALUES if text == "*"
+        return Step.new(:index, nil, text.to_i) if INDEX.match?(text)
+
+        Step.new(:key, name, nil)
+      end
+
+      # Whether parse reads a key as that one key, so 2fa does and 2, * and a.b do not.
+      def reads_as_key?(key)
+        !key.empty? && key != "*" && !INDEX.match?(key) && !key.match?(/[.\[\]]/)
+      end
+
+      # A number after a dot or in brackets is an index, so items.0 and items[0] are the same.
+      def parse(path)
+        steps = []
+        key = +""
+        index = 0
+        path = path.to_s
+        while index < path.length
+          character = path[index]
+          if character == "."
+            steps << step(key) unless key.empty?
+            key = +""
+            index += 1
+          elsif character == "["
+            steps << step(key) unless key.empty?
+            key = +""
+            finish = path.index("]", index)
+            inside = finish ? path[(index + 1)...finish] : path[(index + 1)..]
+            steps << (inside.empty? ? ITEMS : step(inside, inside.delete_prefix('"').delete_prefix("'").delete_suffix('"').delete_suffix("'")))
+            index = finish ? finish + 1 : path.length
+          else
+            key << character
+            index += 1
+          end
+        end
+        steps << step(key) unless key.empty?
+        steps
+      end
+
+      def format_steps(steps)
+        format_path(steps.map(&:part)).gsub(".[]", "[]")
+      end
+
+      # The keys and indexes of a path joined with dots.
+      def format_path(path)
+        path.map(&:to_s).join(".")
+      end
+
+      # A field's message path: keys, [] for items and * for an open object's values.
+      def message_path(field)
+        parse(field).map { |step| step.kind == :key ? step.key : (step.kind == :values ? "*" : "[]") }
+      end
+
+      def at_or_inside?(inner, outer)
+        inner.length >= outer.length && outer.each_with_index.all? { |part, index| inner[index].to_s == part.to_s }
+      end
+
+      def matches_steps?(path, steps)
+        return false if path.length < steps.length
+
+        steps.each_with_index.all? do |step, index|
+          case step.kind
+          when :index then path[index].to_s == step.index.to_s
+          when :key then path[index].to_s == step.key
+          else true
+          end
+        end
+      end
+
+      def steps_of(path)
+        path.map { |part| part.is_a?(Integer) ? Step.new(:index, nil, part) : Step.new(:key, part.to_s, nil) }
+      end
+    end
+
+    # How issues are worded: the form's messages, then the schema's, then the application's, then the default.
+    module Messages
+      Scope = Struct.new(:messages, :base)
+      Lookup = Struct.new(:mpath, :scopes, :title, :own)
+      Sources = Struct.new(:form, :app, :info)
+      SEPARATOR = "\u001f"
+      PLACEHOLDER = /\{\{|\}\}|\{([^{}]*)\}/
+      LIST_PLACEHOLDER = /\{(?:options|titles)\}/
+      TYPE_NAMES = {
+        "string" => "a string", "integer" => "an integer", "number" => "a number", "boolean" => "a boolean",
+        "object" => "an object", "array" => "an array", "primitive" => "a string, number, boolean or null"
+      }.freeze
+
+      module_function
+
+      def form_messages(messages)
+        (messages || {}).each_with_object({}) do |(field, codes), by_path|
+          (by_path[Paths.message_path(field.to_s).join(SEPARATOR)] ||= {}).merge!(codes.transform_keys(&:to_s))
+        end
+      end
+
+      def navigate(messages, steps, from)
+        node = messages
+        steps[from..].each do |step|
+          return nil unless node.is_a?(Hash)
+
+          node = Values.child(node, step)
+        end
+        node.is_a?(Hash) ? node : nil
+      end
+
+      def format_param(value)
+        case value
+        when Array then value.map { |item| format_param(item) }.join(", ")
+        when String then value
+        when nil then "null"
+        when true, false then value.to_s
+        when Integer, Float then Values.number_text(value)
+        else Values.stringify(value)
+        end
+      end
+
+      # Fills {name} from params. Lists are joined with commas, and {{ and }} write braces.
+      def fill(template, params)
+        template.gsub(PLACEHOLDER) do |match|
+          next "{" if match == "{{"
+          next "}" if match == "}}"
+
+          name = Regexp.last_match(1).to_sym
+          # A name the params lack fills nothing, as undefined does in JavaScript.
+          params.key?(name) ? format_param(params[name]) : ""
+        end
+      end
+
+      def apply(message, params, info)
+        message.respond_to?(:call) ? message.call(params, info) : fill(message.to_s, params)
+      end
+
+      def param(params, name)
+        params.key?(name) ? format_param(params[name]) : "undefined"
+      end
+
+      def subject(path)
+        path.empty? ? "Value" : "Value at #{JSON.generate(Paths.format_path(path))}"
+      end
+
+      # The default wording of each issue, in lint's English.
+      def default_message(code, params, path)
+        at = subject(path)
+        case code
+        when "type" then "#{at} must be #{TYPE_NAMES.fetch(params[:type].to_s) { format_param(params[:type]) }} (got #{param(params, :received)})."
+        when "const" then "#{at} must equal #{Values.stringify(params[:const])}."
+        when "enum"
+          listed = params.key?(:titles) ? params[:titles] : params[:options]
+          # An option source's lookup knows no list to name.
+          return "#{at} is not one of its choices." unless listed.is_a?(Array)
+
+          "#{at} must be one of #{listed.map { |option| option.is_a?(String) ? option : Values.stringify(option) }.join(", ")}."
+        when "minimum" then "#{at} must be at least #{param(params, :minimum)} (got #{param(params, :value)})."
+        when "maximum" then "#{at} must be at most #{param(params, :maximum)} (got #{param(params, :value)})."
+        when "minLength" then "#{at} must be at least #{param(params, :minLength)} characters long (got #{param(params, :length)})."
+        when "maxLength" then "#{at} must be at most #{param(params, :maxLength)} characters long (got #{param(params, :length)})."
+        when "pattern" then "#{at} does not match the expected pattern."
+        when "format"
+          params[:format] == "date-time" ? "#{at} must be a timestamp such as 2026-01-31T09:00:00Z." : "#{at} must be a version such as 1.2.3."
+        when "minItems" then "#{at} must have at least #{param(params, :minItems)} #{params[:minItems] == 1 ? "item" : "items"} (got #{param(params, :count)})."
+        when "maxItems" then "#{at} must have at most #{param(params, :maxItems)} #{params[:maxItems] == 1 ? "item" : "items"} (got #{param(params, :count)})."
+        when "uniqueItems" then "#{at} must not repeat items (item #{param(params, :index)} repeats an earlier one)."
+        when "required" then "#{at} is required."
+        when "additionalProperties" then "#{at} is not allowed."
+        when "oneOf"
+          params[:matches] == 0 ? "#{at} does not match any of the allowed shapes." : "#{at} must match exactly one of the allowed shapes (matched #{param(params, :matches)})."
+        when "refine" then "#{at} is not valid."
+        when "refineError" then "#{at} could not be checked."
+        when "schemaNotFound"
+          if params.key?(:field)
+            "Field #{Values.stringify(params[:field])} was not found in schema #{Values.stringify(params[:schema])}."
+          else
+            "Schema #{Values.stringify(params[:schema])} was not found."
+          end
+        else "#{at} is not valid."
+        end
+      end
+
+      # Only text or a function words an issue, so any other value from the application or a form is passed over.
+      def wording?(message)
+        message.is_a?(String) || message.is_a?(Symbol) || message.respond_to?(:call)
+      end
+
+      def fits?(message, listless)
+        !listless || !message.is_a?(String) || !LIST_PLACEHOLDER.match?(message)
+      end
+
+      # The message an issue carries, the first of: a check's own message, the
+      # form's for the field, the schema's from the outside in, an issue entry's
+      # own, the application's for the code, and the default. A message is for the
+      # field it names, never for fields inside it.
+      def choose(code, params, path, lookup, sources, own_message = nil)
+        return fill(own_message, params) unless own_message.nil?
+
+        # An option source's enum names no list, so a wording that fills one in is passed over.
+        listless = code == "enum" && !params.key?(:options) && !params.key?(:titles)
+        form = sources.form.dig(lookup.mpath.join(SEPARATOR), code)
+        return apply(form, params, sources.info) if wording?(form) && fits?(form, listless)
+
+        lookup.scopes.each do |scope|
+          next if scope.base > lookup.mpath.length
+
+          template = navigate(scope.messages, lookup.mpath, scope.base)&.dig(code.to_sym)
+          return fill(template, params) if template.is_a?(String) && fits?(template, listless)
+        end
+        return fill(lookup.own, params) if lookup.own.is_a?(String) && fits?(lookup.own, listless)
+
+        app = sources.app[code]
+        return apply(app, params, sources.info) if wording?(app) && fits?(app, listless)
+
+        default_message(code, params, path)
+      end
+    end
+
+    # Schema patterns, written for JavaScript's RegExp with the u flag, compiled to
+    # mean the same in Ruby's Onigmo. Both read code points, so ^.$ takes an emoji
+    # in each. Without the rewrites, Onigmo's ^ and $ match at every line, its .
+    # takes \r, its \s misses NBSP and the BOM, \h is a hex digit, and && inside a
+    # class intersects. What the u flag rejects, such as an escaped letter without
+    # a meaning or a lone brace, does not compile here either, so it fails every
+    # value as it does in JavaScript.
+    module Patterns
+      SPACES = "\\t\\n\\x0B\\f\\r \\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000\\uFEFF"
+      NOT_SPACES = "\\x00-\\x08\\x0E-\\x1F\\x21-\\x7F\\u0080-\\u009F\\u00A1-\\u167F\\u1681-\\u1FFF\\u200B-\\u2027\\u202A-\\u202E" \
+                   "\\u2030-\\u205E\\u2060-\\u2FFF\\u3001-\\uFEFE\\uFF00-\\u{10FFFF}"
+      NOT_DIGITS = "\\x00-\\x2F\\x3A-\\x7F\\u0080-\\u{10FFFF}"
+      NOT_WORD = "\\x00-\\x2F\\x3A-\\x40\\x5B-\\x5E\\x60\\x7B-\\x7F\\u0080-\\u{10FFFF}"
+      FAILED = Object.new.freeze
+      @cache = {}
+      @mutex = Mutex.new
+
+      module_function
+
+      # The pattern compiled, or nil when Ruby cannot compile it.
+      def compile(source)
+        cached = @mutex.synchronize { @cache[source] }
+        if cached.nil?
+          cached = begin
+            translated = translate(source)
+            translated ? Regexp.new(translated) : FAILED
+          rescue RegexpError, ArgumentError
+            FAILED
+          end
+          @mutex.synchronize { @cache[source] = cached if @cache.size < 4096 }
+        end
+        cached.equal?(FAILED) ? nil : cached
+      end
+
+      def quantifier_end(source, start)
+        index = start + 1
+        index += 1 while index < source.length && source[index].match?(/[0-9]/)
+        return nil if index == start + 1 || index >= source.length
+        return index if source[index] == "}"
+        return nil unless source[index] == ","
+
+        index += 1
+        index += 1 while index < source.length && source[index].match?(/[0-9]/)
+        index < source.length && source[index] == "}" ? index : nil
+      end
+
+      # Characters the u flag lets an escape name as themselves, besides - in a class.
+      SYNTAX = "^$\\.*+?()[]{}|/"
+
+      # JavaScript's pattern in Onigmo's syntax, or nil for one the u flag rejects.
+      def translate(source)
+        out = +""
+        in_class = false
+        # The class's last item, which a dash can make the low end of a range, and whether one waits for its high end.
+        last_atom = nil
+        range_pending = false
+        # Notes an item of a class, refusing a range bounded by a class such as \d, as u does.
+        class_item = lambda do |atom|
+          next true unless in_class
+
+          if range_pending
+            next false if atom == :class_escape || last_atom == :class_escape
+
+            last_atom = nil
+            range_pending = false
+          else
+            last_atom = atom
+          end
+          true
+        end
+        index = 0
+        while index < source.length
+          current = source[index]
+          if current == "\\"
+            return nil if index + 1 >= source.length
+
+            code = source[index + 1]
+            index += 2
+            return nil unless class_item.call("dDwWsS".include?(code) ? :class_escape : :character)
+
+            out << case code
+                   when "d" then in_class ? "0-9" : "[0-9]"
+                   when "D" then in_class ? NOT_DIGITS : "[^0-9]"
+                   when "w" then in_class ? "A-Za-z0-9_" : "[A-Za-z0-9_]"
+                   when "W" then in_class ? NOT_WORD : "[^A-Za-z0-9_]"
+                   when "s" then in_class ? SPACES : "[#{SPACES}]"
+                   when "S" then in_class ? NOT_SPACES : "[^#{SPACES}]"
+                   when "v" then "\\x0B"
+                   when "b" then in_class ? "\\x08" : "\\b"
+                   when "B"
+                     return nil if in_class
+
+                     "\\B"
+                   when "n", "r", "t", "f" then "\\#{code}"
+                   when "u"
+                     hexadecimal = source[index, 4]
+                     if hexadecimal&.match?(/\A\h{4}\z/)
+                       index += 4
+                       "\\u#{hexadecimal}"
+                     elsif source[index] == "{" && (finish = source.index("}", index)) &&
+                           source[(index + 1)...finish].match?(/\A\h+\z/) &&
+                           source[(index + 1)...finish].hex <= 0x10FFFF
+                       digits = source[(index + 1)...finish]
+                       index = finish + 1
+                       "\\u{#{digits}}"
+                     else
+                       return nil
+                     end
+                   when "x"
+                     hexadecimal = source[index, 2]
+                     return nil unless hexadecimal&.match?(/\A\h{2}\z/)
+
+                     index += 2
+                     "\\x#{hexadecimal}"
+                   when "c"
+                     letter = source[index]
+                     return nil unless letter&.match?(/\A[A-Za-z]\z/)
+
+                     index += 1
+                     format("\\x%02X", letter.ord % 32)
+                   when "0"
+                     return nil if source[index]&.match?(/[0-9]/)
+
+                     "\\x00"
+                   when /\A[1-9]\z/
+                     # A back reference, which lint refuses in delivered schemas.
+                     "\\#{code}"
+                   else
+                     # The u flag rejects an escape without a meaning, such as \a or \- outside a class.
+                     return nil unless SYNTAX.include?(code) || (in_class && code == "-")
+
+                     Regexp.escape(code).then { |escaped| escaped == code ? "\\#{code}" : escaped }
+                   end
+            next
+          end
+          if in_class
+            if current == "]"
+              in_class = false
+              out << "]"
+              index += 1
+              next
+            end
+            ranges = false
+            if current == "-" && last_atom && !range_pending && index + 1 < source.length && source[index + 1] != "]"
+              range_pending = true
+              ranges = true
+            elsif !class_item.call(:character)
+              return nil
+            end
+            if current == "[" || current == "&" || (current == "-" && !ranges)
+              # Onigmo nests classes on [ and intersects them on &&, where JavaScript reads the characters.
+              # A dash that is no range is escaped too, since Onigmo warns about one it must guess at.
+              out << "\\" << current
+            else
+              out << current
+            end
+            index += 1
+            next
+          end
+          case current
+          when "["
+            if source[index, 3] == "[^]"
+              # Any character, as JavaScript reads an empty negated class.
+              out << "[\\x00-\\u{10FFFF}]"
+              index += 3
+              next
+            elsif source[index, 2] == "[]"
+              # Nothing, as JavaScript reads an empty class.
+              out << "(?!)"
+              index += 2
+              next
+            end
+            in_class = true
+            last_atom = nil
+            range_pending = false
+            out << "["
+            if source[index + 1] == "^"
+              out << "^"
+              index += 1
+            end
+          when "^" then out << "\\A"
+          when "$" then out << "\\z"
+          when "." then out << "[^\\n\\r\\u2028\\u2029]"
+          when "{"
+            finish = quantifier_end(source, index)
+            return nil unless finish
+
+            out << source[index..finish]
+            index = finish
+          when "}", "]" then return nil
+          else out << current
+          end
+          index += 1
+        end
+        out
+      end
+
+      def match?(regex, text)
+        regex.match?(text)
+      rescue ArgumentError, Encoding::CompatibilityError
+        false
+      end
+    end
+  end
+end

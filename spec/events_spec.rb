@@ -73,7 +73,7 @@ RSpec.describe Featurevisor::Events do
       expect(Featurevisor.const_get(:Dependencies)).not_to receive(:create_index)
       expect(described_class.get_params_for_datafile_set_event(previous, current, true)).to eq(
         revision: "loaded", previousRevision: "empty", revisionChanged: true,
-        features: %i[subject gate], variables: [:policy], replaced: true
+        features: %i[subject gate], variables: [:policy], segments: [], replaced: true
       )
     end
 
@@ -107,6 +107,7 @@ RSpec.describe Featurevisor::Events do
         revisionChanged: true,
         features: %i[feature1 feature2],
         variables: [],
+        segments: [],
         replaced: false
       })
     end
@@ -136,6 +137,7 @@ RSpec.describe Featurevisor::Events do
         revisionChanged: true,
         features: %i[feature2 feature3],
         variables: [],
+        segments: [],
         replaced: false
       })
     end
@@ -163,6 +165,7 @@ RSpec.describe Featurevisor::Events do
         revisionChanged: true,
         features: %i[feature1 feature2],
         variables: [],
+        segments: [],
         replaced: false
       })
     end

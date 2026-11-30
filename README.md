@@ -1,49 +1,56 @@
 # Featurevisor Ruby SDK <!-- omit in toc -->
 
-Use the Featurevisor Ruby SDK to evaluate flags, variations and variables in Ruby applications.
+The Featurevisor Ruby SDK evaluates flags, variations and variables in Ruby applications, from a datafile it holds in memory.
 
 ## Table of contents <!-- omit in toc -->
 
-- [Installation](#installation)
-- [Initialization](#initialization)
-  - [Public API](#public-api)
-  - [Evaluation types](#evaluation-types)
+- [Install](#install)
+- [Create an instance](#create-an-instance)
+  - [Concurrency](#concurrency)
 - [Context](#context)
-  - [Setting initial context](#setting-initial-context)
-  - [Setting after initialization](#setting-after-initialization)
-  - [Replacing existing context](#replacing-existing-context)
-  - [Manually passing context](#manually-passing-context)
-- [Check if enabled](#check-if-enabled)
-- [Getting variation](#getting-variation)
-- [Getting variables](#getting-variables)
-  - [Getting feature variables](#getting-feature-variables)
-  - [Type specific methods](#type-specific-methods)
-  - [Getting global variables](#getting-global-variables)
-- [Conditions](#conditions)
-- [Composition](#composition)
-- [Getting evaluations](#getting-evaluations)
-- [Sticky](#sticky)
-  - [Initialize with sticky](#initialize-with-sticky)
-  - [Set sticky afterwards](#set-sticky-afterwards)
-- [Setting datafile](#setting-datafile)
-  - [Merging by default](#merging-by-default)
-  - [Replacing](#replacing)
-  - [Loading datafiles on demand](#loading-datafiles-on-demand)
-  - [Updating datafile](#updating-datafile)
-  - [Interval-based update](#interval-based-update)
-- [Diagnostics](#diagnostics)
-  - [Levels](#levels)
-  - [Handler](#handler)
+- [Check a flag](#check-a-flag)
+- [Get a variation](#get-a-variation)
+- [Get a variable](#get-a-variable)
+  - [Typed methods](#typed-methods)
+  - [Composed variables](#composed-variables)
+- [Default values](#default-values)
+- [Evaluate everything at once](#evaluate-everything-at-once)
+  - [Hand results from server to client](#hand-results-from-server-to-client)
+- [Sticky values](#sticky-values)
+- [Update the datafile](#update-the-datafile)
+  - [Merge or replace](#merge-or-replace)
+  - [Refresh on an interval](#refresh-on-an-interval)
+- [Child instances](#child-instances)
 - [Events](#events)
   - [`datafile_set`](#datafile_set)
   - [`context_set`](#context_set)
-  - [`sticky_features_set` and `sticky_variables_set`](#sticky_features_set-and-sticky_variables_set)
+  - [`sticky_features_set`](#sticky_features_set)
+  - [`sticky_variables_set`](#sticky_variables_set)
   - [`error`](#error)
+- [Diagnostics](#diagnostics)
+  - [Evaluation errors](#evaluation-errors)
 - [Evaluation details](#evaluation-details)
+  - [Evaluation reasons](#evaluation-reasons)
 - [Modules](#modules)
-  - [Defining a module](#defining-a-module)
-  - [Registering modules](#registering-modules)
-- [Child instance](#child-instance)
+  - [Dependency evaluations](#dependency-evaluations)
+  - [Register a module](#register-a-module)
+  - [Read the datafile from a module](#read-the-datafile-from-a-module)
+- [Schemas](#schemas)
+  - [Create a schemas instance](#create-a-schemas-instance)
+  - [Validate a value](#validate-a-value)
+  - [Read the issues](#read-the-issues)
+  - [Get a handle](#get-a-handle)
+  - [Read constraints and choices](#read-constraints-and-choices)
+  - [Read annotations](#read-annotations)
+  - [Follow the values typed so far](#follow-the-values-typed-so-far)
+  - [Choose the messages](#choose-the-messages)
+  - [Check in code](#check-in-code)
+  - [Options from your application](#options-from-your-application)
+  - [Validate on the server](#validate-on-the-server)
+  - [Listen for changes](#listen-for-changes)
+  - [Patterns](#patterns)
+  - [Failing closed](#failing-closed)
+  - [Fields validated alone](#fields-validated-alone)
 - [Close](#close)
 - [OpenFeature](#openfeature)
 - [CLI usage](#cli-usage)
@@ -60,824 +67,879 @@ Use the Featurevisor Ruby SDK to evaluate flags, variations and variables in Rub
 
 <!-- FEATUREVISOR_DOCS_BEGIN -->
 
-## Installation
+## Install
 
-Upgrading an existing application? Follow the [Ruby migration guide](https://featurevisor.com/docs/migrations/v4/ruby/).
-
-Add this line to your application's Gemfile:
+Add the gem to your application's Gemfile:
 
 ```ruby
 gem 'featurevisor', '~> 4.0'
 ```
 
-And then execute:
+Then run `bundle install`, or install it yourself with `gem install featurevisor -v "~> 4.0"`. Upgrading an existing application? Follow the [Ruby migration guide](https://featurevisor.com/docs/migrations/v4/ruby/).
 
-```bash
-bundle install
-```
+## Create an instance
 
-Or install it yourself as:
-
-```bash
-gem install featurevisor -v "~> 4.0"
-```
-
-## Initialization
-
-The SDK can be initialized by passing [datafile](https://featurevisor.com/docs/building-datafiles/) content directly:
+Fetch a [datafile](https://featurevisor.com/docs/building-datafiles/) and create an instance with it:
 
 ```ruby
 require 'featurevisor'
 require 'net/http'
 require 'json'
 
-# Fetch datafile from URL
-datafile_url = 'https://cdn.yoursite.com/featurevisor-all.json'
+datafile_url = 'https://cdn.example.com/featurevisor-all.json'
 response = Net::HTTP.get_response(URI(datafile_url))
 unless response.is_a?(Net::HTTPSuccess)
   raise "Datafile request failed: HTTP #{response.code}"
 end
 
-# Parse JSON with symbolized keys (required)
 datafile_content = JSON.parse(response.body, symbolize_names: true)
 
-# Create SDK instance
 f = Featurevisor.create_featurevisor(
   datafile: datafile_content
 )
 begin
-  puts f.is_enabled('checkout', { userId: '123' })
+  puts f.is_enabled('checkout', { userId: 'user-4' })
 ensure
   f.close
 end
 ```
 
-Network errors, unsuccessful HTTP responses and invalid JSON stop initialization. Handle these exceptions at your application's startup boundary.
+This example closes the instance at once. In a long running application, keep it for every evaluation and close it at shutdown. Parse a datafile with `symbolize_names: true`, which the SDK needs, or pass the JSON string and let the SDK parse it. Every option is optional, so an instance can start without a datafile and [receive one later](#update-the-datafile):
 
-**Important**: When parsing JSON datafiles, you must use `symbolize_names: true` to ensure proper key handling by the SDK.
+| Option                                | Sets                             |
+| ------------------------------------- | -------------------------------- |
+| `datafile`                            | The datafile to evaluate         |
+| `context`                             | The [instance context](#context) |
+| `sticky_features`, `sticky_variables` | [Sticky values](#sticky-values)  |
+| `log_level`, `on_diagnostic`          | [Diagnostics](#diagnostics)      |
+| `modules`                             | [Modules](#modules)              |
 
-Pass a JSON string for the SDK to parse:
+Create one instance and reuse it. On a server that handles many users, give each request a [child instance](#child-instances).
 
-```ruby
-# Option 1: Parse JSON yourself (recommended)
-datafile_content = JSON.parse(json_string, symbolize_names: true)
-f = Featurevisor.create_featurevisor(datafile: datafile_content)
+### Concurrency
 
-# Option 2: Pass JSON string directly (automatic parsing)
-f = Featurevisor.create_featurevisor(datafile: json_string)
-```
-
-### Public API
-
-The main runtime API is `Featurevisor.create_featurevisor`:
-
-```ruby
-f = Featurevisor.create_featurevisor(
-  datafile: datafile_content
-)
-```
-
-Most applications only need this factory and the returned `Featurevisor::Instance`. Public extension and observability APIs include modules, diagnostics, events, and the datafile structures accepted by the factory.
-
-Concurrent evaluations and a single background datafile refresh writer are supported on MRI. Warm entity reads rely on MRI's execution model. Thread safety is not guaranteed on other Ruby implementations. CI covers MRI 3.0 and 3.4. Serialize writer operations. Do not change context, sticky state or modules, or close the instance, concurrently with evaluations on other threads. Module, event, and diagnostic callbacks must synchronize mutable state that they capture.
-
-### Evaluation types
-
-Featurevisor evaluates four kinds of values:
-
-- [**Flag**](#check-if-enabled) (`true` or `false`): whether the feature is enabled or not
-- [**Variation**](#getting-variation) (`String`): the variation of the feature (if any)
-- [**Feature variable**](#getting-feature-variables): a configuration value owned by a feature
-- [**Global variable**](#getting-global-variables): a configuration value evaluated independently of a feature
-
-These evaluations are run against the provided context.
+On MRI, evaluations are safe from many threads, with one thread refreshing the datafile, since warm reads rely on MRI's execution model. Other Ruby implementations are not guaranteed. Apply changes, such as `set_datafile`, `set_context`, `set_sticky_features`, `set_sticky_variables`, `add_module`, `remove_module` and `close`, from one thread at a time, never during evaluations. Module, event and diagnostic callbacks synchronize any state of their own.
 
 ## Context
 
-Contexts are [attribute](https://featurevisor.com/docs/attributes/) values you pass to the SDK for evaluating [features](https://featurevisor.com/docs/features/) against.
+Context is a plain hash of [attribute](https://featurevisor.com/docs/attributes/) values, with symbol keys. The instance keeps a context of its own, and each evaluation can add to it.
 
-Conditions compare these attributes using the [operators](https://featurevisor.com/docs/operators/), including `empty` and `notEmpty`.
-
-Date comparisons with `before` and `after` accept portable timestamp strings, `Time` and `DateTime`. Native values are compared by their instant and truncated to milliseconds without rounding. Both the native written year and the UTC year must be within 1 to 9999. Native offsets must have a magnitude of at most 14 hours, including any seconds or fractions supported by the type. Offsets within that limit retain their full precision. A plain `Date` is not accepted because it has no time or offset. Pass `Time.utc(2026, 1, 1)` or `'2026-01-01T00:00:00Z'` instead of `Date.new(2026, 1, 1)`. Invalid values make both operators return `false`.
-
-They are plain hashes:
+Set it when creating the instance:
 
 ```ruby
-context = {
-  userId: '123',
-  country: 'nl',
-  # ...other attributes
-}
-```
-
-### Setting initial context
-
-Set context when you create the instance:
-
-```ruby
-require 'featurevisor'
-
 f = Featurevisor.create_featurevisor(
+  datafile: datafile_content,
   context: {
-    deviceId: '123',
     country: 'nl'
   }
 )
 ```
 
-This is useful for values that don't change too frequently and available at the time of application startup.
-
-### Setting after initialization
-
-Add context later:
+Add to it later with `set_context`, or replace it by passing `true` as the second argument:
 
 ```ruby
 f.set_context({
-  userId: '234'
+  userId: 'user-4'
 })
-```
 
-This will merge the new context with the existing one (if already set).
-
-### Replacing existing context
-
-Replace the context by passing `true` as the second argument:
-
-```ruby
 f.set_context({
-  deviceId: '123',
-  userId: '234',
-  country: 'nl',
-  browser: 'chrome'
-}, true) # replace existing context
+  userId: 'user-2',
+  country: 'nl'
+}, true)
 ```
 
-### Manually passing context
-
-Pass context to one evaluation without changing the instance context:
+Context passed to an evaluation is merged over the instance context for that call only:
 
 ```ruby
 context = {
-  userId: '123',
+  userId: 'user-4',
   country: 'nl'
 }
 
-is_enabled = f.is_enabled('checkout', context)
-variation = f.get_variation('checkout', context)
-variable_value = f.get_variable('checkout', 'bgColor', context)
+f.is_enabled('checkout', context)
 ```
 
-When manually passing context, it will merge with existing context set to the SDK instance before evaluating the specific value.
+`get_context` returns the instance context, and `get_context({ country: 'de' })` shows it merged with extra values without storing them.
 
-## Check if enabled
+Dates compare as portable timestamp strings, `Time` or `DateTime`, by their instant, truncated to milliseconds. Offsets stay within 14 hours and years within 1 and 9999. A plain `Date` has no time or offset, so pass `Time.utc(2026, 1, 1)` or `'2026-01-01T00:00:00Z'` instead.
 
-Check whether a feature is enabled:
+## Check a flag
+
+`is_enabled` reads a [flag](https://featurevisor.com/docs/flags/). Dutch users have the new `checkout`:
 
 ```ruby
-feature_key = 'checkout'
+context = {
+  userId: 'user-4',
+  country: 'nl'
+}
 
-is_enabled = f.is_enabled(feature_key)
-
-if is_enabled
-  # do something
+if f.is_enabled('checkout', context)
+  # show the new checkout
 end
 ```
 
-Pass additional context to one evaluation:
+## Get a variation
+
+`get_variation` returns the [variation](https://featurevisor.com/docs/variations/) of a feature, or `nil` if the feature is disabled or has none:
 
 ```ruby
-is_enabled = f.is_enabled(feature_key, {
-  # ...additional context
-})
-```
-
-## Getting variation
-
-Evaluate a feature's [variations](https://featurevisor.com/docs/features/#variations):
-
-```ruby
-feature_key = 'checkout'
-
-variation = f.get_variation(feature_key)
+variation = f.get_variation('pricing', context)
 
 if variation == 'treatment'
-  # do something for treatment variation
-else
-  # handle default/control variation
+  # show the new pricing
 end
 ```
 
-Pass additional context to one evaluation:
+For `user-4` it returns `'control'`, and for `user-2` it returns `'treatment'`.
+
+## Get a variable
+
+`get_variable` reads a [feature variable](https://featurevisor.com/docs/variables/#feature-variables) with a feature key and a variable key. For `user-4`, the `netherlands` rule sets the buy button's label to `'Nu kopen'`:
 
 ```ruby
-variation = f.get_variation(feature_key, {
-  # ...additional context
-})
+label = f.get_variable('buyButton', 'label', context)
 ```
 
-## Getting variables
-
-### Getting feature variables
-
-Evaluate a feature's [variables](https://featurevisor.com/docs/features/#variables):
+With a context as its second argument, it reads a [global variable](https://featurevisor.com/docs/variables/#global-variables) instead. `supportEmail` returns `'support-nl@example.com'` for `user-4`:
 
 ```ruby
-variable_key = 'bgColor'
-
-bg_color_value = f.get_variable('checkout', variable_key)
+email = f.get_variable('supportEmail', context)
 ```
 
-Pass additional context to one evaluation:
+A string second argument means a feature variable, and a hash means context for a global variable. The typed methods below follow the same rule.
+
+Treat returned hashes and arrays as read only. The SDK can share them with its datafile rather than copy them on every evaluation, so copy a value before changing it, and never change a datafile after passing it to the instance.
+
+### Typed methods
+
+Each typed method returns `nil` when the value has a different type, and never converts it. `get_variable_integer` returns `nil` for the string `'1'`, and `get_variable_boolean` returns `nil` for `'true'`.
+
+`get_variable_number` reads a variable of [type `number`](https://featurevisor.com/docs/variables/#number) as a `Float`, and also `double` in datafiles built before v4.
+
+| Method                 | Returns                      |
+| ---------------------- | ---------------------------- |
+| `get_variable_boolean` | `true` or `false`            |
+| `get_variable_string`  | `String`                     |
+| `get_variable_integer` | `Integer`                    |
+| `get_variable_number`  | `Float`, whole or fractional |
+| `get_variable_array`   | `Array`                      |
+| `get_variable_object`  | `Hash`                       |
+| `get_variable_json`    | Any JSON value               |
 
 ```ruby
-bg_color_value = f.get_variable('checkout', variable_key, {
-  # ...additional context
-})
+settings = f.get_variable_object('checkoutSettings', context)
+# { currency: 'EUR', paymentMethods: ['card'] }
 ```
 
-### Type specific methods
+### Composed variables
 
-Next to generic `get_variable()` methods, there are also type specific methods available for convenience:
+Read a [composed global variable](https://featurevisor.com/docs/variables/#compose-values) like any other global variable. For a string `compose` alias, choose the getter for the source's type, such as `get_variable_string` for an alias of `supportEmail`. It returns what the source's own getter returns, including decoded JSON and `nil`, with no wrapper or copy.
+
+A composition is evaluated in this order:
+
+1. A sticky value for the whole variable, which skips everything after it.
+2. Root `conditions`. When they miss, no source is read and no override runs. The result is `disabledValue` when supplied, otherwise `nil`, with reason `conditions_unmet`.
+3. The sources, with their own sticky values, the context and modules taking part as usual.
+4. The [overrides](https://featurevisor.com/docs/variables/#override-composed-values), which run as they do for any global variable.
+
+Compositions have no `defaultValue` or `useDefaultWhenDisabled`. With no override match, the reason is `variable_composed`, and a match reports `variable_override_rule`, with `variable_override_paths` listing every override that changed the value. Only the outer hash of a composition is fresh, so treat what it holds as read only.
+
+## Default values
+
+Pass `default_variation_value` or `default_variable_value` in the options for when an evaluation produces no value, such as a feature missing from the datafile:
 
 ```ruby
-f.get_variable_boolean(feature_key, variable_key, context = {})
-f.get_variable_string(feature_key, variable_key, context = {})
-f.get_variable_integer(feature_key, variable_key, context = {})
-f.get_variable_number(feature_key, variable_key, context = {})
-f.get_variable_array(feature_key, variable_key, context = {})
-f.get_variable_object(feature_key, variable_key, context = {})
-f.get_variable_json(feature_key, variable_key, context = {})
+label = f.get_variable(
+  'buyButton',
+  'label',
+  context,
+  { default_variable_value: 'Buy' }
+)
 ```
 
-Type specific methods do not coerce values. `get_variable_integer` returns `nil` for the string `"1"`, and boolean getters return `nil` for non-boolean values.
+A default counts as given whenever the key is present, so `''`, `0`, `false` and `nil` are all valid defaults.
 
-`get_variable_number` reads a variable of type `number` as a `Float`, whether it holds `3` or `4.5`. Datafiles built before v4 call that type `double`, and it reads the same way. The v3 name `get_variable_double` was removed in v4.
+## Evaluate everything at once
 
-### Getting global variables
-
-Global variables use the same methods with a single variable key:
+`get_feature_evaluations` evaluates every loaded feature, or only the keys you pass:
 
 ```ruby
-message = f.get_variable_string('welcomeMessage', context)
-value = f.get_variable('checkoutSettings', context)
-evaluation = f.evaluate_variable('checkoutSettings', context)
-```
-
-Overrides and conditions are applied for you. See [Variables](https://featurevisor.com/docs/variables/#global-variables) and [Conditions](https://featurevisor.com/docs/conditions/) for how to define them.
-
-To see which overrides changed a value, inspect `variable_override_paths` in the detailed evaluation:
-
-```ruby
-evaluation = f.evaluate_variable('runtimePolicy', country: 'nl')
-value = evaluation[:variable_value]
-matched_paths = evaluation[:variable_override_paths]
-```
-
-Treat sticky feature and variable maps, including nested values passed to the SDK or returned by modules, as read only during evaluation. Use the SDK setters to change owned sticky state.
-
-Modules should return the same result for the same input during one evaluation. Pass values that change through context.
-
-## Conditions
-
-[Conditions](https://featurevisor.com/docs/conditions/) are shared by segments, feature and global variable root gates, force entries, traffic rules and variable overrides. Generated v4 datafiles use `schemaVersion: "4"`. Arrays imply AND. Logical expressions use `and`, `or` and `not`. NOT negates the AND of its direct children. Empty expressions are false.
-
-Leaves compare context attributes, reference a segment by its literal string key, check a feature's enabled state and optional variation, or compare an evaluated variable. Feature enabled checks default to true. Variable leaves may name a feature owner and use already compiled path arrays. Dots and slashes in variable keys remain literal.
-
-For example, a compiled root gate can combine all four leaf kinds:
-
-```json
-{
-  "conditions": [
-    {"attribute": "country", "operator": "equals", "value": "nl"},
-    "eligibleAudience",
-    {"feature": "checkout", "variation": "treatment"},
-    {"variable": "policy", "path": ["items", 0, "enabled"], "operator": "equals", "value": true}
-  ]
-}
-```
-
-Continue using ordinary getters:
-
-```ruby
-enabled = f.is_enabled('checkout', country: 'nl')
-policy = f.get_variable('policy')
-```
-
-Feature evaluation checks sticky state, force, its root gate and then traffic rules. Force bypasses the gate. Global variables check sticky state and their gate before reading sources or applying overrides. A missed root gate reports `conditions_unmet` and `evaluation[:conditions]`. Variation and feature variable evaluations retain their ordinary disabled reasons and fallbacks.
-
-Conditions preserve written order and short circuit. Segments and getter dependencies share the current request session and a combined depth limit of 256 internal handoffs. Cycles and excessive depth fail the whole evaluation. Later independent calls start fresh sessions. An ordinary completed false or nil getter result remains a value.
-
-## Composition
-
-[Composed variables](https://featurevisor.com/docs/variables/#compose-values) read sources through ordinary getters with the effective context, modules and sticky state. A compiled list assembles one fresh outer hash with literal property names:
-
-```json
-{
-  "type": "object",
-  "compose": [
-    {"key": "enabled", "feature": "checkout"},
-    {"key": "assignment", "feature": "checkout", "variation": true},
-    {"key": "title", "feature": "checkout", "variable": "title"},
-    {"key": "policy", "variable": "policy"}
-  ]
-}
-```
-
-The string form, `"compose": "policy"`, is an alias of that literal global variable key. It returns the evaluated source directly, including false, zero, empty strings, arrays and nil. JSON sources are decoded exactly once, including when their decoded strings resemble JSON.
-
-```ruby
-screen = f.get_variable('screen', country: 'nl')
-details = f.evaluate_variable('screen', country: 'nl')
-```
-
-Compositions do not declare `defaultValue` or `useDefaultWhenDisabled`. They may have root `conditions` and `disabledValue`. An unmet gate skips every source and override and returns the disabled value or nil. Whole variable sticky state bypasses both assembly and overrides. Explicit defaults supplied to the outer getter are never forwarded to sources.
-
-All members are read before runtime overrides. Overrides use the existing mutation operations and provenance fields. The reason is `variable_composed`, or `variable_override_rule` when an override matches. Mutations copy changed containers without modifying source values, sibling properties or sticky values.
-
-Treat returned hashes and arrays as read only. Composition properties and aliases keep ordinary getter ownership, so descendants may be shared. Only the map composition's outer hash is guaranteed to be fresh. Ordinary source getter failures retain their normal fallbacks. Dependency failures invalidate the whole composition.
-
-## Getting evaluations
-
-Evaluate all features available in the instance:
-
-```ruby
-all_evaluations = f.get_feature_evaluations({})
-
-puts all_evaluations
+f.get_feature_evaluations(context, %w[checkout pricing buyButton])
 # {
-#   checkout: {
+#   checkout: { enabled: true },
+#   pricing: { enabled: true, variation: 'control' },
+#   buyButton: {
 #     enabled: true,
-#     variation: "control",
-#     variables: {
-#       myVariableKey: "myVariableValue",
-#     },
-#   },
-#
-#   anotherFeature: {
-#     enabled: true,
-#     variation: "treatment",
+#     variation: 'treatment',
+#     variables: { label: 'Nu kopen', colour: '#2563eb' }
 #   }
 # }
 ```
 
-This is handy especially when you want to pass all evaluations from a backend application to the frontend.
-
-Global variable values are available separately:
+`get_variable_evaluations` does the same for global variables:
 
 ```ruby
-global_variables = f.get_variable_evaluations({})
+f.get_variable_evaluations(context, %w[supportEmail checkoutSettings])
 ```
 
-## Sticky
+To see what is loaded without evaluating anything:
 
-Set sticky values to take precedence over feature evaluation against the [datafile](https://featurevisor.com/docs/building-datafiles/):
+- `get_feature_keys` lists every feature in the datafile, enabled or not.
+- `get_variable_keys` lists global variables, and `get_variable_keys('buyButton')` lists that feature's variables.
+- `has_variations?('pricing')` is `true` when a feature has variations, and `false` for an unknown feature.
 
-Sticky values belong to an SDK or child instance. Feature and global variable sticky values are independent.
+### Hand results from server to client
 
-### Initialize with sticky
+Both results have the shape [sticky values](#sticky-values) take. A server can evaluate once per request and pass the results to the browser, so the first render matches what the server saw. The JavaScript SDK's [sticky values](https://featurevisor.com/docs/sdks/javascript/#hand-results-from-server-to-client) read them there.
+
+## Sticky values
+
+Sticky values take precedence over the datafile. Use them to keep a user's result fixed, to answer before a datafile has loaded, or in unit tests:
 
 ```ruby
-require 'featurevisor'
-
 f = Featurevisor.create_featurevisor(
   sticky_features: {
-    checkout: {
+    checkout: { enabled: true },
+    pricing: {
       enabled: true,
-      # optional
-      variation: 'treatment',
-      variables: {
-        myVariableKey: 'myVariableValue'
-      }
-    },
-    anotherFeatureKey: {
-      enabled: false
+      variation: 'treatment'
     }
   },
   sticky_variables: {
-    welcomeMessage: 'Welcome back'
+    supportEmail: 'support@example.com'
   }
 )
 ```
 
-Once initialized with sticky features, the SDK will look for values there first before evaluating the targeting conditions and going through the bucketing process.
-
-### Set sticky afterwards
-
-Set sticky features after initialization:
+A sticky feature can also set `variables`. Change sticky values later with `set_sticky_features` and `set_sticky_variables`. Both merge by default, and replace the whole map when the second argument is `true`:
 
 ```ruby
 f.set_sticky_features({
-  checkout: {
-    enabled: true,
-    variation: 'treatment',
-    variables: {
-      myVariableKey: 'myVariableValue'
-    }
-  },
-  anotherFeatureKey: {
-    enabled: false
-  }
-}, true) # replace existing sticky features (false by default)
-
-f.set_sticky_variables({ welcomeMessage: 'Welcome back' }, true)
+  checkout: { enabled: false }
+}, true)
 ```
 
-## Setting datafile
+Treat sticky maps as read only once given to an instance, and change them only through these methods.
 
-You may also initialize the SDK without passing `datafile`, and set it later on:
+## Update the datafile
+
+`set_datafile` gives the instance a newer datafile, parsed with symbol keys or as a JSON string:
 
 ```ruby
-# Parse with symbolized keys before setting
-datafile_content = JSON.parse(json_string, symbolize_names: true)
 f.set_datafile(datafile_content)
-
-# Or pass JSON string directly for automatic parsing
-f.set_datafile(json_string)
 ```
 
-`set_datafile` returns `true` when the datafile is accepted, including unchanged content. It returns `false` when the datafile is rejected or the instance is closed. Rejected datafiles leave the last accepted datafile in place. Diagnostics and events keep their existing behaviour.
+It returns `true` when the datafile is accepted, even if nothing changed, and `false` when it is rejected or the instance is closed. A rejected datafile leaves the previous one in place and is reported through [diagnostics](#diagnostics).
 
-Schema version `"2"` selectors normalize eagerly before merging. Schema version `"4"` entities normalize lazily on first read. Informational schema metadata is retained. Partial updates invalidate only incoming entities. Replacement clears normalized caches. Caller definitions are never changed.
+### Merge or replace
 
-### Merging by default
+By default, the new datafile is merged into the current one:
 
-By default, `set_datafile(datafile)` merges the incoming datafile into the SDK's current datafile:
+- Its features, segments and global variables replace those with the same keys.
+- Definitions it does not contain are kept.
+- Its `revision` and `schemaVersion` are taken.
 
-- top-level metadata such as `schemaVersion`, `revision`, and `featurevisorVersion` comes from the incoming datafile
-- `segments` are merged, with incoming entries overriding existing ones
-- `features` are merged, with incoming entries overriding existing ones
-- global `variables` are merged, with incoming entries overriding existing ones
-
-Call `set_datafile` with different datafiles to merge their features, segments, and global variables.
-
-### Replacing
-
-To fully replace the stored datafile, pass `true` as the second argument:
+Pass `true` to replace the current datafile entirely. Do this when refreshing a complete datafile, so definitions removed from it do not linger:
 
 ```ruby
-f.set_datafile(datafile_content, true) # replace
+f.set_datafile(datafile_content, true)
 ```
 
-### Loading datafiles on demand
+Merging is what lets one instance hold datafiles for several [targets](https://featurevisor.com/docs/targets/), loaded as each part of the application needs them. See [Loading datafiles on demand](https://featurevisor.com/docs/use-cases/on-demand-datafiles/).
 
-Merge datafiles for different [targets](https://featurevisor.com/docs/targets/) into the same instance. Here, the two datafile values have already been loaded and validated by your application from the same published release:
+### Refresh on an interval
 
-```ruby
-f.set_datafile(products_datafile)
-f.set_datafile(checkout_datafile)
-```
-
-Use immutable release URLs, check HTTP responses and keep shared dependencies consistent. See [Loading datafiles on demand](https://featurevisor.com/docs/use-cases/on-demand-datafiles/) for the complete loading and refresh flow.
-
-### Updating datafile
-
-Each accepted datafile update emits a [`datafile_set`](#datafile-set) event. Subscribe to react to updates.
-
-The triggers for setting the datafile again can be:
-
-- periodic updates based on an interval (like every 5 minutes), or
-- reacting to:
-  - a specific event in your application (like a user action), or
-  - an event served via websocket or server-sent events (SSE)
-
-### Interval-based update
-
-Replace the complete datafile on each refresh so definitions removed upstream are removed from the SDK too. Use merging only when loading partial datafiles intentionally.
+Fetch the datafile again every few minutes, from one thread:
 
 ```ruby
-require 'net/http'
-require 'json'
-
-def update_datafile(f, datafile_url)
+refresh = Thread.new do
   loop do
-    sleep(5 * 60) # 5 minutes
-
+    sleep(5 * 60)
     begin
       response = Net::HTTP.get_response(URI(datafile_url))
-      datafile_content = JSON.parse(response.body)
-      f.set_datafile(datafile_content, true) # replace
-    rescue => e
-      # handle error
-      puts "Failed to update datafile: #{e.message}"
+      next unless response.is_a?(Net::HTTPSuccess)
+
+      f.set_datafile(JSON.parse(response.body, symbolize_names: true), true)
+    rescue StandardError => error
+      warn "Could not refresh datafile: #{error.message}"
     end
   end
 end
-
-# Start the update thread
-Thread.new { update_datafile(f, datafile_url) }
 ```
 
-## Diagnostics
+A failed fetch keeps the previous datafile. `set_datafile` does not raise for an invalid datafile, it reports it through diagnostics. Stop the thread with `refresh.kill` when you stop, since `close` does not stop your threads. Each accepted update emits [`datafile_set`](#datafile-set).
 
-By default, Featurevisor reports diagnostics to the console for `info` level and above with a `[Featurevisor]` prefix.
+## Child instances
 
-### Levels
-
-Available diagnostic levels are `fatal`, `error`, `warn`, `info`, and `debug`.
-
-Set the level during initialization or update it afterwards:
+A server handles many users at once, so give each request a child with its own context:
 
 ```ruby
-f = Featurevisor.create_featurevisor(log_level: "debug")
-f.set_log_level("info")
+child = f.spawn({
+  userId: 'user-4',
+  country: 'nl'
+})
+
+child.is_enabled('checkout')
 ```
 
-### Handler
-
-Use `on_diagnostic` to send structured diagnostics to your observability system:
-
-```ruby
-f = Featurevisor.create_featurevisor(
-  log_level: "info",
-  on_diagnostic: ->(diagnostic) {
-    puts "#{diagnostic[:level]} #{diagnostic[:code]} #{diagnostic[:message]}"
-  }
-)
-```
-
-Every diagnostic has `:level`, `:code`, `:message`, and an object-shaped `:details` hash. Optional `:module`, `:moduleName`, and `:originalError` fields describe provenance. Evaluation metadata belongs in `:details`.
-
-Diagnostic handlers are isolated from SDK behaviour. An exception in a handler does not stop other handlers or evaluations.
-
-Malformed stringified selectors report `conditions_parse_error` at error level once per selector per incoming entity load. Details contain exactly `conditions` with the original string, `entityType` and `entityKey`. Schema 2 diagnostics run after accepted datafile storage. V4 diagnostics run after caching the first entity read. Handlers may safely read the accepted revision again. A malformed selector fails locally, even through NOT or segment references, without rejecting the datafile or disabling unrelated entities.
+- The child copies the parent's context keys when it is spawned, and its own values win. Keys the parent adds later still reach it.
+- Sticky values are not inherited. Pass `{ sticky_features: ... }` as the second argument when the child needs some.
+- A child has the parent's evaluation methods, plus `get_context`, `set_context`, `set_sticky_features`, `set_sticky_variables`, `on` and `close`.
+- `close` removes the child's listeners, including the ones it registered on its parent.
 
 ## Events
 
-Subscribe to SDK events to respond to context, sticky state and datafile changes.
-
-Subscribe to instance lifecycle events:
+`on` subscribes to an event with a block and returns a lambda that unsubscribes.
 
 ### `datafile_set`
 
+Emitted for every accepted datafile:
+
 ```ruby
 unsubscribe = f.on('datafile_set') do |event|
-  revision = event[:revision]        # new revision
+  revision = event[:revision]
   previous_revision = event[:previousRevision]
-  revision_changed = event[:revisionChanged] # true if revision has changed
-
-  # list of feature keys that have new updates,
-  # and you should re-evaluate them
+  revision_changed = event[:revisionChanged]
+  replaced = event[:replaced]
   features = event[:features]
+  variables = event[:variables]
+  segments = event[:segments]
 
-  # handle here
+  # evaluate the listed features and variables again
 end
 
-# stop listening to the event
 unsubscribe.call
 ```
 
-The `features` and `variables` arrays include direct changes and transitive dependencies through conditions, segments and composition sources. They contain entities that have been:
+`replaced` says whether the datafile replaced the previous one or merged into it. `features` and `variables` list the keys whose results may have changed: those added, updated or removed, and those that depend on them through conditions, segments and composition sources, however indirectly. Evaluate those again and you have everything that changed.
 
-- added, or
-- updated, or
-- removed
-
-compared to the previous datafile content that existed in the SDK instance.
-
-The event also includes `replaced`, which is `true` when the datafile replaced the previous content instead of merging into it.
+`segments` lists the segments whose definitions were added, changed or, on a replace, removed. If a new datafile has the `netherlands` segment take Belgium too, `segments` is `[:netherlands]`, and `features` and `variables` include `checkout` and `supportEmail`, whose conditions read it. The first datafile lists every feature, global variable and segment. `sections` lists the changed entries of each [datafile section](#read-the-datafile-from-a-module), such as `schemas`.
 
 ### `context_set`
 
-```ruby
-unsubscribe = f.on('context_set') do |event|
-  replaced = event[:replaced] # true if context was replaced
-  context = event[:context]   # the new context
+Emitted by `set_context`:
 
-  puts 'Context set'
+```ruby
+f.on('context_set') do |event|
+  context = event[:context] # the new instance context
+  keys = event[:keys] # the top level keys whose values changed
 end
 ```
 
-### `sticky_features_set` and `sticky_variables_set`
+`keys` compares values, so a key set again to the value it already holds is not listed. Starting from the instance context `{ userId: 'user-4', country: 'nl' }`:
 
 ```ruby
-feature_unsubscribe = f.on('sticky_features_set') do |event|
-  replaced = event[:replaced] # true if sticky features got replaced
-  features = event[:features] # list of all affected feature keys
+f.set_context(
+  country: 'de'
+)
+# keys: [:country]
 
-  puts 'Sticky features set'
-end
+f.set_context(
+  country: 'de',
+  plan: 'paid'
+)
+# keys: [:plan]
 
-variable_unsubscribe = f.on('sticky_variables_set') do |event|
-  variables = event[:variables]
-end
+f.set_context(
+  {
+    userId: 'user-4',
+    country: 'de'
+  },
+  true
+)
+# keys: [:plan]
+```
+
+A replace also lists the keys it removed, as `plan` above. Hashes and arrays compare item by item, and numbers by value, so `30` and `30.0` are the same, but a hash or array given again as the same object counts as changed, since it may have been changed in place.
+
+### `sticky_features_set`
+
+Emitted by `set_sticky_features`, with `features`, every feature that had a sticky value before the call or has one after it, and `replaced`:
+
+```ruby
+f.on('sticky_features_set') { |event| puts event[:features] }
+```
+
+### `sticky_variables_set`
+
+Emitted by `set_sticky_variables`, with `variables` and `replaced`:
+
+```ruby
+f.on('sticky_variables_set') { |event| puts event[:variables] }
 ```
 
 ### `error`
 
-```ruby
-unsubscribe = f.on('error') do |event|
-  diagnostic = event[:diagnostic]
-  code = diagnostic[:code]
-  message = diagnostic[:message]
+Emitted for every diagnostic at `error`:
 
-  puts "Featurevisor error: #{code} #{message}"
-end
+```ruby
+f.on('error') { |event| warn event[:diagnostic][:message] }
 ```
 
-The `error` event is emitted for diagnostics reported with `level: "error"`.
+## Diagnostics
+
+The SDK reports what happens during evaluation as diagnostics, at one of five levels: `fatal`, `error`, `warn`, `info` and `debug`. By default, those at `info` and above go to the console with a `[Featurevisor]` prefix.
+
+`debug` shows how each value was evaluated, which helps when a result surprises you. Set the level when creating the instance, or later:
+
+```ruby
+f = Featurevisor.create_featurevisor(log_level: 'debug')
+
+f.set_log_level('warn')
+```
+
+To send diagnostics somewhere other than the console, pass a handler:
+
+```ruby
+f = Featurevisor.create_featurevisor(
+  on_diagnostic: ->(diagnostic) {
+    # send diagnostic[:level], [:code], [:message] and [:details] to your observability system
+  }
+)
+```
+
+Every diagnostic has `:level`, `:code`, `:message` and a `:details` hash. Values about an evaluation, such as `featureKey`, `variableKey`, `reason` and `evaluation`, are in `:details`. `:module`, `:moduleName` and `:originalError` say where an error came from, when known. A handler that raises stops neither other handlers nor evaluations.
+
+### Evaluation errors
+
+`conditions_parse_error` is an `error` diagnostic for malformed stringified conditions. It fires once per selector per datafile load, on first read for v4 datafiles and during `set_datafile` for v3 datafiles. Its `:details` contain `conditions` with the raw string, `entityType` and `entityKey`.
+
+The whole malformed selector evaluates to `false`, even under `not`, while other entities keep working and `set_datafile` returns `true` for an otherwise valid datafile. A malformed root gate is unmet and reports `conditions_unmet`.
+
+Dependency cycles, and chains of more than 256 dependencies, fail the whole evaluation with reason `error`. SDK evaluation errors return the ordinary false or `nil` result, and other entities keep working.
 
 ## Evaluation details
 
-Inspect how variations and variables are evaluated against a context:
+The `evaluate` methods return how a value was reached, not only the value:
 
 ```ruby
-# flag
-evaluation = f.evaluate_flag(feature_key, context = {})
-
-# variation
-evaluation = f.evaluate_variation(feature_key, context = {})
-
-# variable
-evaluation = f.evaluate_variable(feature_key, variable_key, context = {})
-
-# global variable
-global_evaluation = f.evaluate_variable(variable_key, context = {})
+f.evaluate_flag('checkout', context)
+f.evaluate_variation('pricing', context)
+f.evaluate_variable('buyButton', 'label', context)
+f.evaluate_variable('supportEmail', context)
 ```
 
-The returned object will always contain the following properties:
+For `user-4`, `evaluate_flag` returns:
 
-- `feature_key`: the feature key when evaluating a feature
-- `reason`: the reason how the value was evaluated
+```ruby
+{
+  type: 'flag',
+  feature_key: 'checkout',
+  reason: 'rule',
+  bucket_key: 'user-4.checkout',
+  bucket_value: 89312,
+  rule_key: 'netherlands',
+  enabled: true
+}
+```
 
-And optionally these properties depending on whether you are evaluating a feature variation or a variable:
+Every evaluation has a `:type` and a `:reason`. Others appear when they apply:
 
-- `bucket_value`: the bucket value between 0 and 100,000
-- `rule_key`: the rule key
-- `error`: the error object
-- `enabled`: if feature itself is enabled or not
-- `variation`: the variation object
-- `variation_value`: the variation value
-- `variable_key`: the variable key
-- `variable_value`: the variable value
-- `variable_schema`: the variable schema
-- `variable_override_index`: index of the final matched global variable override
-- `variable_override_key`: key of the final matched global variable override
-- `variable_override_path`: authoring path of the final matched global variable override
-- `variable_override_paths`: all matched authoring paths from an accumulating override
-- `conditions`: the normalized root expression when its gate is unmet
-- `variable`: the global variable definition when applicable
+- `:feature_key`, absent for global variables, so check for it before using it
+- `:bucket_key` and `:bucket_value`, from 0 to 100,000, and the `:rule_key` that matched
+- `:enabled`, `:variation` and `:variation_value`
+- `:variable_key`, `:variable_value`, `:variable_schema` and `:variable`, the global variable's definition
+- `:variable_override_key` and `:variable_override_index` when a keyed override matched, and `:variable_override_path` for a nested one
+- `:variable_override_paths`, every override path matched in order, for [accumulating overrides](https://featurevisor.com/docs/mutations/#accumulate-overrides). The singular fields describe the last match
+- `:conditions` when a [root gate](https://featurevisor.com/docs/conditions/) stopped the evaluation
+- `:error` when evaluation failed
+
+### Evaluation reasons
+
+[Test specs](https://featurevisor.com/docs/testing/) can assert them.
+
+| Reason                        | Meaning                                                                          |
+| ----------------------------- | -------------------------------------------------------------------------------- |
+| `feature_not_found`           | The feature is not in the datafile                                               |
+| `disabled`                    | The feature is disabled                                                          |
+| `no_variations`               | A variation was requested from a feature without variations                      |
+| `variation_disabled`          | A disabled feature returned its `disabledVariationValue`                         |
+| `variable_not_found`          | The feature variable or global variable is not in the datafile                   |
+| `variable_default`            | The variable returned its default value                                          |
+| `variable_composed`           | A global variable read its composition sources with no override match            |
+| `variable_disabled`           | A disabled feature returned the variable's disabled value                        |
+| `variable_override_variation` | A feature variable override matched inside a variation                           |
+| `variable_override_rule`      | A feature variable override or global variable override matched                  |
+| `conditions_unmet`            | Root conditions did not match. See `:conditions`                                 |
+| `no_match`                    | No rule, allocation or variation matched, or the bucket fell outside the rollout |
+| `forced`                      | A `force` entry supplied the result                                              |
+| `sticky`                      | A sticky value supplied the result                                               |
+| `rule`                        | A matching rule supplied the result                                              |
+| `allocated`                   | Bucketing allocated the result                                                   |
+| `error`                       | Evaluation failed. See `:error`                                                  |
 
 ## Modules
 
-The before evaluation and after evaluation phases each use the module membership at the start of that phase. Where an evaluation uses bucketing, the bucket key and bucket value phases each use their own starting membership. Adding or removing a module during a phase does not change the iteration already in progress. The next phase uses the membership then installed. A module added before the after phase can receive after callbacks for evaluations already in progress, even if it did not receive their before callbacks. A module removed before the after phase receives no after callback.
-
-Module options expose `dependency_of` and `dependency_purpose` on internal reads. The requester contains `type`, optional `feature_key` and optional `variable_key`. Purpose is `condition` for gating reads or `composition` for consumed source values. Application calls have neither marker. Tracking modules can skip condition reads while retaining composition exposures.
-
-Equivalent dependency reads are memoized within one public call, separating purpose, requester, effective context and current SDK state. Condition snapshots are owned. Composition values retain ordinary getter ownership. Callback options do not retain private sessions. Independent public getters called from callbacks start fresh sessions.
-
-Modules can intercept evaluation and participate in SDK lifecycle. The canonical callbacks are `setup`, `bucket_key`, `bucket_value`, `before_evaluation`, `after_evaluation`, and `close`.
-
-`before_evaluation` and `after_evaluation` run for feature and global variable evaluations. Condition and composition dependency getters use the same module pipeline, while an accumulating override publishes only its final result to `after_evaluation`.
-
-### Defining a module
-
-A module is a simple hash with a unique recommended `name` and optional lifecycle functions:
-
-If `setup` raises an exception, the module is not registered. Featurevisor removes subscriptions created during setup, reports `module_setup_error`, and calls `close` when present.
+A module hooks into evaluation. It can change the context before an evaluation, change the result after it, or decide how users are bucketed. Every part is optional:
 
 ```ruby
-require 'featurevisor'
+audit_module = {
+  name: 'audit',
 
-my_custom_module = {
-  # recommended, and used for duplicate detection/removal
-  name: 'my-custom-module',
-
-  # rest of the properties below are all optional per module
-
-  # setup once, when the module is registered
   setup: ->(api) {
-    revision = api[:get_revision].call
-
     api[:on_diagnostic].call(->(diagnostic) {
-      puts diagnostic[:message]
+      # diagnostics at this module's own level
+    })
+    api[:report_diagnostic].call({
+      level: 'info',
+      code: 'module_ready',
+      message: "Ready for revision #{api[:get_revision].call}"
     })
   },
 
-  # before feature or global variable evaluation
   before_evaluation: ->(options) {
-    # update context before evaluation
-    options[:context] = options[:context].merge({
-      someAdditionalAttribute: 'value'
-    })
-    options
+    # :type, :feature_key, :variable_key and :context
+    options.merge(context: options[:context].merge(plan: 'paid'))
   },
 
-  # after feature or global variable evaluation
   after_evaluation: ->(evaluation, options) {
-    reason = evaluation[:reason]
-    if reason == 'error'
-      # log error
-    end
+    # log evaluation[:error] when evaluation[:reason] is 'error'
     evaluation
   },
 
-  # configure bucket key
-  bucket_key: ->(options) {
-    # return custom bucket key
-    options[:bucket_key]
-  },
+  bucket_key: ->(options) { options[:bucket_key] },
 
-  # configure bucket value (between 0 and 100,000)
-  bucket_value: ->(options) {
-    # return custom bucket value
-    options[:bucket_value]
-  },
+  # between 0 and 100,000
+  bucket_value: ->(options) { options[:bucket_value] },
 
-  # cleanup when module is removed or SDK is closed
   close: -> {
-    # cleanup here
+    # clean up when the instance closes
   }
 }
 ```
 
-The module API passed to `setup` exposes:
+`before_evaluation` and `after_evaluation` run for flags, variations and both kinds of variable, every module in registration order, and must return the options and the evaluation, changed or not. A variable evaluation without a `:feature_key` is a global one.
 
-- `get_revision`
-- `on_diagnostic`
-- `report_diagnostic`
+`before_evaluation` also runs when a [schema](#schemas) validates, with `type` `schema` and the schema's `key` instead of a `:feature_key`, so context it adds reaches the schema's conditions too. `after_evaluation` does not run then, since a validation's result is not an evaluation. Check `type` before reading the keys.
 
-### Registering modules
+The before evaluation and after evaluation phases each use the module membership at the start of that phase, and the bucket key and bucket value phases each use their own. Adding or removing a module during a phase does not change the iteration already in progress.
 
-Register modules when you create the instance:
+If `setup` raises, the module is not registered. The SDK removes the diagnostic subscriptions it made, reports `module_setup_error`, and calls its `close` if it has one.
+
+### Dependency evaluations
+
+[Conditions](https://featurevisor.com/docs/conditions/) and [composition members](https://featurevisor.com/docs/variables/#compose-values) are evaluated through modules too. Their options include `:dependency_of`, naming the requesting evaluation by `type`, `feature_key` and `variable_key`. `:dependency_purpose` is `'condition'` for an eligibility check and `'composition'` for a consumed member value. Direct calls have neither.
+
+When tracking consumed evaluations, skip eligibility checks, not every read with `:dependency_of`, since a variation read through a composition can be an experiment exposure. Within one call, repeated reads with the same inputs and purpose are memoized, so callbacks can run fewer times than there are reads. Return the same result for the same input during one evaluation, and pass values that change through the context.
+
+### Register a module
+
+Pass modules when creating the instance, or add them later:
 
 ```ruby
-require 'featurevisor'
-
 f = Featurevisor.create_featurevisor(
-  modules: [my_custom_module]
+  modules: [audit_module]
+)
+
+remove = f.add_module(tracking_module)
+
+# later
+remove.call
+f.remove_module('audit')
+```
+
+### Read the datafile from a module
+
+A package, such as [schemas](#schemas), reads the datafile through the API `setup` receives:
+
+- `api[:get_entry].call(section, key)` returns an entry of a section, a top level key besides Featurevisor's own whose value is an object, such as `schemas`, with symbol keys. Treat it as read only. `api[:get_entry_keys]` lists a section's keys.
+- `api[:match_conditions]` answers the package's own conditions with the instance's engine, segments and feature leaves included. Its `readers` answer leaves only the package knows, such as `input`, returning `Featurevisor::Conditions.missing_value` for no value.
+- `api[:evaluate].call({ type:, key:, context: }) { |scope| ... }` evaluates the package's own entry as a getter evaluates a flag. Every module's `before_evaluation` runs first, with `type` and `key` naming the entry, and the conditions the block answers with `scope.match_conditions(conditions, readers)` read the context the modules leave, in one dependency session. The block's result is returned.
+
+Feature and variable leaves reach modules as dependencies, with `:dependency_of` naming the package's entry. A module with no evaluation callbacks, such as a package's, costs evaluations nothing.
+
+## Schemas
+
+Schemas validate data against the [schemas](https://featurevisor.com/docs/schemas/#validate-application-data) your datafiles deliver, with the instance you already have, and the same rules, messages and conditions as `@featurevisor/schemas` in JavaScript.
+
+Schemas are experimental, so their API may change in a minor release, as in JavaScript.
+
+### Create a schemas instance
+
+They are a separate gem, released with the same version as the SDK:
+
+```ruby
+gem 'featurevisor-schemas', '~> 4.1'
+```
+
+Create it from the SDK instance. Call it `s`, as the SDK instance is `f`:
+
+```ruby
+require 'featurevisor-schemas'
+
+s = Featurevisor::Schemas.create(f)
+```
+
+It holds no copy of the schemas. Every call reads the datafile `f` has now, so a [new datafile](#update-the-datafile) applies at the next validation. Compiled schemas are kept until a datafile changes them, and handles are safe to share between threads.
+
+### Validate a value
+
+```ruby
+value = {
+  email: 'user-1@example.com',
+  displayName: 'A',
+  country: 'nl'
+}
+
+result = s.validate('signUp', value)
+
+unless result.valid?
+  # show result.issues beside the form's fields
+end
+```
+
+- `s.validate(key, value)` returns a result with the value itself and its `issues`. It never coerces, fills defaults or strips keys.
+- `s.valid?(key, value)` returns a boolean.
+- `s.parse(key, value)` returns the value, or raises `Featurevisor::Schemas::ValidationError`, for a controller or a script that wants a value or a stop.
+- All three take `context:`, merged over the instance's, for the [conditions](https://featurevisor.com/docs/schemas/#read-the-context) a schema's rules read.
+- A validation runs as the schema's own evaluation, so a [module](#modules)'s `before_evaluation` sees it, with `type` `schema` and the schema's `key`, and context the module adds reaches every condition, as it does for flags.
+- `s.keys` lists the schemas the datafile has, and `s.key?(key)` says whether it has one.
+
+A value can be hashes with string or symbol keys, arrays and primitives, or a `Struct`.
+
+A key the datafile does not have fails closed, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `warn`, once per key and datafile. A field the schema lacks reports its `schemaNotFound` issue alone, since the schema is there. `s.get` keeps no handle for a key the datafile lacks.
+
+### Read the issues
+
+Every issue has a `message`, a `path` of object keys and array indices, the `code` of the rule that failed, its `params`, and the `schema` validated. `issue.field` gives its path as a form names a field, such as `items.0.name`.
+
+Validation reports every issue it finds, so a form can mark every field at once. An issue about a field with a [title](https://featurevisor.com/docs/schemas/#title-the-fields) carries it in `params[:title]`, and one whose rule a [mutation](https://featurevisor.com/docs/schemas/#mutations) set names it in `mutation`.
+
+| Code                               | Raised when                                                           |
+| ---------------------------------- | --------------------------------------------------------------------- |
+| `type`                             | The value has another type                                            |
+| `const`, `enum`                    | The value is not one allowed                                          |
+| `minimum`, `maximum`               | A number is out of range                                              |
+| `minLength`, `maxLength`           | A string is too short or too long                                     |
+| `pattern`, `format`                | A string has the wrong shape                                          |
+| `minItems`, `maxItems`             | An array has too few or too many items                                |
+| `uniqueItems`                      | An array repeats an item                                              |
+| `required`, `additionalProperties` | A key is missing, or there is one it does not allow                   |
+| `oneOf`                            | No branch matches, or more than one does                              |
+| `refine`                           | An `issues` entry matches, or a [check in code](#check-in-code) fails |
+| `refineError`                      | A check in code raises, or the schema itself cannot be applied        |
+| `schemaNotFound`                   | The datafile has no such schema or field                              |
+
+`result.flatten` groups the messages by field, in the shape of Zod's `flattenError`, and so does `flatten` on a `ValidationError`, for an error response.
+
+### Get a handle
+
+A handle is one schema as an object your code holds: it validates, and describes the schema's fields, constraints, choices and annotations for a form. `s.get(key)` gives one:
+
+```ruby
+sign_up = s.get('signUp')
+```
+
+A handle is stable, and reads the current datafile whenever it is used, so keep one for the life of the application.
+
+| Member                                      | What it is                                                                                                             |
+| ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `validate`, `valid?`, `parse`               | As on `s`, without the key                                                                                             |
+| `field(path)`                               | The handle of one field, such as `field('displayName')`                                                                |
+| `fields`                                    | An object's fields' handles, in [order](#read-annotations), each with its `name`                                       |
+| `constraints`, `field_constraints`          | HTML validation attributes, and `field_constraints` by field path on an object, [below](#read-constraints-and-choices) |
+| `options`, `field_options`, `option(value)` | Its choices, `field_options` by field path on an object, and one choice by value                                       |
+| `render_as`                                 | What its rules say the field renders as, such as `'select'`                                                            |
+| `annotations`                               | Its [annotations](#read-annotations)                                                                                   |
+| `with_input(input)`                         | The same handle with an [input](#follow-the-values-typed-so-far)                                                       |
+| `reads`                                     | The fields its rules' conditions read                                                                                  |
+| `subscribe { }`                             | A call when a [new datafile](#listen-for-changes) changes the schema                                                   |
+| `key`, `path`, `name`                       | The schema's key, and the field's path and own name                                                                    |
+
+`field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`.
+
+### Read constraints and choices
+
+`constraints` are named after HTML attributes:
+
+```ruby
+sign_up.field('displayName').constraints
+# required: true, min_length: 2, max_length: 40
+
+sign_up.field('displayName').constraints.attributes
+# { required: true, minlength: 2, maxlength: 40 }, for a view
+```
+
+- `required`, when the key is required, so an input left empty fails. A key `required` lists counts, whether or not `properties` holds it, so an object with `additionalProperties` only, or none at all, still reports each missing key as `required`
+- `min_length` and `max_length`, from the same rules on a string
+- `min` and `max`, from `minimum` and `maximum` on a number
+- `step` of 1, for an `integer`
+- `multiple`, for an array, such as a multiple select
+
+`options` lists a field's choices in the order of its rules, each with what its [annotations](https://featurevisor.com/docs/schemas/#label-the-choices) say, and `option(value)` finds one, for showing a value saved earlier:
+
+```ruby
+country = sign_up.field('country')
+
+country.options              # nl, de and be, each with its fields
+country.option('nl').title   # 'Netherlands'
+country.option('fr')         # nil
+```
+
+A schema the datafile lacks has no constraints and no choices, so a form renders before its datafile arrives. `render_as` answers the switch every generic form writes, from the field's rules alone: `'text'`, `'date-time'`, `'version'`, `'number'`, `'boolean'`, `'select'`, `'multiselect'`, `'object'` or `'list'`. Your own annotation, such as `input: select`, still wins over it.
+
+### Read annotations
+
+A handle's `annotations` are its node's own, and `fields` gives an object's fields in its `order`:
+
+```ruby
+sign_up.annotations['title'] # 'Create your account'
+
+sign_up.fields.map(&:path)
+# ['displayName', 'email', 'country']
+```
+
+`default` is the value a form starts a field with, and a handle from `with_input` has the one a [mutation sets](https://featurevisor.com/docs/schemas/#start-a-field-with-a-value). Fields an `order` annotation leaves out come after it, in name order by Unicode code point, as in every SDK. A field or schema the datafile lacks has no annotations, `{}`. [Annotations](https://featurevisor.com/docs/schemas/#annotations) on Schemas writes them.
+
+### Follow the values typed so far
+
+A handle's constraints and choices describe the schema's own rules, which no condition changes. `with_input(input)` gives the same handle with an input, such as a form's values, with the [mutations](https://featurevisor.com/docs/schemas/#mutations) that match it applied, so a tax ID shows as required once a business account is chosen:
+
+```ruby
+values = {
+  accountType: 'business',
+  country: 'nl'
+}
+
+sign_up.field('taxId').constraints.required                    # false
+sign_up.with_input(values).field('taxId').constraints.required # true
+```
+
+Every member follows the input, at every depth. `reads` lists the fields the conditions of a handle's mutations and issues read, so a form can validate again only when one of them changes.
+
+### Choose the messages
+
+`messages:` on `create` words every schema's issues, per code, as a template or a lambda of the params:
+
+```ruby
+s = Featurevisor::Schemas.create(
+  f,
+  messages: {
+    required: 'This field is required',
+    maxLength: ->(params, info) { "#{params[:length]} of #{params[:maxLength]} characters" }
+  }
 )
 ```
 
-Or after initialization:
+`messages:` on `s.get` words one form, by field and code, such as `{ displayName: { maxLength: 'Names fit {maxLength} characters' } }`. For each issue, the first of these that words it wins:
+
+1. A check in code's own message, then the form's.
+2. The schema's own, and then the `message` of its [issues](https://featurevisor.com/docs/schemas/#issues) entry.
+3. The application's, from `messages:` on `create`.
+4. The default, in English.
+
+`translate:` on `create` gets each issue, with the message chosen, and returns what the issue says, or `nil` to keep it. With translations, `messages:` holds keys, such as `errors.required`, and `translate:` turns each into text:
 
 ```ruby
-remove_module = f.add_module(my_custom_module)
-
-# remove later by calling the returned function
-remove_module.call
-
-# or remove by name
-f.remove_module('my-custom-module')
+s = Featurevisor::Schemas.create(
+  f,
+  translate: ->(issue, info) { I18n.t(issue.message, **issue.params, default: nil) }
+)
 ```
 
-## Child instance
+### Check in code
 
-A child snapshots the parent keys that exist when it is spawned. Child values win for those keys. Parent keys introduced later are still inherited. Calling `close` removes both child-owned listeners and subscriptions delegated to the parent.
-
-When dealing with purely client-side applications, it is understandable that there is only one user involved, like in browser or mobile applications.
-
-But when using Featurevisor SDK in server-side applications, where a single server instance can handle multiple user requests simultaneously, it is important to isolate the context for each request.
-
-That's where child instances come in handy:
+Some checks need your application, such as whether a display name is taken. Give them to a handle in `refine:`, each a `Refinement` with a `key` and a `check`, and the `path` it checks, a `message` and `reads` as it needs them:
 
 ```ruby
-child_f = f.spawn({
-  # user or request specific context
-  userId: '123'
-})
+sign_up = s.get('signUp', refine: [
+  Featurevisor::Schemas::Refinement.new(
+    key: 'nameAvailable',
+    path: 'displayName',
+    check: ->(display_name, info) { !User.exists?(display_name: display_name) },
+    message: 'That display name is taken'
+  )
+])
+
+result = sign_up.validate(value)
 ```
 
-Pass the child instance to the request handler to evaluate features for that user:
+- `check` gets the value at its path, and `info` with the whole `input` and the `context`, where `info.read('country')` reads another field. It returns `true` when the value passes.
+- It runs after the schema's rules, and only when nothing at or inside its path has an issue already, so a name that is too short never reaches your database.
+- Without a `path`, the check gets the whole value, and runs only when the value has no issue at all. `reads` names other fields whose issues hold it back too, such as `items` for a check of an order's total.
+- Its issue has code `refine` and `params[:refine]` `'nameAvailable'`, with the field's title. A check that raises gives `refineError`, and validation fails closed.
+- Checks run in order, synchronously.
+
+### Options from your application
+
+Some lists only your application can answer for, such as cities for a `city` field. Give a handle an `OptionSource` in `option_sources:`, with a `key`, a `path`, and a `search`, a `lookup` or both:
 
 ```ruby
-is_enabled = child_f.is_enabled('checkout')
-variation = child_f.get_variation('checkout')
-variable_value = child_f.get_variable('checkout', 'bgColor')
-global_value = child_f.get_variable('welcomeMessage')
+cities = Featurevisor::Schemas::OptionSource.new(
+  key: 'cities',
+  path: 'city',
+  reads: ['country'],
+  search: ->(query, info) { City.where(country: info.read('country')).search(query).map(&:name) },
+  lookup: ->(city, info) { City.find_by(country: info.read('country'), name: city)&.then { |found| { title: found.name } } },
+  message: 'Choose a city from the list'
+)
+
+sign_up = s.get('signUp', option_sources: [cities])
+city = sign_up.with_input({ country: 'nl' }).field('city')
+
+city.search('am')
+# Amsterdam and Amersfoort
 ```
 
-Similar to parent SDK, child instances also support several additional methods:
+- `search` returns choices shaped like `options`, or values alone. A handle's `search` passes it the values given to `with_input`, so the cities follow the country. `searchable?` says whether a field has one.
+- `lookup` returns the choice for a value, `true` when it carries nothing more, or `nil` when there is none. A handle's `lookup(value)` returns the schema's own choice first, then the source's.
+- Validation runs `lookup` as a [check in code](#check-in-code), after the schema's rules, only for a value that is there, and not while a field `reads` names has an issue. A value it cannot find has code `enum`, worded by `message`.
 
-- `set_context`
-- `set_sticky_features`
-- `set_sticky_variables`
-- `evaluate_flag`
-- `is_enabled`
-- `evaluate_variation`
-- `get_variation`
-- `evaluate_variable`
-- `get_variable`
-- `get_variable_boolean`
-- `get_variable_string`
-- `get_variable_integer`
-- `get_variable_number`
-- `get_variable_array`
-- `get_variable_object`
-- `get_variable_json`
-- `get_feature_evaluations`
-- `get_variable_evaluations`
-- `on`
-- `close`
+### Validate on the server
+
+`parse` answers a request with a value or a `ValidationError`, whose `flatten` gives the issues by field:
+
+```ruby
+class SignUpsController < ApplicationController
+  def create
+    value = Featurevisor.schemas.parse('signUp', params.to_unsafe_h)
+    render json: create_account(value)
+  rescue Featurevisor::Schemas::ValidationError => error
+    render json: error.flatten, status: :bad_request
+  end
+end
+```
+
+`Featurevisor.schemas` stands for wherever your application keeps `s`. A rule changed in your project reaches the browser and the server at their next datafile, so the two never disagree.
+
+### Listen for changes
+
+`subscribe` calls its block when a new datafile changes the schema, through a schema it references too, and returns a lambda that stops it:
+
+```ruby
+stop = s.get('signUp').field('country').subscribe { render_choices }
+```
+
+A datafile whose schema is unchanged calls nothing. `s.close` stops every listener the instance started and removes its module from the Featurevisor instance.
+
+### Patterns
+
+Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `^` and `$` are the start and end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value, as does a `type` the package does not know, which reports a `type` issue.
+
+### Failing closed
+
+A schema that fails values closed says why with an `error` [diagnostic](#diagnostics), once per datafile revision, so a new datafile reports again:
+
+- `schema_pattern_unsupported`, for a pattern that does not compile.
+- `schema_mutation_error`, with `refineError`, for a mutation whose operations cannot be applied.
+- `schema_reference_depth`, with `refineError`. Validation follows at most 128 references inside one another, which limits how deep a value can nest through them: a tree whose nodes each reference the tree's schema can be 128 levels deep, and the node at the 129th fails closed. The message reads `Schema "tree" fails the value closed, since the value is nested more than 128 references deep.`
+- `schema_check_error`, with `refineError`, for a [check in code](#check-in-code) or an option source's `lookup` that raises. Its `details` hold `schemaKey`, `check`, the check's key, and `path`, the check's path as written or an empty string, and the diagnostic carries the `originalError`. It is reported once per schema and check.
+
+### Fields validated alone
+
+A field's handle validates the field's value, so a check's `info.input` in a handle from `field` is the field's value, and only checks that read no other field run there. A handle from the schema's root with `with_input`, such as `with_input(values).field('city')`, gives the whole input. Ruby has no way to give a field handle no value, since `nil` is JSON null, which is a value, so a field validated with `nil` is checked as null and not read as absent.
+
+The message translator, `translate:`, runs last, once mutations have named the issues whose rules they set or changed, so it sees `issue.mutation`.
 
 ## Close
 
-Both primary and child instances support a `.close()` method. It removes event listeners and child subscriptions. The primary instance also closes modules, clears diagnostic subscriptions and parsed expression caches, and releases its diagnostic handler after reporting any module shutdown errors. Closing is idempotent.
-
-Ruby can collect unreachable reference cycles, but objects still referenced by your application remain alive. Call unsubscribe functions when finished with individual subscriptions, and close instances and children when finished with them. Retained instance handles still own their datafiles and context. Closing does not promise that every allocation is returned to the operating system.
+`close` removes event listeners and closes modules, on the instance and on a child. Closing twice does nothing more:
 
 ```ruby
-f.close()
+f.close
 ```
+
+Ruby collects unreachable cycles, but an instance your application still references stays alive, so close instances and children when you are done with them.
 
 ## OpenFeature
 
@@ -908,11 +970,11 @@ client = OpenFeature::SDK.build_client
 enabled = client.fetch_boolean_value(
   flag_key: "checkout",
   default_value: false,
-  evaluation_context: OpenFeature::SDK::EvaluationContext.new(targeting_key: "user-123"),
+  evaluation_context: OpenFeature::SDK::EvaluationContext.new(targeting_key: "user-4"),
 )
 ```
 
-Use `checkout` for a flag, `checkout:variation` for its variation, `checkout:title` for its `title` variable, and `variable:welcomeMessage` for a global variable. Boolean variables use the boolean resolver. Arrays, hashes, and JSON variables use the object resolver.
+Use `checkout` for a flag, `checkout:variation` for its variation, `buyButton:label` for its `label` variable, and `variable:supportEmail` for a global variable. Boolean variables use the boolean resolver. Arrays, hashes, and JSON variables use the object resolver.
 
 OpenFeature's targeting key maps to `userId` by default. `targeting_key_field`, `key_separator`, `variation_key`, and `global_variable_prefix` can customize the mapping. The global variable prefix defaults to `variable` and cannot contain the separator.
 
@@ -944,7 +1006,7 @@ See the [OpenFeature provider guide](https://featurevisor.com/docs/sdks/openfeat
 
 ## CLI usage
 
-After adding the gem to your Gemfile as shown in [Installation](#installation), install it with:
+After adding the gem to your Gemfile as shown in [Install](#install), install it with:
 
 ```bash
 bundle install
@@ -952,7 +1014,7 @@ bundle install
 
 Use `bundle exec featurevisor` for a bundled installation, `featurevisor` for a global gem installation, or `bin/featurevisor` from this SDK repository.
 
-The native test runner requires `@featurevisor/cli` 4.0.0 or later and Node.js 24 or later. Install the Node.js CLI in your Featurevisor project:
+The native test runner requires Node.js 24 or later. Install the Node.js CLI in your Featurevisor project:
 
 ```bash
 npm install --save-dev @featurevisor/cli@^4.0.0
@@ -979,7 +1041,7 @@ See [Testing](https://featurevisor.com/docs/testing/) for authoring specs and [C
 Useful test options:
 
 - `--key-pattern=<pattern>` and `--assertion-pattern=<pattern>` filter tests.
-- `--entity-type=scenario` selects scenarios. `--set=<set>` selects one project set. Omitting `--set` runs all sets.
+- `--entity-type=scenario` selects scenarios, and `--entity-type=schema` schema specs, which validate their values with the `featurevisor-schemas` gem as the JavaScript CLI does. Without that gem, each schema spec case fails asking for it. `--set=<set>` selects one project set. Omitting `--set` runs all sets.
 - `--case=<id>` reruns one expanded case. Copy the opaque ID or rerun command from a failure report.
 - `--json --pretty` produces an indented JSON report.
 - `--coverage` reports observed rule and override selections. `--uncovered` lists features and global variables without associated specs.
@@ -1025,12 +1087,14 @@ Repeat `--populate-uuid=<key>` to generate UUID values for multiple context attr
 <!-- FEATUREVISOR_DOCS_END -->
 
 <a id="getting-aggregate-evaluations"></a>
+<a id="getting-evaluations"></a>
 
-The aggregate evaluation reference has moved to [Getting evaluations](#getting-evaluations).
+The aggregate evaluation reference has moved to [Evaluate everything at once](#evaluate-everything-at-once).
 
 <a id="sticky-features-and-variables"></a>
+<a id="sticky"></a>
 
-The sticky state reference has moved to [Sticky](#sticky).
+The sticky state reference has moved to [Sticky values](#sticky-values).
 
 ## Development
 
@@ -1054,11 +1118,11 @@ Build and verify both gems with:
 $ make build
 ```
 
-The build produces `featurevisor-VERSION.gem` and `featurevisor-openfeature-VERSION.gem`. The artifact verifier confirms that OpenFeature code and dependencies are absent from the base gem and present only in the provider gem.
+The build produces `featurevisor-VERSION.gem`, `featurevisor-schemas-VERSION.gem` and `featurevisor-openfeature-VERSION.gem`. The artifact verifier confirms that OpenFeature code and dependencies are absent from the base gem and present only in the provider gem.
 
 ### Releasing
 
-The next breaking release is `4.0.0` for both gems. Keep both Gemfile lockfiles aligned with the shared version. Run `make test`, `make test-base` and `make build` before tagging. The artefact check verifies the provider's exact dependency on the base gem and their separate contents.
+The next release is `4.1.0` for all three gems. Keep both Gemfile lockfiles aligned with the shared version. Run `make test`, `make test-base` and `make build` before tagging. The artefact check verifies the provider's exact dependency on the base gem and their separate contents.
 
 - Update the shared version in `lib/featurevisor/version.rb`
 - Run `bundle install`

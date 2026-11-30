@@ -58,7 +58,7 @@ module Featurevisor
         # The usual read has no modules. Keep its evaluation options intact so
         # it does not allocate two filtered hashes and a merged hash.
         result_options = options
-        if modules_manager && !modules_manager.get_all.empty?
+        if modules_manager&.before_evaluation?
           private_options = options.select { |key, _| private_evaluation_option?(key) }
           public_options = options.reject { |key, _| private_evaluation_option?(key) }
           result_options = modules_manager.run_before_evaluation_modules(public_options)
@@ -96,7 +96,7 @@ module Featurevisor
         # Run after modules
         # A callback during evaluation may add a module. In that case its
         # after hook still receives only public options.
-        if modules_manager && !modules_manager.get_all.empty?
+        if modules_manager&.after_evaluation?
           evaluation = modules_manager.run_after_evaluation_modules(
             evaluation, result_options.reject { |key, _| private_evaluation_option?(key) }
           )
@@ -423,7 +423,7 @@ module Featurevisor
           context: context,
           bucket_by: feature[:bucketBy],
           bucket_key: bucket_key
-        }) if modules_manager
+        }) if modules_manager&.bucket_key?
 
         # bucketValue
         bucket_value = Featurevisor::Bucketer.get_bucketed_number(bucket_key)
@@ -434,7 +434,7 @@ module Featurevisor
           bucket_key: bucket_key,
           context: context,
           bucket_value: bucket_value
-        }) if modules_manager
+        }) if modules_manager&.bucket_value?
 
         matched_traffic = nil
         matched_allocation = nil

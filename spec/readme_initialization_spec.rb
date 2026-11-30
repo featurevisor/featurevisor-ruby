@@ -7,7 +7,7 @@ require 'json'
 RSpec.describe 'README initialization' do
   let(:source) do
     readme = File.read(File.expand_path('../README.md', __dir__), encoding: 'UTF-8')
-    readme.match(/## Initialization\n.*?```ruby\n(.*?)\n```/m)[1]
+    readme.match(/## Create an instance\n.*?```ruby\n(.*?)\n```/m)[1]
   end
   let(:fixture) do
     JSON.generate(schemaVersion: '2', revision: 'readme', segments: {}, variables: {},
@@ -19,7 +19,7 @@ RSpec.describe 'README initialization' do
     response = Net::HTTPResponse::CODE_TO_OBJ.fetch(code).new('1.1', code, 'Fixture')
     allow(response).to receive(:body).and_return(body)
     allow(Net::HTTP).to receive(:get_response)
-      .with(URI('https://cdn.yoursite.com/featurevisor-all.json')).and_return(response)
+      .with(URI('https://cdn.example.com/featurevisor-all.json')).and_return(response)
   end
 
   it 'executes the actual snippet and evaluates the loaded feature' do

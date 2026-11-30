@@ -5,13 +5,17 @@ require "json"
 module Featurevisor
   # Private datafile and matching adapter used by the evaluator.
   class InstanceEvaluationDataProvider
-    attr_reader :schema_version, :revision, :featurevisor_version, :segments, :features, :variables, :diagnostics, :regex_cache, :normalized
+    attr_reader :schema_version, :revision, :featurevisor_version, :segments, :features, :variables, :diagnostics, :regex_cache, :normalized,
+                :package_conditions
     attr_accessor :dependency_index
 
     # Initialize a new evaluation data provider.
     # @param options [Hash] Options hash containing datafile and diagnostics
     # @option options [Hash] :datafile Datafile content
     # @option options [DiagnosticReporter] :diagnostics Diagnostic reporter
+    # The datafile's own keys. Every other top level key is a section or carried as it is.
+    DATAFILE_KEYS = %i[schemaVersion revision featurevisorVersion segments features variables].freeze
+
     def initialize(options)
       datafile = options[:datafile]
       @diagnostics = options[:diagnostics]
@@ -22,10 +26,15 @@ module Featurevisor
       @segments = (datafile[:segments] || {}).transform_keys(&:to_sym)
       @features = (datafile[:features] || {}).transform_keys(&:to_sym)
       @variables = (datafile[:variables] || {}).transform_keys(&:to_sym)
+      # Every other top level key, such as a schemas section, kept as the datafile has it.
+      @sections = datafile.reject { |key, _| DATAFILE_KEYS.include?(key) }
       @normalized = { feature: {}, segment: {}, variable: {} }
       @normalization_slots = { feature: {}, segment: {}, variable: {} }
       @normalization_mutex = Mutex.new
       @regex_cache = {}
+      # A package's conditions as Core writes them, JSON text, parsed once per text
+      # for this datafile.
+      @package_conditions = {}
       @conditions_cache = {}
       @segments_cache = {}
       @attribute_conditions_cache = {}
@@ -52,7 +61,15 @@ module Featurevisor
         segments: @segments,
         features: @features,
         variables: @variables
-      }.compact
+      }.compact.merge(@sections)
+    end
+
+    attr_reader :sections
+
+    # A section by name, such as "schemas": a top level key besides the SDK's own whose value is an object.
+    def get_section(name)
+      section = @sections[name.to_sym]
+      section.is_a?(Hash) ? section : nil
     end
 
     # Get a segment by key
@@ -178,7 +195,7 @@ module Featurevisor
       invalid_flags = flags.delete("gimsuy")
       raise ArgumentError, "invalid regular expression flags: #{invalid_flags}" unless invalid_flags.empty?
 
-      regex = Regexp.new(Conditions.normalize_portable_regex(regex_string), ruby_flags)
+      regex = Regexp.new(Conditions.normalize_portable_regex(regex_string, flags), ruby_flags)
       @regex_cache[cache_key] = regex
       @regex_cache[cache_key]
     end

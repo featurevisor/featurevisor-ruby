@@ -133,7 +133,15 @@ module Featurevisor
             diagnostics: @diagnostics
           )
           new_datafile.retain_normalized(@datafile, parsed_datafile) unless replace
-          event = Featurevisor::Events.get_params_for_datafile_set_event(@datafile, new_datafile, replace, parsed_datafile)
+          # Only a datafile_set listener or an info diagnostic receiver reads the
+          # details, so only then are they and the dependency closure worked out.
+          # Without them the new provider keeps no index, and the next update
+          # that is read builds it again from the datafile it has.
+          event = nil
+          if @emitter.listeners["datafile_set"]&.any? || diagnostic_interested?("info", nil)
+            event = Featurevisor::Events.get_params_for_datafile_set_event(@datafile, new_datafile, replace, parsed_datafile)
+            event[:sections] = Featurevisor::Events.get_changed_sections(@datafile, new_datafile)
+          end
           @datafile = new_datafile
           @evaluation_generation += 1
           event
@@ -141,13 +149,15 @@ module Featurevisor
 
         normalization_errors.each { |diagnostic| report_diagnostic(diagnostic) }
 
-        report_diagnostic(
-          level: "info",
-          code: "datafile_set",
-          message: "Datafile set",
-          details: details
-        )
-        @emitter.trigger("datafile_set", details)
+        if details
+          report_diagnostic(
+            level: "info",
+            code: "datafile_set",
+            message: "Datafile set",
+            details: details
+          )
+          @emitter.trigger("datafile_set", details)
+        end
         true
       rescue => e
         report_diagnostic(
@@ -247,11 +257,13 @@ module Featurevisor
 
     # Subscribe to an event
     # @param event_name [String] Event name
-    # @param callback [Proc] Callback function
+    # @param callback [Proc] Callback function, or a block
     # @return [Proc] Unsubscribe function
-    def on(event_name, callback)
+    def on(event_name, callback = nil, &block)
       return -> {} if @closed
 
+      # A block or a callable, as a child takes them.
+      callback = block if block_given?
       @emitter.on(event_name, callback)
     end
 
@@ -272,6 +284,7 @@ module Featurevisor
     # @param context [Hash] Context to set
     # @param replace [Boolean] Whether to replace existing context
     def set_context(context, replace = false)
+      previous = @context
       if replace
         @context = context
       else
@@ -279,19 +292,19 @@ module Featurevisor
       end
       @evaluation_generation += 1
 
-      @emitter.trigger("context_set", {
-        context: @context,
-        replaced: replace
-      })
+      details = { context: @context, replaced: replace }
+      # Only a listener or a debug diagnostic receiver reads the changed keys, so
+      # only then are they worked out.
+      if @emitter.listeners["context_set"]&.any? || diagnostic_interested?("debug", nil)
+        details[:keys] = Events.get_changed_context_keys(previous, @context, replace ? nil : context)
+      end
+      @emitter.trigger("context_set", details)
 
       report_diagnostic(
         level: "debug",
         code: "context_set",
         message: replace ? "Context replaced" : "Context updated",
-        details: {
-          context: @context,
-          replaced: replace
-        }
+        details: details
       )
     end
 
@@ -584,7 +597,7 @@ module Featurevisor
         session_options = options[:__featurevisor_prerequisite] ? global_variable_session_options(evaluation_options, options) : evaluation_options
         return session.run(session_options,
                            prerequisite: options[:__featurevisor_prerequisite]) do
-        unless @modules_manager.get_all.empty?
+        if @modules_manager.before_evaluation?
           evaluation_options = @modules_manager.run_before_evaluation_modules(evaluation_options)
         end
         session.update_current(evaluation_options)
@@ -655,7 +668,7 @@ module Featurevisor
         if !evaluation.key?(:variable_value) && evaluation_options.key?(:default_variable_value)
           evaluation[:variable_value] = evaluation_options[:default_variable_value]
         end
-        unless @modules_manager.get_all.empty?
+        if @modules_manager.after_evaluation?
           evaluation = @modules_manager.run_after_evaluation_modules(evaluation, evaluation_options)
         end
         report_diagnostic(level: "debug", code: evaluation[:reason], message: "Global variable evaluated", details: evaluation)
@@ -863,7 +876,16 @@ module Featurevisor
           **(previous[:variables] || {}),
           **(incoming[:variables] || {})
         }
-      }.compact
+      }.compact.tap do |merged|
+        # Sections merge by entry, as segments do. A top level value that is not an object is replaced whole.
+        [previous, incoming].each do |source|
+          source.each do |key, value|
+            next if InstanceEvaluationDataProvider::DATAFILE_KEYS.include?(key)
+            current = merged[key]
+            merged[key] = source.equal?(incoming) && value.is_a?(Hash) && current.is_a?(Hash) ? current.merge(value) : value
+          end
+        end
+      end
     end
 
     def create_module_api(mod)
@@ -882,7 +904,24 @@ module Featurevisor
           @module_diagnostic_subscriptions << subscription
           -> { @module_diagnostic_subscriptions.reject! { |item| item[:id] == subscription[:id] } }
         end,
-        report_diagnostic: ->(diagnostic) { report_diagnostic(diagnostic, mod) }
+        report_diagnostic: ->(diagnostic) { report_diagnostic(diagnostic, mod) },
+        # An entry of a datafile section, such as ("schemas", "signUp"), as stored with symbol keys, so treat it as read only.
+        get_entry: ->(section, key) { @datafile.get_section(section)&.[](key.to_sym) },
+        # The keys of a datafile section's entries, or an empty list for a missing section.
+        get_entry_keys: ->(section) { (@datafile.get_section(section) || {}).keys.map(&:to_s) },
+        # Answers a package's conditions with the instance's engine. Readers answer
+        # leaves only the package knows, such as input, returning
+        # Featurevisor::Conditions.missing_value for no value.
+        match_conditions: lambda do |conditions, context = {}, options = {}|
+          PackageConditions.match(instance, conditions, context, options, mod)
+        end,
+        # Evaluates a package's own entry as a getter evaluates a feature: every
+        # module's before_evaluation runs first, with type and key naming the entry,
+        # and the block answers conditions with the context the modules leave, in
+        # one dependency session. The block's result is returned.
+        evaluate: lambda do |request, callback = nil, &block|
+          PackageConditions.evaluate(instance, request, mod, &(callback || block))
+        end
       }
     end
 
