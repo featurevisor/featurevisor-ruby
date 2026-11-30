@@ -70,8 +70,8 @@ RSpec.describe "Featurevisor::Schemas release review" do
                         open: { hash: "o1", type: "object", additionalProperties: { type: "string" }, required: ["en"] })
     expect(schemas.validate("bare", {}).issues.map { |issue| [issue.code, issue.path] }).to eq([["required", ["a"]]])
     expect(schemas.validate("open", { "nl" => "Hallo" }).issues.map { |issue| [issue.code, issue.path] }).to eq([["required", ["en"]]])
-    expect(schemas.get("open").at("en").constraints.required).to be(true)
-    expect(schemas.get("open").at("nl").constraints.required).to be(false)
+    expect(schemas.get("open").field("en").constraints.required).to be(true)
+    expect(schemas.get("open").field("nl").constraints.required).to be(false)
   end
 
   it "words a missing key with the title of a field it has, and without one for a key it lacks" do
@@ -85,7 +85,7 @@ RSpec.describe "Featurevisor::Schemas release review" do
   describe "a field the schema lacks" do
     it "reports its own issue, and a missing schema only when the schema is missing" do
       _f, schemas = build(subject: { hash: "s1", type: "object", properties: { a: { type: "string" } } })
-      result = schemas.get("subject").at("nope").validate("x")
+      result = schemas.get("subject").field("nope").validate("x")
       expect(result.issues.map(&:code)).to eq(["schemaNotFound"])
       expect(result.issues.first.params).to eq({ schema: "subject", field: "nope" })
       expect(codes).to eq([])
@@ -198,7 +198,7 @@ RSpec.describe "Featurevisor::Schemas release review" do
 
     it "follows the context and the sticky values its mutations read" do
       f, schemas = build(content)
-      field = schemas.get("signUp").with_input({}).at("taxId")
+      field = schemas.get("signUp").with_input({}).field("taxId")
       expect(field.constraints.required).to be(false)
       f.set_context({ country: "nl" })
       expect(field.constraints.required).to be(true)
@@ -210,7 +210,7 @@ RSpec.describe "Featurevisor::Schemas release review" do
 
     it "keeps what it derives while nothing changes" do
       _f, schemas = build(content)
-      field = schemas.get("signUp").with_input({}).at("taxId")
+      field = schemas.get("signUp").with_input({}).field("taxId")
       expect(field.constraints).to equal(field.constraints)
     end
   end

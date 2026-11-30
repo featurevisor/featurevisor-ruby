@@ -85,9 +85,9 @@ RSpec.describe "Featurevisor::Schemas on a built datafile" do
     schemas = schemas_for(datafile)
     sign_up = schemas.get("signUp")
     business = sign_up.with_input({ "accountType" => "business" })
-    handles = { "signUp" => sign_up, "accountType" => sign_up.at("accountType"), "displayName" => sign_up.at("displayName"),
-                "taxId" => sign_up.at("taxId"), "businessTaxId" => business.at("taxId"), "business" => business,
-                "newsletter" => sign_up.at("newsletter"), "businessNewsletter" => business.at("newsletter"),
+    handles = { "signUp" => sign_up, "accountType" => sign_up.field("accountType"), "displayName" => sign_up.field("displayName"),
+                "taxId" => sign_up.field("taxId"), "businessTaxId" => business.field("taxId"), "business" => business,
+                "newsletter" => sign_up.field("newsletter"), "businessNewsletter" => business.field("newsletter"),
                 "checkout" => schemas.get("checkout"), "register" => schemas.get("register"),
                 "profile" => schemas.get("profile") }
     constraints = lambda do |value|

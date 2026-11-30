@@ -63,7 +63,7 @@ RSpec.describe Featurevisor::Schemas do
 
     expect(codes.call(schemas.validate("signUp", { "name" => "Ada" }))).to eq([["required", "taxId"], ["refine", "name"]])
     expect(codes.call(schemas.validate("signUp", { "name" => "Ada", "taxId" => "x" }))).to eq([["refine", "name"]])
-    expect(schemas.get("signUp").with_input({}).at("taxId").constraints.required).to be(true)
+    expect(schemas.get("signUp").with_input({}).field("taxId").constraints.required).to be(true)
     # One evaluation per validation and per view, each the schema's own.
     expect(seen).not_to be_empty
     expect(seen.uniq).to eq([["schema", "signUp"]])
@@ -131,16 +131,16 @@ RSpec.describe Featurevisor::Schemas do
       lookup: ->(value, _info) { cities.key?(value) ? { title: cities[value] } : nil }
     )
     sign_up = described_class.create(f).get("signUp", option_sources: [source])
-    city = sign_up.at("city")
+    city = sign_up.field("city")
     expect(city.searchable?).to be(true)
-    expect(sign_up.at("username").searchable?).to be(false)
+    expect(sign_up.field("username").searchable?).to be(false)
     suggestions = city.search("ut")
     expect(suggestions.map(&:value)).to eq(["utrecht"])
     expect(suggestions.first.title).to eq("Utrecht")
     expect(city.lookup("rotterdam").title).to eq("Rotterdam")
     expect(city.lookup("amstelveen")).to be_nil
     # The schema's own choices come first.
-    expect(sign_up.at("country").lookup("nl").value).to eq("nl")
+    expect(sign_up.field("country").lookup("nl").value).to eq("nl")
     result = sign_up.validate({ "username" => "ada", "password" => "long enough", "city" => "amstelveen" })
     expect(result.issues.map(&:code)).to eq(["enum"])
     expect(result.issues.first.params).to eq({ optionSource: "cities" })
@@ -180,7 +180,7 @@ RSpec.describe Featurevisor::Schemas do
     expect(missing.issues.first.message).to eq('Schema "nothing" was not found.')
     schemas.validate("nothing", {})
     expect(diagnostics.count("schema_not_found")).to eq(1)
-    expect(schemas.get("signUp").at("address.city").validate("x").issues.first.params).to eq({ schema: "signUp", field: "address.city" })
+    expect(schemas.get("signUp").field("address.city").validate("x").issues.first.params).to eq({ schema: "signUp", field: "address.city" })
     expect(schemas.keys).to eq(%w[braces broken dots hexless signUp spaced])
     expect(schemas.key?("signUp")).to be(true)
     expect(schemas.key?("nothing")).to be(false)
@@ -190,16 +190,16 @@ RSpec.describe Featurevisor::Schemas do
     schemas = described_class.create(f)
     sign_up = schemas.get("signUp")
     expect(sign_up).to equal(schemas.get("signUp"))
-    expect(sign_up.at("username")).to equal(sign_up.at("username"))
+    expect(sign_up.field("username")).to equal(sign_up.field("username"))
     changes = []
     stop = sign_up.subscribe { changes << 1 }
-    expect(sign_up.at("username").constraints.min_length).to eq(3)
+    expect(sign_up.field("username").constraints.min_length).to eq(3)
     # A datafile that leaves the schema alone changes nothing.
     f.set_datafile(datafile("2", "{}"))
     expect(changes).to be_empty
     f.set_datafile(datafile("3", '{"signUp":{"hash":"s2","type":"object","properties":{"username":{"type":"string","minLength":5}}}}'))
     expect(changes.length).to eq(1)
-    expect(sign_up.at("username").constraints.min_length).to eq(5)
+    expect(sign_up.field("username").constraints.min_length).to eq(5)
     expect(sign_up.validate({ "username" => "ada" }).issues.map(&:code)).to eq(["minLength"])
     stop.call
     f.set_datafile(datafile("4", '{"signUp":{"hash":"s3","type":"object"}}'))
@@ -245,8 +245,8 @@ RSpec.describe Featurevisor::Schemas do
     schemas = described_class.create(instance('{"account":{"hash":"a1","type":"object","properties":{"2fa":{"type":"boolean"},"01":{"type":"string"},"3d":{"type":"string"}}}}'))
     account = schemas.get("account")
     expect(account.fields.map(&:name)).to eq(%w[01 2fa 3d])
-    expect(account.fields).to eq(%w[01 2fa 3d].map { |key| account.at(key) })
-    expect(account.fields.map { |field| field.equal?(account.at(field.name)) }).to all(be(true))
+    expect(account.fields).to eq(%w[01 2fa 3d].map { |key| account.field(key) })
+    expect(account.fields.map { |field| field.equal?(account.field(field.name)) }).to all(be(true))
   end
 
   it "keeps a field named like a built in member of a hash when flattening issues" do
@@ -265,8 +265,8 @@ RSpec.describe Featurevisor::Schemas do
     engine = described_class.const_get(:Engine)
     values = valid.merge("tags" => %w[a b])
     sign_up.with_input(values).validate(values)
-    sign_up.with_input(values).at("username").validate("ada")
-    sign_up.at("tags[]").validate("x")
+    sign_up.with_input(values).field("username").validate("ada")
+    sign_up.field("tags[]").validate("x")
     compiled = 0
     allow(engine).to receive(:compile_node).and_wrap_original do |original, *arguments|
       compiled += 1
@@ -274,9 +274,9 @@ RSpec.describe Featurevisor::Schemas do
     end
     3.times do
       sign_up.with_input(values).validate(values)
-      sign_up.with_input(values).at("username").validate("ada")
-      sign_up.at("tags[]").validate("x")
-      schemas.get("signUp").at("tags[]").validate("y")
+      sign_up.with_input(values).field("username").validate("ada")
+      sign_up.field("tags[]").validate("x")
+      schemas.get("signUp").field("tags[]").validate("y")
     end
     expect(compiled).to eq(0)
   end

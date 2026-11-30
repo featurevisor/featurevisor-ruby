@@ -735,7 +735,7 @@ A handle is stable, and reads the current datafile whenever it is used, so keep 
 | Member                                      | What it is                                                                                                             |
 | ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | `validate`, `valid?`, `parse`               | As on `s`, without the key                                                                                             |
-| `at(path)`                                  | The handle of one field, such as `at('displayName')`                                                                   |
+| `field(path)`                               | The handle of one field, such as `field('displayName')`                                                                |
 | `fields`                                    | An object's fields' handles, in [order](#read-annotations), each with its `name`                                       |
 | `constraints`, `field_constraints`          | HTML validation attributes, and `field_constraints` by field path on an object, [below](#read-constraints-and-choices) |
 | `options`, `field_options`, `option(value)` | Its choices, `field_options` by field path on an object, and one choice by value                                       |
@@ -746,17 +746,17 @@ A handle is stable, and reads the current datafile whenever it is used, so keep 
 | `subscribe { }`                             | A call when a [new datafile](#listen-for-changes) changes the schema                                                   |
 | `key`, `path`, `name`                       | The schema's key, and the field's path and own name                                                                    |
 
-`at` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`.
+`field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`.
 
 ### Read constraints and choices
 
 `constraints` are named after HTML attributes:
 
 ```ruby
-sign_up.at('displayName').constraints
+sign_up.field('displayName').constraints
 # required: true, min_length: 2, max_length: 40
 
-sign_up.at('displayName').constraints.attributes
+sign_up.field('displayName').constraints.attributes
 # { required: true, minlength: 2, maxlength: 40 }, for a view
 ```
 
@@ -769,7 +769,7 @@ sign_up.at('displayName').constraints.attributes
 `options` lists a field's choices in the order of its rules, each with what its [annotations](https://featurevisor.com/docs/schemas/#label-the-choices) say, and `option(value)` finds one, for showing a value saved earlier:
 
 ```ruby
-country = sign_up.at('country')
+country = sign_up.field('country')
 
 country.options              # nl, de and be, each with its fields
 country.option('nl').title   # 'Netherlands'
@@ -801,8 +801,8 @@ values = {
   country: 'nl'
 }
 
-sign_up.at('taxId').constraints.required                    # false
-sign_up.with_input(values).at('taxId').constraints.required # true
+sign_up.field('taxId').constraints.required                    # false
+sign_up.with_input(values).field('taxId').constraints.required # true
 ```
 
 Every member follows the input, at every depth. `reads` lists the fields the conditions of a handle's mutations and issues read, so a form can validate again only when one of them changes.
@@ -875,7 +875,7 @@ cities = Featurevisor::Schemas::OptionSource.new(
 )
 
 sign_up = s.get('signUp', option_sources: [cities])
-city = sign_up.with_input({ country: 'nl' }).at('city')
+city = sign_up.with_input({ country: 'nl' }).field('city')
 
 city.search('am')
 # Amsterdam and Amersfoort
@@ -907,7 +907,7 @@ end
 `subscribe` calls its block when a new datafile changes the schema, through a schema it references too, and returns a lambda that stops it:
 
 ```ruby
-stop = s.get('signUp').at('country').subscribe { render_choices }
+stop = s.get('signUp').field('country').subscribe { render_choices }
 ```
 
 A datafile whose schema is unchanged calls nothing. `s.close` stops every listener the instance started and removes its module from the Featurevisor instance.
@@ -927,7 +927,7 @@ A schema that fails values closed says why with an `error` [diagnostic](#diagnos
 
 ### Fields validated alone
 
-A field's handle validates the field's value, so a check's `info.input` in a handle from `at` is the field's value, and only checks that read no other field run there. A handle from the schema's root with `with_input`, such as `with_input(values).at('city')`, gives the whole input. Ruby has no way to give a field handle no value, since `nil` is JSON null, which is a value, so a field validated with `nil` is checked as null and not read as absent.
+A field's handle validates the field's value, so a check's `info.input` in a handle from `field` is the field's value, and only checks that read no other field run there. A handle from the schema's root with `with_input`, such as `with_input(values).field('city')`, gives the whole input. Ruby has no way to give a field handle no value, since `nil` is JSON null, which is a value, so a field validated with `nil` is checked as null and not read as absent.
 
 The message translator, `translate:`, runs last, once mutations have named the issues whose rules they set or changed, so it sees `issue.mutation`.
 

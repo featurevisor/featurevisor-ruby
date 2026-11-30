@@ -85,7 +85,7 @@ module Featurevisor
       end
 
       # The handle for a field at a path, such as "address.city", "items[].name" or "labels.*".
-      def at(path)
+      def field(path)
         handle(path) { Paths.parse(path) }
       end
 
@@ -93,7 +93,7 @@ module Featurevisor
       # gives when the key reads as itself, and its own for a key such as "a.b",
       # "*" or "2024", which a path would read otherwise.
       def child(key)
-        return at(key) if Paths.reads_as_key?(key)
+        return field(key) if Paths.reads_as_key?(key)
 
         handle("\u0000#{key}") { [Paths::Step.new(:key, key, nil)] }
       end

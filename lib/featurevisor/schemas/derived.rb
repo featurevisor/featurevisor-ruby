@@ -95,7 +95,7 @@ module Featurevisor
       end
 
       # The fields, relative to a node, that the conditions of its mutations and
-      # issues read, at any depth and through references, as at takes paths.
+      # issues read, at any depth and through references, as field takes paths.
       def reads_of(node, resolver)
         reads = []
         join = ->(at, path) { at.empty? ? path : "#{at}.#{path}" }
