@@ -123,9 +123,10 @@ module Featurevisor
 
     # Whether a package's conditions match. Conditions written as JSON text, as Core
     # writes them by default, are parsed once per text for the datafile, and a bare
-    # segment key stays a key. Conditions given as objects are read with symbol keys,
-    # those with text keys converted once. Each is checked once per text, or object,
-    # and set of readers, a check costing one lookup after that.
+    # segment key stays a key. Conditions given as objects are matched as the package
+    # holds them on each call, so a change it makes to them is read, those with text
+    # keys converted to symbol keys each time. Each is checked once per text, or
+    # object, and set of readers, a check costing one lookup after that.
     def self.answer(conditions, dependencies, readers, type, key)
       datafile = dependencies[:datafile]
       if conditions.is_a?(String)
@@ -142,45 +143,55 @@ module Featurevisor
 
           entry = check(checks, conditions, parsed, readers)
         end
+        prepared = entry[0]
       elsif conditions.is_a?(Hash) || conditions.is_a?(Array)
         # Kept by identity, the key holding the conditions, so no other object takes their place.
         checks = datafile.package_object_checks
-        entry = checks[conditions] || check(checks, conditions, symbol_keys?(conditions) ? conditions : symbolize(conditions), readers)
+        entry = checks[conditions]
+        if entry
+          prepared = entry[4] ? symbolize(conditions) : conditions
+        else
+          text_keys = !symbol_keys?(conditions)
+          prepared = text_keys ? symbolize(conditions) : conditions
+          entry = check(checks, conditions, prepared, readers, text_keys)
+        end
       else
         return UnifiedConditions.matches?(conditions, dependencies)
       end
-      return false if unsupported?(entry, readers, datafile, dependencies, type, key)
+      return false if unsupported?(entry, prepared, readers, datafile, dependencies, type, key)
 
       # A copy for this call's readers, never written into the dependencies a package
       # evaluation shares, so calls with different readers each read their own. A
       # segment failing closed anywhere in the block fails the whole block, even
       # under not.
-      UnifiedConditions.matches?(entry[0], readers.empty? ? dependencies : dependencies.merge(__featurevisor_readers: readers))
+      UnifiedConditions.matches?(prepared, readers.empty? ? dependencies : dependencies.merge(__featurevisor_readers: readers))
     end
     private_class_method :answer
 
-    # A check of conditions with the first set of readers they are matched with: the
-    # conditions with symbol keys, as they are matched, those readers' names, the
-    # construct found or "" when the SDK knows them all, and later sets of readers.
-    # Past the bound, a check is made for each call and not kept.
-    def self.check(checks, identity, prepared, readers)
+    # A check of conditions with the first set of readers they are matched with: text
+    # as parsed, or the object a package gave, which the entry holds so no other takes
+    # its identity, those readers' names, the construct found or "" when the SDK knows
+    # them all, later sets of readers, and whether the object has text keys to convert
+    # on each call. Past the bound, a check is made for each call and not kept.
+    def self.check(checks, identity, prepared, readers, text_keys = false)
       found = Supported.find_unsupported_condition(prepared, readers) || ""
-      entry = [prepared, reader_names(readers), found, nil]
+      entry = [identity.is_a?(String) ? prepared : identity, reader_names(readers), found, nil, text_keys]
       checks[identity] = entry if checks.size < CHECKS_LIMIT
       entry
     end
     private_class_method :check
 
     # Whether a check's conditions hold a construct neither this SDK nor the readers
-    # know, reported once for each entry, set of readers and construct.
-    def self.unsupported?(entry, readers, datafile, dependencies, type, key)
+    # know, reported once for each entry, set of readers and construct. A later set
+    # of readers checks the conditions as this call matches them.
+    def self.unsupported?(entry, prepared, readers, datafile, dependencies, type, key)
       names = reader_names(readers)
       if entry[1] == names
         found = entry[2]
       else
         more = (entry[3] ||= {})
         found = more[names]
-        found = more[names] = Supported.find_unsupported_condition(entry[0], readers) || "" if found.nil?
+        found = more[names] = Supported.find_unsupported_condition(prepared, readers) || "" if found.nil?
       end
       return false if found.empty?
 
@@ -238,10 +249,15 @@ module Featurevisor
     end
     private_class_method :symbol_keys?
 
+    # Conditions with symbol keys, as the engine reads them, made on each call for
+    # conditions a package gives with text keys. Plain values are taken as they are.
     def self.symbolize(value)
       case value
-      when Hash then value.each_with_object({}) { |(key, item), result| result[key.to_sym] = symbolize(item) }
-      when Array then value.map { |item| symbolize(item) }
+      when Hash
+        result = {}
+        value.each_pair { |key, item| result[key.to_sym] = Hash === item || Array === item ? symbolize(item) : item }
+        result
+      when Array then value.map { |item| Hash === item || Array === item ? symbolize(item) : item }
       else value
       end
     end

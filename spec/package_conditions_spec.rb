@@ -107,18 +107,39 @@ RSpec.describe "a package's conditions" do
     expect(codes(diagnostics)).to eq(["condition_unsupported"])
   end
 
-  it "reads conditions given with text keys, converting them once" do
+  it "reads conditions given with text keys as the package holds them on each call" do
     f, api, diagnostics = setup_api
+    checked = 0
+    allow(supported).to receive(:find_unsupported_condition).and_wrap_original do |original, *arguments|
+      checked += 1
+      original.call(*arguments)
+    end
     conditions = { "or" => [{ "attribute" => "country", "operator" => "equals", "value" => "de" }, "dutch"] }
     2.times { expect(api[:match_conditions].call(conditions, {})).to be(true) }
     expect(api[:match_conditions].call({ "attribute" => "country", "operator" => "equalsIgnoringCase", "value" => "NL" }, {}))
       .to be(false)
     expect(codes(diagnostics)).to eq(["condition_unsupported"])
-    # The entry keeps the converted copy, which later calls and reader sets match.
-    kept = object_checks(f)[conditions].first
-    expect(kept).to eq(or: [{ attribute: "country", operator: "equals", value: "de" }, "dutch"])
+    # The entry keeps the check, and the object only so no other takes its identity.
+    expect(object_checks(f)[conditions].first).to equal(conditions)
+    before = checked
+
+    # A change the package makes after the first match is read on the next call, a
+    # member of a group and a leaf's value alike, and is not checked again.
+    conditions["or"][1] = "nobody"
+    expect(api[:match_conditions].call(conditions, {})).to be(false)
+    conditions["or"][0]["value"] = "nl"
+    expect(api[:match_conditions].call(conditions, {})).to be(true)
     expect(api[:match_conditions].call(conditions, {}, { readers: { input: ->(_path) { 1 } } })).to be(true)
-    expect(object_checks(f)[conditions].first).to equal(kept)
+    conditions["or"][0]["operator"] = "notEquals"
+    expect(api[:match_conditions].call(conditions, {})).to be(false)
+    # Only the new set of readers checked them again, a group and its members.
+    expect(checked - before).to eq(2)
+    # Within a package evaluation too.
+    api[:evaluate].call({ type: "schema", key: "signUp" }) do |scope|
+      expect(scope.match_conditions(conditions)).to be(false)
+      conditions["or"][0]["operator"] = "equals"
+      expect(scope.match_conditions(conditions)).to be(true)
+    end
 
     # Readers and valueFrom read either side with text keys too.
     value = { "total" => 10, "limit" => 12 }
