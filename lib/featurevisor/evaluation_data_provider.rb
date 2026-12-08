@@ -6,7 +6,7 @@ module Featurevisor
   # Private datafile and matching adapter used by the evaluator.
   class InstanceEvaluationDataProvider
     attr_reader :schema_version, :revision, :featurevisor_version, :segments, :features, :variables, :diagnostics, :regex_cache, :normalized,
-                :package_conditions
+                :package_conditions, :package_checks
     attr_accessor :dependency_index
 
     # Initialize a new evaluation data provider.
@@ -35,6 +35,14 @@ module Featurevisor
       # A package's conditions as Core writes them, JSON text, parsed once per text
       # for this datafile.
       @package_conditions = {}
+      # Whether a package's conditions hold a construct this SDK does not know, by
+      # their text, or for conditions given as objects their object_id, with the
+      # conditions kept so an object_id cannot be reused while its check is.
+      @package_checks = {}
+      # The unknown constructs reported for each package entry and set of readers,
+      # so each is reported once for this datafile, past the checks' bound too.
+      @package_reports = {}
+      @package_reports_mutex = Mutex.new
       @conditions_cache = {}
       @segments_cache = {}
       @attribute_conditions_cache = {}
@@ -111,6 +119,15 @@ module Featurevisor
 
     def get_global_variable(variable_key)
       read_entity(:variable, variable_key, @variables)
+    end
+
+    # Whether this is the first report of a package's unknown construct for this datafile.
+    def first_package_report?(report)
+      @package_reports_mutex.synchronize do
+        next false if @package_reports.key?(report)
+
+        @package_reports[report] = true
+      end
     end
 
     def attribute_only_conditions?(conditions)
@@ -438,6 +455,9 @@ module Featurevisor
         @normalization_slots.each_value(&:clear)
       end
       @regex_cache.clear
+      @package_conditions.clear
+      @package_checks.clear
+      @package_reports_mutex.synchronize { @package_reports.clear }
       @conditions_cache.clear
       @segments_cache.clear
       @attribute_conditions_cache.clear

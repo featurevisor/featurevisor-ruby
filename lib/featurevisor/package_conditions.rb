@@ -3,23 +3,28 @@
 require "json"
 
 module Featurevisor
-  # A package's conditions, such as a schema mutation's, as Core writes them.
-  # Groups, JSON text and leaves only the package knows, such as input, are
-  # answered here, and every other leaf by the instance's engine, in one
-  # dependency session whose feature and variable leaves read as dependencies of
-  # the package's entry.
+  # A package's conditions, such as a schema mutation's, as Core writes them,
+  # answered by the instance's one engine in one dependency session whose feature
+  # and variable leaves read as dependencies of the package's entry. The package's
+  # readers answer the leaves only it knows, such as input. Conditions holding a
+  # construct neither this SDK nor the readers know do not match, even under not.
   module PackageConditions
-    OWN_LEAVES = %i[attribute variable feature].freeze
-    private_constant :OWN_LEAVES
+    # Bounds the checks kept for conditions a package makes up at run time. Past it,
+    # new conditions are checked on each call. Reports are kept apart, so no
+    # construct is reported twice, and nothing is cleared until the datafile
+    # changes, which also lets go of the conditions the checks keep.
+    CHECKS_LIMIT = 4096
+    EMPTY_READERS = {}.freeze
+    private_constant :CHECKS_LIMIT, :EMPTY_READERS
 
     def self.match(instance, conditions, context, options, mod)
       options ||= {}
       type = (options[:type] || options["type"] || mod&.name || "package").to_s
       key = options[:key] || options["key"]
-      readers = (options[:readers] || options["readers"] || {}).transform_keys(&:to_s)
+      readers = reader_map(options[:readers] || options["readers"])
       dependencies = instance.send(:get_evaluation_dependencies, context || {})
       session = dependencies[:__featurevisor_session] ||= EvaluationSession.new
-      session.run({ type: type, __featurevisor_entry_key: key }) { walk(conditions, dependencies, readers) }
+      session.run({ type: type, __featurevisor_entry_key: key }) { answer(conditions, dependencies, readers, type, key) }
     rescue StandardError, SystemStackError => error
       instance.send(:report_diagnostic, {
         level: "error",
@@ -61,7 +66,7 @@ module Featurevisor
         options = dependencies.merge(type: type, key: key)
         evaluated = before_modules(instance, options, mod, details)
         match = lambda do |conditions, readers|
-          walk(conditions, evaluated, (readers || {}).transform_keys(&:to_s))
+          answer(conditions, evaluated, reader_map(readers), type, key)
         rescue StandardError, SystemStackError => error
           report(instance, error, details, mod, "matchConditions failed")
           false
@@ -105,20 +110,110 @@ module Featurevisor
     end
     private_class_method :report
 
+    # A package's readers by symbol, as conditions name them.
+    def self.reader_map(readers)
+      return EMPTY_READERS if readers.nil? || readers.empty?
+
+      readers.transform_keys(&:to_sym)
+    end
+    private_class_method :reader_map
+
+    # Whether a package's conditions match. Conditions written as JSON text, as Core
+    # writes them by default, are parsed once per text for the datafile, and a bare
+    # segment key stays a key. Conditions given as objects are used as they are,
+    # read with symbol keys. Each is checked once per text, or object, and set of
+    # readers, a check costing one lookup after that.
+    def self.answer(conditions, dependencies, readers, type, key)
+      datafile = dependencies[:datafile]
+      checks = datafile.package_checks
+      if conditions.is_a?(String)
+        entry = checks[conditions]
+        if entry.nil?
+          text = conditions.lstrip
+          return UnifiedConditions.matches?(conditions, dependencies) unless text.start_with?("{", "[", "\"")
+
+          parsed = parsed_text(conditions, text, dependencies)
+          return false if parsed.nil?
+          # Text holding a segment key, as JSON.
+          return UnifiedConditions.matches?(parsed, dependencies) unless parsed.is_a?(Hash) || parsed.is_a?(Array)
+
+          entry = check(checks, conditions, parsed, true, readers)
+        end
+      elsif conditions.is_a?(Hash) || conditions.is_a?(Array)
+        # The entry keeps the conditions, so their object_id is not reused while it is kept.
+        entry = checks[conditions.object_id] || check(checks, conditions.object_id, conditions, symbol_keys?(conditions), readers)
+      else
+        return UnifiedConditions.matches?(conditions, dependencies)
+      end
+      return false if unsupported?(entry, readers, datafile, dependencies, type, key)
+
+      prepared = entry[1] ? entry[0] : symbolize(entry[0])
+      # A copy for this call's readers, as a package evaluation's scope may be matched
+      # from several threads with different readers. The session is shared by
+      # reference, so the dependency memo stays one. A segment failing closed
+      # anywhere in the block fails the whole block, even under not.
+      UnifiedConditions.matches?(prepared, readers.empty? ? dependencies : dependencies.merge(__featurevisor_readers: readers))
+    end
+    private_class_method :answer
+
+    # A check of conditions with the first set of readers they are matched with:
+    # the conditions, whether their keys are all symbols, those readers' names, the
+    # construct found or "" when the SDK knows them all, and later sets of readers.
+    def self.check(checks, identity, conditions, symbolic, readers)
+      names = reader_names(readers)
+      found = Supported.find_unsupported_condition(symbolic ? conditions : symbolize(conditions), readers) || ""
+      entry = [conditions, symbolic, names, found, nil]
+      checks[identity] = entry if checks.size < CHECKS_LIMIT
+      entry
+    end
+    private_class_method :check
+
+    # Whether a check's conditions hold a construct neither this SDK nor the readers
+    # know, reported once for each entry, set of readers and construct.
+    def self.unsupported?(entry, readers, datafile, dependencies, type, key)
+      names = reader_names(readers)
+      if entry[2] == names
+        found = entry[3]
+      else
+        more = (entry[4] ||= {})
+        found = more[names]
+        if found.nil?
+          conditions = entry[1] ? entry[0] : symbolize(entry[0])
+          found = more[names] = Supported.find_unsupported_condition(conditions, readers) || ""
+        end
+      end
+      return false if found.empty?
+
+      if datafile.first_package_report?([type, key, names, found])
+        dependencies[:__featurevisor_instance].send(
+          :report_diagnostic, Supported.unsupported_diagnostic(type, key, found, datafile.featurevisor_version)
+        )
+      end
+      true
+    end
+    private_class_method :unsupported?
+
+    # The names of a package's readers apart from their order, as a check is kept by them.
+    def self.reader_names(readers)
+      return "" if readers.empty?
+      return readers.each_key { |name| break name.name } if readers.size == 1
+
+      readers.keys.map(&:name).sort.join("\0")
+    end
+    private_class_method :reader_names
+
     # JSON text parsed once per text for the current datafile. Text that does not
     # parse is reported on every call, as JavaScript does, and never kept.
     def self.parsed_text(conditions, text, dependencies)
-      cache = dependencies[:datafile].respond_to?(:package_conditions) ? dependencies[:datafile].package_conditions : nil
-      return cache[conditions] if cache&.key?(conditions)
+      cache = dependencies[:datafile].package_conditions
+      return cache[conditions] if cache.key?(conditions)
 
       # Frozen, since every later call shares it.
       parsed = JSON.parse(text, symbolize_names: true, freeze: true)
-      if cache
-        # Text a package makes up at run time cannot grow the cache without bound.
-        cache.clear if cache.size >= 1000
-        cache[conditions] = parsed
-      end
-      parsed
+      # Text a package makes up at run time cannot grow the cache without bound. It
+      # holds parses, not reports, so a clear costs nothing visible.
+      cache.clear if cache.size >= 1000
+      cache[conditions] = parsed
     rescue JSON::ParserError => error
       dependencies[:__featurevisor_instance]&.send(:report_diagnostic, {
         level: "error",
@@ -131,75 +226,15 @@ module Featurevisor
     end
     private_class_method :parsed_text
 
-    def self.walk(conditions, dependencies, readers)
-      case conditions
-      when String
-        return true if conditions == "*"
-
-        text = conditions.lstrip
-        # Conditions written as JSON text, as Core writes them by default. A bare segment key stays a key.
-        if text.start_with?("{", "[", "\"")
-          parsed = parsed_text(conditions, text, dependencies)
-          return false if parsed.nil?
-
-          return walk(parsed, dependencies, readers)
-        end
-        UnifiedConditions.matches?(conditions, dependencies)
-      when Array
-        !conditions.empty? && conditions.all? { |child| walk(child, dependencies, readers) }
-      when Hash
-        leaf = conditions.transform_keys(&:to_sym)
-        return UnifiedConditions.matches?(symbolize(leaf), dependencies) if OWN_LEAVES.any? { |name| leaf.key?(name) }
-
-        # A leaf only a package knows, such as input, is read through the package's reader.
-        kind = leaf.keys.find { |name| readers.key?(name.to_s) }
-        return reader_leaf(leaf, kind, readers, dependencies) if kind
-
-        %i[and or not].each do |group|
-          next unless leaf.key?(group)
-
-          children = leaf[group]
-          return false unless children.is_a?(Array) && !children.empty?
-          return children.any? { |child| walk(child, dependencies, readers) } if group == :or
-
-          result = children.all? { |child| walk(child, dependencies, readers) }
-          return group == :not ? !result : result
-        end
-        false
-      else
-        false
+    # Whether every key of the conditions is a symbol, as the engine reads them.
+    def self.symbol_keys?(value)
+      case value
+      when Hash then value.all? { |key, item| key.is_a?(Symbol) && symbol_keys?(item) }
+      when Array then value.all? { |item| symbol_keys?(item) }
+      else true
       end
     end
-    private_class_method :walk
-
-    def self.reader_leaf(leaf, kind, readers, dependencies)
-      operator = leaf[:operator]
-      return false unless operator.is_a?(String)
-
-      # value is always a value. valueFrom reads the other side, such as another input.
-      missing = Conditions.missing_value
-      compared = leaf.key?(:value) ? leaf[:value] : missing
-      if leaf.key?(:valueFrom)
-        source = leaf[:valueFrom]
-        other = source.is_a?(Hash) ? source.keys.find { |name| readers.key?(name.to_s) } : nil
-        # A source no reader answers matches nothing, and a pattern read from a value is one nobody reviewed, so it never runs.
-        return false if other.nil? || operator.end_with?("atches")
-
-        compared = readers[other.to_s].call(source[other].to_s)
-      end
-      read = readers[kind.to_s].call(leaf[kind].to_s)
-      if compared.equal?(missing)
-        # Without a value to compare, JavaScript compares with undefined, which only an absent read equals.
-        return read.equal?(missing) if operator == "equals"
-        return !read.equal?(missing) if operator == "notEquals"
-
-        compared = nil
-      end
-      condition = { operator: operator, value: compared }
-      condition[:regexFlags] = leaf[:regexFlags] if leaf[:regexFlags].is_a?(String)
-      Conditions.value_is_matched(read, condition, dependencies[:datafile].method(:get_regex))
-    end
-    private_class_method :reader_leaf
+    private_class_method :symbol_keys?
 
     def self.symbolize(value)
       case value

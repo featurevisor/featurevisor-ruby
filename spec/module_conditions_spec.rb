@@ -49,9 +49,14 @@ RSpec.describe "match_conditions on the module API" do
     # value is always a value, even an object naming a reader.
     value["confirm"] = "a"
     expect(match.call({ input: "confirm", operator: "equals", value: { input: "password" } }, {}, readers)).to be(false)
-    # A pattern read from a value never runs, nor a source no reader answers.
+    # A pattern read from a value never runs.
     expect(match.call({ input: "confirm", operator: "matches", valueFrom: { input: "password" } }, {}, readers)).to be(false)
+    # An attribute on the other side is read from the context, as any comparison reads it.
     expect(match.call({ input: "confirm", operator: "equals", valueFrom: { attribute: "country" } }, {}, readers)).to be(false)
+    expect(match.call({ input: "confirm", operator: "equals", valueFrom: { attribute: "country" } }, { country: "a" }, readers))
+      .to be(true)
+    # A source neither the SDK nor a reader knows does not match, even under not.
+    expect(match.call({ not: [{ input: "confirm", operator: "equals", valueFrom: { session: "id" } }] }, {}, readers)).to be(false)
     # Without a reader for its kind, a leaf does not match.
     expect(match.call({ input: "accountType", operator: "equals", value: "business" }, {})).to be(false)
     # Absent differs from null.

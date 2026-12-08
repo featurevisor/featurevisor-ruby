@@ -5,9 +5,10 @@ module Featurevisor
   module UnifiedConditions
     MISSING = Conditions.missing_value
     # Options a feature leaf's own evaluation never takes from the evaluation that reads it.
-    # A package's entry key stays with the package.
+    # A package's entry key and readers stay with the package.
     NOT_INHERITED = %i[
-      feature_key variable_key default_variable_value default_variation_value key __featurevisor_entry_key
+      feature_key variable_key default_variable_value default_variation_value key
+      __featurevisor_entry_key __featurevisor_readers
     ].freeze
     private_constant :MISSING, :NOT_INHERITED
 
@@ -77,6 +78,13 @@ module Featurevisor
         result = children.all? { |child| match(child, options) }
         return group == :not ? !result : result
       end
+      # A leaf only a package knows, such as input, is read through the package's
+      # reader. The unknown check leaves one reader's key per leaf, so walking the
+      # readers, of which there are few, finds it.
+      readers = options[:__featurevisor_readers]
+      readers&.each_key do |name|
+        return reader_leaf_matches?(conditions, name, readers, options) if conditions.key?(name)
+      end
       false
     end
     private_class_method :match
@@ -96,20 +104,81 @@ module Featurevisor
     end
     private_class_method :comparison_matches?
 
-    # What one side of a comparison reads: an attribute from the context, or a
-    # global or feature's variable through the dependency session, with its compiled
-    # path. A variable with no value reads as MISSING, as does a path that finds nothing.
+    # What one side of a comparison reads: an attribute from the context, a key a
+    # package's reader answers, or a global or feature's variable through the
+    # dependency session, with its compiled path. A variable with no value reads as
+    # MISSING, as does a path that finds nothing.
     def self.read(source, options)
       return MISSING unless source.is_a?(Hash)
 
       attribute = source[:attribute]
       return Conditions.get_value_with_presence(options[:context], attribute) if attribute.is_a?(String)
 
+      readers = options[:__featurevisor_readers]
+      readers&.each { |name, reader| return reader.call(source[name].to_s) if source.key?(name) }
       return MISSING unless source[:variable].is_a?(String)
 
       options[:__featurevisor_instance].send(:read_variable, source, options)
     end
     private_class_method :read
+
+    # A leaf a package's reader answers, compared with a value or what its valueFrom reads.
+    def self.reader_leaf_matches?(leaf, kind, readers, options)
+      operator = leaf[:operator]
+      return false unless operator.is_a?(String)
+
+      actual = readers[kind].call(leaf[kind].to_s)
+      # value is always a value. Without one, JavaScript compares with undefined.
+      unless leaf.key?(:valueFrom)
+        return value_or_nothing_matches?(actual, operator, leaf.key?(:value) ? leaf[:value] : MISSING,
+                                         leaf[:regexFlags], options)
+      end
+
+      # valueFrom reads the other side, such as another input.
+      source = leaf[:valueFrom]
+      other = nil
+      readers.each_key do |name|
+        if source.key?(name)
+          other = name
+          break
+        end
+      end
+      if other.nil?
+        # An attribute, a variable or a feature's variable is read as any comparison
+        # reads them, with the safe rule for a missing side.
+        begin
+          return Conditions.reads_are_matched(actual, actual.equal?(MISSING) ? MISSING : read(source, options), operator)
+        rescue RequirementError
+          raise
+        rescue => error
+          raise RequirementError, error.message
+        end
+      end
+      # Two of a package's reads keep the answers they have had since 4.14. A pattern
+      # read from a value is one nobody reviewed, so it never runs.
+      return false if operator.end_with?("atches")
+
+      value_or_nothing_matches?(actual, operator, readers[other].call(source[other].to_s), nil, options)
+    end
+    private_class_method :reader_leaf_matches?
+
+    # A package's read compared with a value that may be MISSING, as JavaScript
+    # compares with undefined: equals matches only an absent read, notEquals only a
+    # present one, null included, includes and notIncludes find nothing to look
+    # for, and every other operator compares with null.
+    def self.value_or_nothing_matches?(actual, operator, value, regex_flags, options)
+      if value.equal?(MISSING)
+        return actual.equal?(MISSING) if operator == "equals"
+        return !actual.equal?(MISSING) if operator == "notEquals"
+        return false if operator == "includes" || operator == "notIncludes"
+
+        value = nil
+      end
+      condition = { operator: operator, value: value }
+      condition[:regexFlags] = regex_flags if regex_flags.is_a?(String)
+      Conditions.value_is_matched(actual, condition, options[:datafile].method(:get_regex))
+    end
+    private_class_method :value_or_nothing_matches?
 
     def self.attribute_only?(conditions)
       case conditions
