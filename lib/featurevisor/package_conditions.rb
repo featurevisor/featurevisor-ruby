@@ -24,7 +24,8 @@ module Featurevisor
     OTHER_KEY = 4
     TEXT_KEYS = :text
     MIXED_KEYS = :mixed
-    private_constant :CHECKS_LIMIT, :PARSES_LIMIT, :REPORTS_LIMIT, :EMPTY_READERS, :SYMBOL_KEY, :TEXT_KEY, :OTHER_KEY, :TEXT_KEYS, :MIXED_KEYS
+    PENDING_KEYS = :pending
+    private_constant :CHECKS_LIMIT, :PARSES_LIMIT, :REPORTS_LIMIT, :EMPTY_READERS, :SYMBOL_KEY, :TEXT_KEY, :OTHER_KEY, :TEXT_KEYS, :MIXED_KEYS, :PENDING_KEYS
 
     def self.match(instance, conditions, context, options, mod)
       options ||= {}
@@ -156,7 +157,10 @@ module Featurevisor
       elsif conditions.is_a?(Hash) || conditions.is_a?(Array)
         # Kept by identity, the key holding the conditions, so no other object takes their place.
         checks = datafile.package_object_checks
-        entry = checks[conditions] || check_object(datafile, checks, conditions, readers)
+        entry = checks[conditions]
+        # The copy a check of text keys makes is matched on its own call, the values
+        # being those the conditions hold now. Later calls read the conditions.
+        entry, copy = check_object(datafile, checks, conditions, readers) if entry.nil?
       else
         return UnifiedConditions.matches?(conditions, dependencies)
       end
@@ -169,6 +173,10 @@ module Featurevisor
       options = readers.empty? ? dependencies : dependencies.merge(__featurevisor_readers: readers)
       keys = entry[4]
       return UnifiedConditions.matches?(entry[0], options) if keys.nil?
+      return UnifiedConditions.matches?(copy, options) if copy
+
+      # Walked for their keys once, when they are matched a second time.
+      keys = entry[4] = keys_of(entry[0]) if keys == PENDING_KEYS
       return UnifiedConditions.text_matches?(entry[0], options) if keys == TEXT_KEYS
 
       UnifiedConditions.matches?(symbol_keys(entry[0]), options)
@@ -188,18 +196,17 @@ module Featurevisor
     # An object is checked as the package gives it first. With symbol keys, as the
     # engine reads them, that is the whole check, since a check that finds nothing
     # has seen only keys it knows, so objects made for each call pay for nothing
-    # else. Only when it finds something are the object's keys walked, and one with
-    # text keys checked again as a copy with symbol keys.
+    # else. Only when it finds something is the object checked again as a copy with
+    # symbol keys, which this call matches. Which keys it holds, text alone or both
+    # kinds, is worked out only if it is matched again, so conditions made for each
+    # call never pay for it. Returns the check and the copy.
     def self.check_object(datafile, checks, conditions, readers)
-      found = Supported.find_unsupported_condition(conditions, readers)
-      keys = nil
-      if found
-        kinds = [0]
-        copy = copy_with_kinds(conditions, kinds)
-        keys = keys_of(kinds[0])
-        found = Supported.find_unsupported_condition(copy, readers) if keys
-      end
-      keep(datafile, checks, conditions, conditions, readers, found, keys)
+      return [keep(datafile, checks, conditions, conditions, readers, nil, nil), nil] \
+        unless Supported.find_unsupported_condition(conditions, readers)
+
+      copy = symbol_keys(conditions)
+      found = Supported.find_unsupported_condition(copy, readers)
+      [keep(datafile, checks, conditions, conditions, readers, found, PENDING_KEYS), copy]
     end
     private_class_method :check_object
 
@@ -269,42 +276,35 @@ module Featurevisor
     end
     private_class_method :parsed_text
 
-    # How conditions the check found something in name their keys, from the kinds
-    # of keys they hold, kept by identity with their check, since a package that
-    # changes its shape passes a new object: nil when every key is a symbol, as the
-    # engine reads them, TEXT_KEYS when every key is text, as JSON.parse leaves them,
-    # and MIXED_KEYS otherwise.
-    def self.keys_of(kinds)
-      return nil if kinds <= SYMBOL_KEY
-
-      kinds == TEXT_KEY ? TEXT_KEYS : MIXED_KEYS
+    # How conditions the check found something in, as the package gives them, name
+    # their keys, kept by identity with their check, since a package that changes its
+    # shape passes a new object: TEXT_KEYS when every key is text, as JSON.parse
+    # leaves them, and MIXED_KEYS otherwise, matched as a copy.
+    def self.keys_of(conditions)
+      key_kinds(conditions) == TEXT_KEY ? TEXT_KEYS : MIXED_KEYS
     end
     private_class_method :keys_of
 
-    # A copy with symbol keys, for the check, made in the same walk that finds the
-    # kinds of keys the conditions hold, as bits in kinds[0]. A hash that answers for
-    # keys it does not hold, or compares keys by identity, would read differently
-    # from its copy, so one with text keys is matched as a copy, as one with both
-    # kinds is.
-    def self.copy_with_kinds(value, kinds)
+    # The kinds of keys conditions hold, as bits. A hash that answers for keys it does
+    # not hold, or compares keys by identity, would read differently from its copy,
+    # so one with text keys is matched as a copy, as one with both kinds is.
+    def self.key_kinds(value)
+      kinds = 0
       if value.is_a?(Hash)
-        kinds[0] |= OTHER_KEY if value.compare_by_identity? || value.default_proc || !value.default.nil?
-        copy = {}
+        kinds |= OTHER_KEY if value.compare_by_identity? || value.default_proc || !value.default.nil?
         value.each_pair do |key, item|
-          kinds[0] |= if key.is_a?(Symbol) then SYMBOL_KEY
-                      elsif key.is_a?(String) then TEXT_KEY
-                      else OTHER_KEY
-                      end
-          copy[key.to_sym] = item.is_a?(Hash) || item.is_a?(Array) ? copy_with_kinds(item, kinds) : item
+          kinds |= if key.is_a?(Symbol) then SYMBOL_KEY
+                   elsif key.is_a?(String) then TEXT_KEY
+                   else OTHER_KEY
+                   end
+          kinds |= key_kinds(item) if item.is_a?(Hash) || item.is_a?(Array)
         end
-        copy
       elsif value.is_a?(Array)
-        value.map { |item| item.is_a?(Hash) || item.is_a?(Array) ? copy_with_kinds(item, kinds) : item }
-      else
-        value
+        value.each { |item| kinds |= key_kinds(item) if item.is_a?(Hash) || item.is_a?(Array) }
       end
+      kinds
     end
-    private_class_method :copy_with_kinds
+    private_class_method :key_kinds
 
     # A copy with symbol keys, as the engine reads them, made on each call for
     # conditions a package gives with keys of both kinds, and for checking.

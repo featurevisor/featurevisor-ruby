@@ -90,10 +90,11 @@ RSpec.describe "a package's conditions" do
       expect(api[:match_conditions].call(known, {})).to be(true)
       expect(api[:match_conditions].call(unknown, {})).to be(false)
     end
-    expect(supported).to have_received(:find_unsupported_condition).exactly(3).times
+    # Once each, and the unknown construct a second time as the copy its keys might need.
+    expect(supported).to have_received(:find_unsupported_condition).exactly(4).times
     # An object made for each call is a new object, checked again.
     2.times { expect(api[:match_conditions].call(dutch.dup, {})).to be(true) }
-    expect(supported).to have_received(:find_unsupported_condition).exactly(5).times
+    expect(supported).to have_received(:find_unsupported_condition).exactly(6).times
     # Each check is kept by its object's identity, and with symbol keys matches the object itself.
     expect(object_checks(f).keys.count { |kept| kept.equal?(known) }).to eq(1)
     expect(object_checks(f)[known].first).to equal(known)
@@ -103,7 +104,7 @@ RSpec.describe "a package's conditions" do
     expect(checks(f)).to be_empty
     expect(object_checks(f)).to be_empty
     expect(api[:match_conditions].call(known, {})).to be(true)
-    expect(supported).to have_received(:find_unsupported_condition).exactly(6).times
+    expect(supported).to have_received(:find_unsupported_condition).exactly(7).times
     expect(codes(diagnostics)).to eq(["condition_unsupported"])
   end
 
@@ -434,7 +435,8 @@ RSpec.describe "a package's conditions" do
         answers = parity_shapes.each_slice(7).flat_map do |shapes|
           [parity_readers, {}].flat_map do |readers|
             options = { type: "schema", key: "parity", readers: readers }
-            shapes.map { |shape| 2.times.map { api[:match_conditions].call(form.call(shape), {}, options) } } +
+            # One object matched twice, its first call and a later one, which read it differently.
+            shapes.map { |shape| conditions = form.call(shape); 2.times.map { api[:match_conditions].call(conditions, {}, options) } } +
               [api[:match_conditions].call(form.call(shapes), {}, options)]
           end
         end
@@ -448,11 +450,9 @@ RSpec.describe "a package's conditions" do
     it "makes no copy of attribute, reader and group leaves on each call" do
       _f, api, = setup_api
       copies = 0
-      [[Featurevisor::UnifiedConditions, :symbol_keys], [Featurevisor::PackageConditions, :copy_with_kinds]].each do |owner, name|
-        allow(owner).to receive(name).and_wrap_original do |original, *arguments|
-          copies += 1
-          original.call(*arguments)
-        end
+      allow(Featurevisor::UnifiedConditions).to receive(:symbol_keys).and_wrap_original do |original, *arguments|
+        copies += 1
+        original.call(*arguments)
       end
       readers = { readers: { "input" => ->(path) { path == "age" ? 30 : Featurevisor::Conditions.missing_value } } }
       conditions = [
@@ -463,10 +463,14 @@ RSpec.describe "a package's conditions" do
         { "not" => [{ "input" => "age", "operator" => "equals", "valueFrom" => { "attribute" => "country" } }] }
       ]
       expect(api[:match_conditions].call(conditions, {}, readers)).to be(true)
-      # Only the check on the first call reads a copy.
+      # Only the first call reads a copy, the one its check makes.
       checked = copies
       expect(checked).to be_positive
       3.times { expect(api[:match_conditions].call(conditions, {}, readers)).to be(true) }
+      expect(copies).to eq(checked)
+      # Changed on a later call, the conditions answer as they are.
+      conditions[1]["value"] = %w[be]
+      expect(api[:match_conditions].call(conditions, {}, readers)).to be(false)
       expect(copies).to eq(checked)
     end
 
