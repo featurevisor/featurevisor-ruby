@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "json"
 require "featurevisor"
 
 # A comparison reading its other side through valueFrom: an attribute, a global
@@ -145,5 +146,32 @@ RSpec.describe "valueFrom" do
     expect(Featurevisor::Conditions.send(:reads_are_matched, 1, missing, "notEquals")).to be(true)
     expect(Featurevisor::Conditions.send(:reads_are_matched, missing, 1, "notEquals")).to be(false)
     expect(Featurevisor::Conditions.send(:reads_are_matched, 1, 1, 5)).to be(false)
+  end
+
+  it "reads the other side in a schema 2 datafile, normalized on loading" do
+    source = {
+      schemaVersion: "2", revision: "1",
+      segments: {
+        abroad: { conditions: JSON.generate([{ attribute: "shipping", operator: "notEquals", valueFrom: { attribute: "billing" } }]) },
+        large: { conditions: JSON.generate([{ attribute: "total", operator: "greaterThanOrEquals",
+                                              valueFrom: { feature: "shipping", variable: "threshold" } }]) }
+      },
+      features: {
+        shipping: { bucketBy: "userId", variablesSchema: { threshold: { type: "integer", defaultValue: 5000 } },
+                    traffic: [{ key: "all", segments: "*", percentage: 100_000 }] },
+        subject: { bucketBy: "userId", traffic: [{ key: "subject", segments: JSON.generate(%w[abroad large]), percentage: 100_000 }],
+                   force: [{ conditions: JSON.generate([{ attribute: "total", operator: "lessThan", valueFrom: { variable: "limit" } }]),
+                             enabled: false }] }
+      },
+      variables: { limit: { type: "integer", defaultValue: 10 } }
+    }
+    f, reads, diagnostics = counting(source)
+    expect(f.is_enabled("subject", { userId: "user-1", shipping: "de", billing: "nl", total: 6000 })).to be(true)
+    expect(f.is_enabled("subject", { userId: "user-1", shipping: "nl", billing: "nl", total: 6000 })).to be(false)
+    expect(f.is_enabled("subject", { userId: "user-1", shipping: "de", billing: "nl", total: 4000 })).to be(false)
+    # The force entry reads the global variable, and turns the flag off below it.
+    expect(f.evaluate_flag("subject", { userId: "user-1", shipping: "de", total: 5 })[:reason]).to eq("forced")
+    expect(reads).to include(["variable", "shipping", "threshold", { type: "flag", feature_key: "subject" }])
+    expect(diagnostics).to eq([])
   end
 end
