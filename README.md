@@ -1129,7 +1129,7 @@ The build produces `featurevisor-VERSION.gem`, `featurevisor-schemas-VERSION.gem
 
 ### Releasing
 
-The next release is `4.1.0` for all three gems. Keep both Gemfile lockfiles aligned with the shared version. Run `make test`, `make test-base` and `make build` before tagging. The artefact check verifies the provider's exact dependency on the base gem and their separate contents.
+The next release is `4.2.0` for all three gems. Keep both Gemfile lockfiles aligned with the shared version. Run `make test`, `make test-base` and `make build` before tagging. The artefact check verifies the provider's exact dependency on the base gem and their separate contents.
 
 - Update the shared version in `lib/featurevisor/version.rb`
 - Run `bundle install`
@@ -1143,7 +1143,7 @@ The gems are separate RubyGems packages built from the same repository. Publishi
 
 ### Release notes
 
-Changes since 4.1.0 that an application may notice:
+Changes in 4.2.0 that an application may notice:
 
 - Conditions written for a newer release than the SDK, such as an operator or a `valueFrom` source it does not know, fail closed and report [`condition_unsupported`](#evaluation-errors), in definitions and in a package's conditions alike.
 - A comparison can read its other side through `valueFrom`, from the context, a global variable or a feature's variable, and in a package's conditions from its readers.
