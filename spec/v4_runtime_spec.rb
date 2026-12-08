@@ -279,11 +279,15 @@ RSpec.describe "Featurevisor v4 runtime" do
     expect(sdk.get_variable("mutated")).to eq(%w[zero changed])
     expect(sdk.get_variable("gate")).to eq("matched")
 
-    [-1, 1.5, 9_007_199_254_740_992, 9_007_199_254_740_992.0, true].each do |part|
+    # A part that is no index reads nothing in a condition, so it does not match and
+    # never fails the evaluation, where a mutation with such a path fails.
+    [-1, 1.5, 9_007_199_254_740_992, 9_007_199_254_740_992.0, true, nil].each do |part|
       invalid = Marshal.load(Marshal.dump(datafile))
       invalid[:variables][:gate][:conditions][0][:path] = [part]
       invalid_sdk = Featurevisor.create_featurevisor(datafile: invalid, log_level: "fatal")
-      expect(invalid_sdk.evaluate_variable("gate")[:reason]).to eq("error")
+      evaluation = invalid_sdk.evaluate_variable("gate")
+      expect(evaluation[:reason]).not_to eq("error"), part.inspect
+      expect(invalid_sdk.get_variable("gate")).to eq("miss"), part.inspect
       invalid_sdk.close
     end
     sdk.close

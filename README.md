@@ -1148,6 +1148,7 @@ Changes in 4.2.0 that an application may notice:
 - Conditions written for a newer release than the SDK, such as an operator or a `valueFrom` source it does not know, fail closed and report [`condition_unsupported`](#evaluation-errors), in definitions and in a package's conditions alike.
 - A comparison can read its other side through `valueFrom`, from the context, a global variable or a feature's variable, and in a package's conditions from its readers.
 - `Featurevisor::Conditions.condition_is_matched` reads a condition hash with symbol keys when it has the symbol key `:attribute`, and with text keys otherwise. A hash mixing both, which matched before, no longer does. Datafiles are read with symbol keys throughout, so only hashes built by hand are affected.
+- A variable comparison whose path holds a negative number, a fraction or a part that is neither a number nor text does not match, so the next rule is tried, and `not` around it matches. Before, it failed the evaluation with reason `error`.
 - Diagnostics from evaluations carry `:originalError` only when there is an error, as the JavaScript SDK's do. Before, some carried `originalError: nil`.
 
 ## License

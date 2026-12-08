@@ -10,10 +10,10 @@ RSpec.describe "conditions valueFrom conformance" do
   fixture = JSON.parse(File.read(path, encoding: "UTF-8"), symbolize_names: true)
 
   it "is the version this runner knows" do
-    expect(fixture[:version]).to eq(2)
-    expect(fixture[:cases].length).to eq(88)
+    expect(fixture[:version]).to eq(3)
+    expect(fixture[:cases].length).to eq(112)
     expect(fixture[:cases].map { |test_case| test_case[:name] }.uniq.length).to eq(fixture[:cases].length)
-    expect(fixture[:cases].map { |test_case| test_case[:group] }.uniq.sort).to eq(%w[attribute feature known unsupported update variable])
+    expect(fixture[:cases].map { |test_case| test_case[:group] }.uniq.sort).to eq(%w[attribute feature known malformed unsupported update variable])
   end
 
   fixture[:cases].each do |test_case|
@@ -25,6 +25,9 @@ RSpec.describe "conditions valueFrom conformance" do
       collect = lambda do |diagnostic|
         if diagnostic[:code] == "condition_unsupported"
           diagnostics << diagnostic
+        # A warning the case tolerates, which an SDK may give any number of times or not at all.
+        elsif diagnostic[:level] == "warn" && (test_case[:tolerated] || []).include?(diagnostic[:code])
+          nil
         # No other warning or error, except an error where the evaluation is one.
         elsif !(diagnostic[:level] == "error" && step[:expected][:reason] == "error")
           others << diagnostic

@@ -803,9 +803,6 @@ module Featurevisor
       path.each do |part|
         raise ArgumentError, "Unsafe variable requirement path" if UNSAFE_PATH_PARTS.include?(part)
         index = Mutations.send(:array_index, part)
-        if part.is_a?(Numeric) && index.nil?
-          raise ArgumentError, "Invalid variable requirement path"
-        end
         value = if !index.nil?
                   value.is_a?(Array) && index < value.length ? value[index] : Conditions.missing_value
                 elsif part.is_a?(String)
@@ -820,7 +817,10 @@ module Featurevisor
                     Conditions.missing_value
                   end
                 else
-                  raise ArgumentError, "Invalid variable requirement path"
+                  # A number that is no index, such as a negative one or a fraction, and
+                  # a part that is neither a number nor text read nothing, so the
+                  # comparison does not match rather than failing the evaluation.
+                  Conditions.missing_value
                 end
       end
       value
