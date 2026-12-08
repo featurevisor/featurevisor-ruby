@@ -11,7 +11,7 @@ RSpec.describe "conditions valueFrom conformance" do
 
   it "is the version this runner knows" do
     expect(fixture[:version]).to eq(1)
-    expect(fixture[:cases].length).to eq(81)
+    expect(fixture[:cases].length).to eq(82)
     expect(fixture[:cases].map { |test_case| test_case[:group] }.uniq.sort).to eq(%w[attribute feature known unsupported variable])
   end
 
