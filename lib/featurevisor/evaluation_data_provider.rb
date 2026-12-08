@@ -41,9 +41,10 @@ module Featurevisor
       @package_checks = {}
       @package_object_checks = {}.compare_by_identity
       # The unknown constructs reported for each package entry and set of readers,
-      # so each is reported once for this datafile, past the checks' bound too.
+      # so each is reported once until this memory starts over at its bound.
       @package_reports = {}
-      @package_reports_mutex = Mutex.new
+      # Guards what is added to these memories. Reading one takes a lookup without it.
+      @package_mutex = Mutex.new
       @conditions_cache = {}
       @segments_cache = {}
       @attribute_conditions_cache = {}
@@ -127,11 +128,22 @@ module Featurevisor
       read_entity(:variable, variable_key, @variables)
     end
 
-    # Whether this is the first report of a package's unknown construct for this datafile.
-    def first_package_report?(report)
-      @package_reports_mutex.synchronize do
+    # Keeps a value in one of a package's memories, which starts over when it reaches
+    # its bound, so it never holds more. Returns the value.
+    def keep_package(memory, key, value, limit)
+      @package_mutex.synchronize do
+        memory.clear if memory.size >= limit
+        memory[key] = value
+      end
+    end
+
+    # Whether this is the first report of a package's unknown construct since the
+    # reports started over, for this datafile or at their bound.
+    def first_package_report?(report, limit)
+      @package_mutex.synchronize do
         next false if @package_reports.key?(report)
 
+        @package_reports.clear if @package_reports.size >= limit
         @package_reports[report] = true
       end
     end
@@ -464,7 +476,7 @@ module Featurevisor
       @package_conditions.clear
       @package_checks.clear
       @package_object_checks.clear
-      @package_reports_mutex.synchronize { @package_reports.clear }
+      @package_mutex.synchronize { @package_reports.clear }
       @conditions_cache.clear
       @segments_cache.clear
       @attribute_conditions_cache.clear

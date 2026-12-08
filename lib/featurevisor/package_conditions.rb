@@ -9,18 +9,22 @@ module Featurevisor
   # readers answer the leaves only it knows, such as input. Conditions holding a
   # construct neither this SDK nor the readers know do not match, even under not.
   module PackageConditions
-    # Bounds the checks kept for conditions a package makes up at run time, by text
-    # and by object each. Past it, new conditions are checked on each call. Reports are kept apart, so no
-    # construct is reported twice, and nothing is cleared until the datafile
-    # changes, which also lets go of the conditions the checks keep.
+    # Bounds on what a package's conditions keep for the datafile, for conditions a
+    # package makes up at run time: checks by text and by object each, parses of
+    # text, and the reports made. A memory that reaches its bound starts over, so it
+    # never holds more, a construct not seen before always reports, and one seen
+    # before reports again at most once each time its memory starts over. A new
+    # datafile starts them all over, and lets go of the conditions the checks keep.
     CHECKS_LIMIT = 4096
+    PARSES_LIMIT = 1000
+    REPORTS_LIMIT = 1000
     EMPTY_READERS = {}.freeze
     SYMBOL_KEY = 1
     TEXT_KEY = 2
     OTHER_KEY = 4
     TEXT_KEYS = :text
     MIXED_KEYS = :mixed
-    private_constant :CHECKS_LIMIT, :EMPTY_READERS, :SYMBOL_KEY, :TEXT_KEY, :OTHER_KEY, :TEXT_KEYS, :MIXED_KEYS
+    private_constant :CHECKS_LIMIT, :PARSES_LIMIT, :REPORTS_LIMIT, :EMPTY_READERS, :SYMBOL_KEY, :TEXT_KEY, :OTHER_KEY, :TEXT_KEYS, :MIXED_KEYS
 
     def self.match(instance, conditions, context, options, mod)
       options ||= {}
@@ -147,12 +151,12 @@ module Featurevisor
           # Text holding a segment key, as JSON.
           return UnifiedConditions.matches?(parsed, dependencies) unless parsed.is_a?(Hash) || parsed.is_a?(Array)
 
-          entry = check(checks, conditions, parsed, readers)
+          entry = check(datafile, checks, conditions, parsed, readers)
         end
       elsif conditions.is_a?(Hash) || conditions.is_a?(Array)
         # Kept by identity, the key holding the conditions, so no other object takes their place.
         checks = datafile.package_object_checks
-        entry = checks[conditions] || check_object(checks, conditions, readers)
+        entry = checks[conditions] || check_object(datafile, checks, conditions, readers)
       else
         return UnifiedConditions.matches?(conditions, dependencies)
       end
@@ -176,8 +180,8 @@ module Featurevisor
     # its identity, those readers' names, the construct found or "" when the SDK knows
     # them all, later sets of readers, and how the object names its keys. Past the
     # bound, a check is made for each call and not kept.
-    def self.check(checks, text, parsed, readers)
-      keep(checks, text, parsed, readers, Supported.find_unsupported_condition(parsed, readers), nil)
+    def self.check(datafile, checks, text, parsed, readers)
+      keep(datafile, checks, text, parsed, readers, Supported.find_unsupported_condition(parsed, readers), nil)
     end
     private_class_method :check
 
@@ -186,7 +190,7 @@ module Featurevisor
     # has seen only keys it knows, so objects made for each call pay for nothing
     # else. Only when it finds something are the object's keys walked, and one with
     # text keys checked again as a copy with symbol keys.
-    def self.check_object(checks, conditions, readers)
+    def self.check_object(datafile, checks, conditions, readers)
       found = Supported.find_unsupported_condition(conditions, readers)
       keys = nil
       if found
@@ -195,14 +199,13 @@ module Featurevisor
         keys = keys_of(kinds[0])
         found = Supported.find_unsupported_condition(copy, readers) if keys
       end
-      keep(checks, conditions, conditions, readers, found, keys)
+      keep(datafile, checks, conditions, conditions, readers, found, keys)
     end
     private_class_method :check_object
 
-    def self.keep(checks, identity, prepared, readers, found, keys)
+    def self.keep(datafile, checks, identity, prepared, readers, found, keys)
       entry = [prepared, reader_names(readers), found || "", nil, keys]
-      checks[identity] = entry if checks.size < CHECKS_LIMIT
-      entry
+      datafile.keep_package(checks, identity, entry, CHECKS_LIMIT)
     end
     private_class_method :keep
 
@@ -223,7 +226,7 @@ module Featurevisor
       end
       return false if found.empty?
 
-      if datafile.first_package_report?([type, key, names, found])
+      if datafile.first_package_report?([type, key, names, found], REPORTS_LIMIT)
         dependencies[:__featurevisor_instance].send(
           :report_diagnostic, Supported.unsupported_diagnostic(type, key, found, datafile.featurevisor_version)
         )
@@ -249,12 +252,11 @@ module Featurevisor
       parsed = cache[conditions]
       return parsed if parsed
 
-      # Frozen, since every later call shares it.
+      # Frozen, since every later call shares it. Text a package makes up at run time
+      # cannot grow the cache without bound. It holds parses, not reports, so starting
+      # over costs nothing visible.
       parsed = JSON.parse(text, symbolize_names: true, freeze: true)
-      # Text a package makes up at run time cannot grow the cache without bound. It
-      # holds parses, not reports, so a clear costs nothing visible.
-      cache.clear if cache.size >= 1000
-      cache[conditions] = parsed
+      dependencies[:datafile].keep_package(cache, conditions, parsed, PARSES_LIMIT)
     rescue JSON::ParserError => error
       dependencies[:__featurevisor_instance]&.send(:report_diagnostic, {
         level: "error",

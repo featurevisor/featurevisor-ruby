@@ -170,24 +170,45 @@ RSpec.describe "a package's conditions" do
     expect(diagnostics.map { |item| item[:details][:construct] }).to eq(["valueFrom session", "comparison input,operator,valueFrom"])
   end
 
-  it "never clears its checks wholesale, and reports each construct once past their bound" do
+  it "starts each memory over at its bound, so a new construct always reports and a repeated one once per cycle" do
     f, api, diagnostics = setup_api
     stub_const("Featurevisor::PackageConditions::CHECKS_LIMIT", 3)
+    stub_const("Featurevisor::PackageConditions::PARSES_LIMIT", 3)
+    stub_const("Featurevisor::PackageConditions::REPORTS_LIMIT", 2)
+    datafile = f.instance_variable_get(:@datafile)
+    reports = datafile.instance_variable_get(:@package_reports)
+    options = { type: "schema", key: "signUp" }
+    match = lambda do |conditions|
+      expect(api[:match_conditions].call(conditions, {}, options)).to be(false)
+      # No memory ever holds more than its bound.
+      expect([checks(f).size, object_checks(f).size, datafile.package_conditions.size, reports.size])
+        .to satisfy { |sizes| sizes[0] <= 3 && sizes[1] <= 3 && sizes[2] <= 3 && sizes[3] <= 2 }
+    end
+    constructs = -> { diagnostics.map { |diagnostic| diagnostic[:details][:construct] } }
+
+    # One construct in many conditions, as text and as objects, reports once, as its
+    # report is the only one and never starts over.
     texts = 6.times.map { |index| JSON.generate([unknown_operator.merge(value: index.to_s)]) }
-    2.times do
-      texts.each { |text| expect(api[:match_conditions].call(text, {}, { type: "schema", key: "signUp" })).to be(false) }
-    end
-    expect(checks(f).size).to eq(3)
-    # Conditions given as objects are bounded apart.
     objects = 6.times.map { |index| [unknown_operator.merge(value: index.to_s)] }
-    2.times do
-      objects.each { |conditions| expect(api[:match_conditions].call(conditions, {}, { type: "schema", key: "signUp" })).to be(false) }
-    end
-    expect(object_checks(f).size).to eq(3)
+    2.times { (texts + objects).each { |conditions| match.call(conditions) } }
+    expect(checks(f).size).to be_positive
     expect(object_checks(f).keys).to all(satisfy { |kept| objects.any? { |conditions| conditions.equal?(kept) } })
-    # The report key holds no conditions text, so one construct for one entry is reported once.
-    expect(codes(diagnostics)).to eq(["condition_unsupported"])
-    expect(f.instance_variable_get(:@datafile).instance_variable_get(:@package_reports).size).to eq(1)
+    expect(constructs.call).to eq(["operator equalsIgnoringCase"])
+
+    # A construct not seen before always reports, though the reports start over.
+    future = 5.times.map { |index| [{ attribute: "country", operator: "future#{index}", value: "nl" }] }
+    future.each { |conditions| match.call(conditions) }
+    expect(constructs.call.drop(1)).to eq(5.times.map { |index| "operator future#{index}" })
+    # One still remembered does not report again. One the reports have let go of
+    # reports once more, then not again until they start over.
+    diagnostics.clear
+    3.times { match.call(future[4]) }
+    expect(diagnostics).to eq([])
+    4.times { match.call(future[0]) }
+    expect(constructs.call).to eq(["operator future0"])
+    # Calls past the bound never report on every call.
+    20.times { |index| match.call(future[index % 2]) }
+    expect(constructs.call.length).to be <= 3
   end
 
   it "fails the whole block when a segment in it fails closed" do
