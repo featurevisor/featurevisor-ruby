@@ -9,8 +9,8 @@ module Featurevisor
   # readers answer the leaves only it knows, such as input. Conditions holding a
   # construct neither this SDK nor the readers know do not match, even under not.
   module PackageConditions
-    # Bounds the checks kept for conditions a package makes up at run time. Past it,
-    # new conditions are checked on each call. Reports are kept apart, so no
+    # Bounds the checks kept for conditions a package makes up at run time, by text
+    # and by object each. Past it, new conditions are checked on each call. Reports are kept apart, so no
     # construct is reported twice, and nothing is cleared until the datafile
     # changes, which also lets go of the conditions the checks keep.
     CHECKS_LIMIT = 4096
@@ -48,7 +48,10 @@ module Featurevisor
       end
 
       # Answers conditions as the module API's match_conditions does, with readers
-      # for leaves only the package knows, such as input.
+      # for leaves only the package knows, such as input. Calls with different
+      # readers each read their own. Calls that read features or variables share the
+      # evaluation's one dependency session, which is not safe across threads, so a
+      # scope's matches that read them must not run concurrently.
       def match_conditions(conditions, readers = {})
         @match.call(conditions, readers)
       end
@@ -120,13 +123,13 @@ module Featurevisor
 
     # Whether a package's conditions match. Conditions written as JSON text, as Core
     # writes them by default, are parsed once per text for the datafile, and a bare
-    # segment key stays a key. Conditions given as objects are used as they are,
-    # read with symbol keys. Each is checked once per text, or object, and set of
-    # readers, a check costing one lookup after that.
+    # segment key stays a key. Conditions given as objects are read with symbol keys,
+    # those with text keys converted once. Each is checked once per text, or object,
+    # and set of readers, a check costing one lookup after that.
     def self.answer(conditions, dependencies, readers, type, key)
       datafile = dependencies[:datafile]
-      checks = datafile.package_checks
       if conditions.is_a?(String)
+        checks = datafile.package_checks
         entry = checks[conditions]
         if entry.nil?
           text = conditions.lstrip
@@ -137,32 +140,32 @@ module Featurevisor
           # Text holding a segment key, as JSON.
           return UnifiedConditions.matches?(parsed, dependencies) unless parsed.is_a?(Hash) || parsed.is_a?(Array)
 
-          entry = check(checks, conditions, parsed, true, readers)
+          entry = check(checks, conditions, parsed, readers)
         end
       elsif conditions.is_a?(Hash) || conditions.is_a?(Array)
-        # The entry keeps the conditions, so their object_id is not reused while it is kept.
-        entry = checks[conditions.object_id] || check(checks, conditions.object_id, conditions, symbol_keys?(conditions), readers)
+        # Kept by identity, the key holding the conditions, so no other object takes their place.
+        checks = datafile.package_object_checks
+        entry = checks[conditions] || check(checks, conditions, symbol_keys?(conditions) ? conditions : symbolize(conditions), readers)
       else
         return UnifiedConditions.matches?(conditions, dependencies)
       end
       return false if unsupported?(entry, readers, datafile, dependencies, type, key)
 
-      prepared = entry[1] ? entry[0] : symbolize(entry[0])
-      # A copy for this call's readers, as a package evaluation's scope may be matched
-      # from several threads with different readers. The session is shared by
-      # reference, so the dependency memo stays one. A segment failing closed
-      # anywhere in the block fails the whole block, even under not.
-      UnifiedConditions.matches?(prepared, readers.empty? ? dependencies : dependencies.merge(__featurevisor_readers: readers))
+      # A copy for this call's readers, never written into the dependencies a package
+      # evaluation shares, so calls with different readers each read their own. A
+      # segment failing closed anywhere in the block fails the whole block, even
+      # under not.
+      UnifiedConditions.matches?(entry[0], readers.empty? ? dependencies : dependencies.merge(__featurevisor_readers: readers))
     end
     private_class_method :answer
 
-    # A check of conditions with the first set of readers they are matched with:
-    # the conditions, whether their keys are all symbols, those readers' names, the
+    # A check of conditions with the first set of readers they are matched with: the
+    # conditions with symbol keys, as they are matched, those readers' names, the
     # construct found or "" when the SDK knows them all, and later sets of readers.
-    def self.check(checks, identity, conditions, symbolic, readers)
-      names = reader_names(readers)
-      found = Supported.find_unsupported_condition(symbolic ? conditions : symbolize(conditions), readers) || ""
-      entry = [conditions, symbolic, names, found, nil]
+    # Past the bound, a check is made for each call and not kept.
+    def self.check(checks, identity, prepared, readers)
+      found = Supported.find_unsupported_condition(prepared, readers) || ""
+      entry = [prepared, reader_names(readers), found, nil]
       checks[identity] = entry if checks.size < CHECKS_LIMIT
       entry
     end
@@ -172,15 +175,12 @@ module Featurevisor
     # know, reported once for each entry, set of readers and construct.
     def self.unsupported?(entry, readers, datafile, dependencies, type, key)
       names = reader_names(readers)
-      if entry[2] == names
-        found = entry[3]
+      if entry[1] == names
+        found = entry[2]
       else
-        more = (entry[4] ||= {})
+        more = (entry[3] ||= {})
         found = more[names]
-        if found.nil?
-          conditions = entry[1] ? entry[0] : symbolize(entry[0])
-          found = more[names] = Supported.find_unsupported_condition(conditions, readers) || ""
-        end
+        found = more[names] = Supported.find_unsupported_condition(entry[0], readers) || "" if found.nil?
       end
       return false if found.empty?
 
@@ -206,7 +206,9 @@ module Featurevisor
     # parse is reported on every call, as JavaScript does, and never kept.
     def self.parsed_text(conditions, text, dependencies)
       cache = dependencies[:datafile].package_conditions
-      return cache[conditions] if cache.key?(conditions)
+      # One lookup, so a clear from another thread between two cannot lose the parse.
+      parsed = cache[conditions]
+      return parsed if parsed
 
       # Frozen, since every later call shares it.
       parsed = JSON.parse(text, symbolize_names: true, freeze: true)

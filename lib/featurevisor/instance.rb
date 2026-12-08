@@ -6,6 +6,10 @@ require "securerandom"
 module Featurevisor
   # Instance class for managing feature flag evaluations
   class Instance
+    # Path parts a compiled variable path never reads through.
+    UNSAFE_PATH_PARTS = %w[__proto__ prototype constructor].freeze
+    private_constant :UNSAFE_PATH_PARTS
+
     # Empty datafile template
     EMPTY_DATAFILE = {
       schemaVersion: "2",
@@ -774,7 +778,7 @@ module Featurevisor
     def variable_condition_matches?(required, dependencies)
       value = evaluate_required_variable(required, dependencies)
       value = value_at_path(value, required[:path]) if required.key?(:path)
-      Conditions.value_is_matched(value, required, ->(pattern, flags) { @datafile.get_regex(pattern, flags) })
+      Conditions.value_is_matched(value, required, @datafile.regex_getter)
     rescue RequirementError
       raise
     rescue => error
@@ -797,7 +801,7 @@ module Featurevisor
       raise ArgumentError, "Variable requirement path must be compiled" unless path.is_a?(Array)
 
       path.each do |part|
-        raise ArgumentError, "Unsafe variable requirement path" if %w[__proto__ prototype constructor].include?(part)
+        raise ArgumentError, "Unsafe variable requirement path" if UNSAFE_PATH_PARTS.include?(part)
         index = Mutations.send(:array_index, part)
         if part.is_a?(Numeric) && index.nil?
           raise ArgumentError, "Invalid variable requirement path"

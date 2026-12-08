@@ -39,6 +39,10 @@ RSpec.describe "a package's conditions" do
     f.instance_variable_get(:@datafile).package_checks
   end
 
+  def object_checks(f)
+    f.instance_variable_get(:@datafile).package_object_checks
+  end
+
   it "reports once per entry and set of readers, with the package as the entity" do
     f, api, diagnostics = setup_api
     text = JSON.generate({ not: [unknown_operator] })
@@ -90,23 +94,59 @@ RSpec.describe "a package's conditions" do
     # An object made for each call is a new object, checked again.
     2.times { expect(api[:match_conditions].call(dutch.dup, {})).to be(true) }
     expect(supported).to have_received(:find_unsupported_condition).exactly(5).times
-    # Each check keeps its object, so no later object can take its object_id.
-    expect(checks(f)[known.object_id].first).to equal(known)
+    # Each check is kept by its object's identity, and with symbol keys matches the object itself.
+    expect(object_checks(f).keys.count { |kept| kept.equal?(known) }).to eq(1)
+    expect(object_checks(f)[known].first).to equal(known)
+    expect(object_checks(f)[known.dup]).to be_nil
     # A new datafile lets go of them, and checks again.
     f.set_datafile(f.instance_variable_get(:@datafile).get_datafile.merge(revision: "2"))
     expect(checks(f)).to be_empty
+    expect(object_checks(f)).to be_empty
     expect(api[:match_conditions].call(known, {})).to be(true)
     expect(supported).to have_received(:find_unsupported_condition).exactly(6).times
     expect(codes(diagnostics)).to eq(["condition_unsupported"])
   end
 
-  it "reads conditions given with text keys" do
-    _f, api, diagnostics = setup_api
+  it "reads conditions given with text keys, converting them once" do
+    f, api, diagnostics = setup_api
     conditions = { "or" => [{ "attribute" => "country", "operator" => "equals", "value" => "de" }, "dutch"] }
     2.times { expect(api[:match_conditions].call(conditions, {})).to be(true) }
     expect(api[:match_conditions].call({ "attribute" => "country", "operator" => "equalsIgnoringCase", "value" => "NL" }, {}))
       .to be(false)
     expect(codes(diagnostics)).to eq(["condition_unsupported"])
+    # The entry keeps the converted copy, which later calls and reader sets match.
+    kept = object_checks(f)[conditions].first
+    expect(kept).to eq(or: [{ attribute: "country", operator: "equals", value: "de" }, "dutch"])
+    expect(api[:match_conditions].call(conditions, {}, { readers: { input: ->(_path) { 1 } } })).to be(true)
+    expect(object_checks(f)[conditions].first).to equal(kept)
+
+    # Readers and valueFrom read either side with text keys too.
+    value = { "total" => 10, "limit" => 12 }
+    readers = { readers: { "input" => ->(path) { value.key?(path) ? value[path] : Featurevisor::Conditions.missing_value } } }
+    below = { "input" => "total", "operator" => "lessThan", "valueFrom" => { "input" => "limit" } }
+    against = { "attribute" => "cart", "operator" => "lessThan", "valueFrom" => { "input" => "limit" } }
+    2.times do
+      expect(api[:match_conditions].call(below, {}, readers)).to be(true)
+      expect(api[:match_conditions].call(against, { cart: 11 }, readers)).to be(true)
+      expect(api[:match_conditions].call(against, { cart: 13 }, readers)).to be(false)
+      # A missing left side matches nothing, so notEquals does not match either.
+      expect(api[:match_conditions].call(against.merge("operator" => "notEquals"), {}, readers)).to be(false)
+    end
+    expect(codes(diagnostics)).to eq(["condition_unsupported"])
+  end
+
+  it "has each set of readers find and report its own construct" do
+    _f, api, diagnostics = setup_api
+    read = ->(_path) { 1 }
+    # Known with an input reader, but its valueFrom names a source only another reader answers.
+    leaf = { input: "a", operator: "equals", valueFrom: { session: "b" } }
+    options = { type: "schema", key: "signUp" }
+    expect(api[:match_conditions].call(leaf, {}, options.merge(readers: { input: read }))).to be(false)
+    expect(api[:match_conditions].call(leaf, {}, options.merge(readers: { input: read, session: read }))).to be(true)
+    # A second set without input finds its own construct, the comparison itself.
+    expect(api[:match_conditions].call(leaf, {}, options.merge(readers: { session: read }))).to be(false)
+    2.times { expect(api[:match_conditions].call(leaf, {}, options.merge(readers: { session: read }))).to be(false) }
+    expect(diagnostics.map { |item| item[:details][:construct] }).to eq(["valueFrom session", "comparison input,operator,valueFrom"])
   end
 
   it "never clears its checks wholesale, and reports each construct once past their bound" do
@@ -117,6 +157,13 @@ RSpec.describe "a package's conditions" do
       texts.each { |text| expect(api[:match_conditions].call(text, {}, { type: "schema", key: "signUp" })).to be(false) }
     end
     expect(checks(f).size).to eq(3)
+    # Conditions given as objects are bounded apart.
+    objects = 6.times.map { |index| [unknown_operator.merge(value: index.to_s)] }
+    2.times do
+      objects.each { |conditions| expect(api[:match_conditions].call(conditions, {}, { type: "schema", key: "signUp" })).to be(false) }
+    end
+    expect(object_checks(f).size).to eq(3)
+    expect(object_checks(f).keys).to all(satisfy { |kept| objects.any? { |conditions| conditions.equal?(kept) } })
     # The report key holds no conditions text, so one construct for one entry is reported once.
     expect(codes(diagnostics)).to eq(["condition_unsupported"])
     expect(f.instance_variable_get(:@datafile).instance_variable_get(:@package_reports).size).to eq(1)

@@ -127,8 +127,13 @@ module Featurevisor
       end
     end
 
+    PRIVATE_OPTION_PREFIX = "__featurevisor_"
+    private_constant :PRIVATE_OPTION_PREFIX
+
+    # Whether an option is the SDK's own, never shown to modules. Symbols, as options
+    # are written, are tested without making a string.
     def self.private_evaluation_option?(key)
-      key.to_s.start_with?("__featurevisor_")
+      key.is_a?(Symbol) ? key.start_with?(PRIVATE_OPTION_PREFIX) : key.to_s.start_with?(PRIVATE_OPTION_PREFIX)
     end
 
     # Main evaluation function

@@ -174,9 +174,8 @@ module Featurevisor
 
         value = nil
       end
-      condition = { operator: operator, value: value }
-      condition[:regexFlags] = regex_flags if regex_flags.is_a?(String)
-      Conditions.value_is_matched(actual, condition, options[:datafile].method(:get_regex))
+      Conditions.send(:compare, actual, operator, value, regex_flags.is_a?(String) ? regex_flags : nil,
+                      options[:datafile].regex_getter)
     end
     private_class_method :value_or_nothing_matches?
 

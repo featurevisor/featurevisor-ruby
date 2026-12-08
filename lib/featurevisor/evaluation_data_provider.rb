@@ -6,7 +6,7 @@ module Featurevisor
   # Private datafile and matching adapter used by the evaluator.
   class InstanceEvaluationDataProvider
     attr_reader :schema_version, :revision, :featurevisor_version, :segments, :features, :variables, :diagnostics, :regex_cache, :normalized,
-                :package_conditions, :package_checks
+                :package_conditions, :package_checks, :package_object_checks
     attr_accessor :dependency_index
 
     # Initialize a new evaluation data provider.
@@ -36,9 +36,10 @@ module Featurevisor
       # for this datafile.
       @package_conditions = {}
       # Whether a package's conditions hold a construct this SDK does not know, by
-      # their text, or for conditions given as objects their object_id, with the
-      # conditions kept so an object_id cannot be reused while its check is.
+      # their text, and for conditions given as objects by identity, the key keeping
+      # the object so no other can take its place while its check is kept.
       @package_checks = {}
+      @package_object_checks = {}.compare_by_identity
       # The unknown constructs reported for each package entry and set of readers,
       # so each is reported once for this datafile, past the checks' bound too.
       @package_reports = {}
@@ -47,6 +48,11 @@ module Featurevisor
       @segments_cache = {}
       @attribute_conditions_cache = {}
       @get_regex = method(:get_regex)
+    end
+
+    # get_regex as one callable, made once, for comparisons that compile patterns.
+    def regex_getter
+      @get_regex
     end
 
     # Get the revision of the datafile
@@ -457,6 +463,7 @@ module Featurevisor
       @regex_cache.clear
       @package_conditions.clear
       @package_checks.clear
+      @package_object_checks.clear
       @package_reports_mutex.synchronize { @package_reports.clear }
       @conditions_cache.clear
       @segments_cache.clear
