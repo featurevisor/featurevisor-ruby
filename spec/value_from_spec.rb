@@ -142,8 +142,8 @@ RSpec.describe "valueFrom" do
     expect(Featurevisor::Conditions.condition_is_matched(leaf, { b: { c: 1 } }, get_regex)).to be(false)
     expect(Featurevisor::Conditions.condition_is_matched(leaf.merge(valueFrom: { variable: "v" }), { a: 1 }, get_regex)).to be(false)
     missing = Featurevisor::Conditions.missing_value
-    expect(Featurevisor::Conditions.reads_are_matched(1, missing, "notEquals")).to be(true)
-    expect(Featurevisor::Conditions.reads_are_matched(missing, 1, "notEquals")).to be(false)
-    expect(Featurevisor::Conditions.reads_are_matched(1, 1, 5)).to be(false)
+    expect(Featurevisor::Conditions.send(:reads_are_matched, 1, missing, "notEquals")).to be(true)
+    expect(Featurevisor::Conditions.send(:reads_are_matched, missing, 1, "notEquals")).to be(false)
+    expect(Featurevisor::Conditions.send(:reads_are_matched, 1, 1, 5)).to be(false)
   end
 end

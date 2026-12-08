@@ -22,7 +22,7 @@ module Featurevisor
 
     # What a context holds at a dot separated path, or MISSING, telling an absent
     # attribute from a null one in one walk. Both sides of a comparison read
-    # attributes through it.
+    # attributes through it, the engine with send, as it is not public.
     def self.get_value_with_presence(obj, path)
       return MISSING unless obj.is_a?(Hash) && path.is_a?(String)
 
@@ -48,6 +48,7 @@ module Featurevisor
         end
       end
     end
+    private_class_method :get_value_with_presence
 
     # A number as JavaScript reads it, a double, so integers above 2^53 compare as JavaScript compares them.
     def self.binary64(number)
@@ -95,6 +96,7 @@ module Featurevisor
 
       compare(value, operator, other, nil, NO_PATTERN)
     end
+    private_class_method :reads_are_matched
 
     # Check if a condition is matched against context
     # @param condition [Hash] Condition to evaluate

@@ -96,7 +96,7 @@ module Featurevisor
       value = read(leaf, options)
       return false if value.equal?(MISSING)
 
-      Conditions.reads_are_matched(value, read(leaf[:valueFrom], options), leaf[:operator])
+      Conditions.send(:reads_are_matched, value, read(leaf[:valueFrom], options), leaf[:operator])
     rescue RequirementError
       raise
     rescue => error
@@ -112,7 +112,7 @@ module Featurevisor
       return MISSING unless source.is_a?(Hash)
 
       attribute = source[:attribute]
-      return Conditions.get_value_with_presence(options[:context], attribute) if attribute.is_a?(String)
+      return Conditions.send(:get_value_with_presence, options[:context], attribute) if attribute.is_a?(String)
 
       readers = options[:__featurevisor_readers]
       readers&.each { |name, reader| return reader.call(source[name].to_s) if source.key?(name) }
@@ -147,7 +147,7 @@ module Featurevisor
         # An attribute, a variable or a feature's variable is read as any comparison
         # reads them, with the safe rule for a missing side.
         begin
-          return Conditions.reads_are_matched(actual, actual.equal?(MISSING) ? MISSING : read(source, options), operator)
+          return Conditions.send(:reads_are_matched, actual, actual.equal?(MISSING) ? MISSING : read(source, options), operator)
         rescue RequirementError
           raise
         rescue => error
