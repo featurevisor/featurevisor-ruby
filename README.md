@@ -63,6 +63,7 @@ The Featurevisor Ruby SDK evaluates flags, variations and variables in Ruby appl
   - [Setting up](#setting-up)
   - [Running tests](#running-tests)
   - [Releasing](#releasing)
+  - [Release notes](#release-notes)
 - [License](#license)
 
 <!-- FEATUREVISOR_DOCS_BEGIN -->
@@ -649,8 +650,8 @@ f.remove_module('audit')
 A package, such as [schemas](#schemas), reads the datafile through the API `setup` receives:
 
 - `api[:get_entry].call(section, key)` returns an entry of a section, a top level key besides Featurevisor's own whose value is an object, such as `schemas`, with symbol keys. Treat it as read only. `api[:get_entry_keys]` lists a section's keys.
-- `api[:match_conditions]` answers the package's own conditions with the instance's engine, segments and feature leaves included. Its `readers` answer leaves only the package knows, such as `input`, returning `Featurevisor::Conditions.missing_value` for no value. [`valueFrom`](https://featurevisor.com/docs/conditions/#compare-with-another-value) reads either side from them, `{ input: 'email' }`, or from the context and variables as any comparison does, so an attribute compares with a field, and a field with a global variable. A condition that cannot be answered reports `evaluation_error` and does not match, and one the SDK does not know reports `condition_unsupported`.
-- `api[:evaluate].call({ type:, key:, context: }) { |scope| ... }` evaluates the package's own entry as a getter evaluates a flag. Every module's `before_evaluation` runs first, with `type` and `key` naming the entry, and the conditions the block answers with `scope.match_conditions(conditions, readers)` read the context the modules leave, in one dependency session. The block's result is returned.
+- `api[:match_conditions].call(conditions, context, options)` answers the package's own conditions with the instance's engine, segments and feature leaves included. `options[:readers]` answer leaves only the package knows, such as `input`, returning `Featurevisor::Conditions.missing_value` for no value. [`valueFrom`](https://featurevisor.com/docs/conditions/#compare-with-another-value) reads either side from them, `{ input: 'email' }`, or from the context and variables as any comparison does, so an attribute compares with a field, and a field with a global variable. A condition that cannot be answered reports `evaluation_error` and does not match, and one the SDK does not know reports `condition_unsupported`.
+- `api[:evaluate].call({ type: ..., key: ..., context: ... }) { |scope| ... }` evaluates the package's own entry as a getter evaluates a flag. Every module's `before_evaluation` runs first, with `type` and `key` naming the entry, and the conditions the block answers with `scope.match_conditions(conditions, readers)` read the context the modules leave, in one dependency session. The block's result is returned.
 
 Feature and variable leaves reach modules as dependencies, with `:dependency_of` naming the package's entry. A module with no evaluation callbacks, such as a package's, costs evaluations nothing.
 
@@ -1139,6 +1140,15 @@ The next release is `4.1.0` for all three gems. Keep both Gemfile lockfiles alig
 - The workflow publishes `featurevisor` first, followed by `featurevisor-openfeature`
 
 The gems are separate RubyGems packages built from the same repository. Publishing the base gem first ensures the provider's exact Featurevisor dependency is available when the provider is published. If the second push fails, rerun or retry the provider publication without republishing the existing base version.
+
+### Release notes
+
+Changes since 4.1.0 that an application may notice:
+
+- Conditions written for a newer release than the SDK, such as an operator or a `valueFrom` source it does not know, fail closed and report [`condition_unsupported`](#evaluation-errors), in definitions and in a package's conditions alike.
+- A comparison can read its other side through `valueFrom`, from the context, a global variable or a feature's variable, and in a package's conditions from its readers.
+- `Featurevisor::Conditions.condition_is_matched` reads a condition hash with symbol keys when it has the symbol key `:attribute`, and with text keys otherwise. A hash mixing both, which matched before, no longer does. Datafiles are read with symbol keys throughout, so only hashes built by hand are affected.
+- Diagnostics from evaluations carry `:originalError` only when there is an error, as the JavaScript SDK's do. Before, some carried `originalError: nil`.
 
 ## License
 
