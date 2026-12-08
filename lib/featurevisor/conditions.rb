@@ -20,6 +20,9 @@ module Featurevisor
       value.equal?(MISSING) ? nil : value
     end
 
+    # What a context holds at a dot separated path, or MISSING, telling an absent
+    # attribute from a null one in one walk. Both sides of a comparison read
+    # attributes through it.
     def self.get_value_with_presence(obj, path)
       return MISSING unless obj.is_a?(Hash) && path.is_a?(String)
 
@@ -45,7 +48,6 @@ module Featurevisor
         end
       end
     end
-    private_class_method :get_value_with_presence
 
     # A number as JavaScript reads it, a double, so integers above 2^53 compare as JavaScript compares them.
     def self.binary64(number)
@@ -66,9 +68,32 @@ module Featurevisor
       MISSING
     end
 
+    # A value, or MISSING, compared with a condition's operator, value and regexFlags.
     def self.value_is_matched(raw_value, condition, get_regex)
-      context = raw_value.equal?(MISSING) ? {} : { value: raw_value }
-      condition_is_matched(condition.merge(attribute: "value"), context, get_regex)
+      operator = condition.key?(:operator) ? condition[:operator] : condition["operator"]
+      value = condition.key?(:value) ? condition[:value] : condition["value"]
+      regex_flags = condition[:regexFlags] || condition["regexFlags"]
+      compare(raw_value, operator, value, regex_flags, get_regex)
+    end
+
+    # Operators that match when only the other side of a comparison is missing.
+    NEGATIVES = %w[notEquals notIn notIncludes notIncludesAny notContains semverNotEquals].to_h { |name| [name, true] }.freeze
+    # Patterns, which never read their pattern, and operators that take no value,
+    # which never compare with a read.
+    NO_READ = %w[matches notMatches exists notExists isNull notNull empty notEmpty].to_h { |name| [name, true] }.freeze
+    NO_PATTERN = ->(_pattern, _flags) { raise ArgumentError, "a pattern is never read" }
+    private_constant :NEGATIVES, :NO_READ, :NO_PATTERN
+
+    # Compares two reads, the left side and what valueFrom reads, either of which
+    # may be MISSING. A missing side follows one safe rule: no operator matches a
+    # missing left side, and with only the other side missing, each negative
+    # operator matches as the complement of its positive one. Patterns are never
+    # read, and operators that take no value never compare with a read.
+    def self.reads_are_matched(value, other, operator)
+      return false if value.equal?(MISSING) || !operator.is_a?(String) || NO_READ.key?(operator)
+      return NEGATIVES.key?(operator) if other.equal?(MISSING)
+
+      compare(value, operator, other, nil, NO_PATTERN)
     end
 
     # Check if a condition is matched against context
@@ -77,16 +102,33 @@ module Featurevisor
     # @param get_regex [Proc] Function to get regex for pattern matching
     # @return [Boolean] True if condition matches
     def self.condition_is_matched(condition, context, get_regex)
-      attribute = condition["attribute"] || condition[:attribute]
-      operator = condition["operator"] || condition[:operator]
-      value = if condition.key?(:value)
-                condition[:value]
-              elsif condition.key?("value")
-                condition["value"]
-              end
-      regex_flags = condition["regexFlags"] || condition[:regexFlags]
-
+      # A datafile's conditions have symbol keys. A hash an application builds may have text keys.
+      if condition.key?(:attribute)
+        attribute = condition[:attribute]
+        operator = condition[:operator]
+        value = condition[:value]
+        regex_flags = condition[:regexFlags]
+        from = condition[:valueFrom]
+      else
+        attribute = condition["attribute"]
+        operator = condition["operator"]
+        value = condition["value"]
+        regex_flags = condition["regexFlags"]
+        from = condition["valueFrom"]
+      end
       raw_context_value = get_value_with_presence(context, attribute)
+      return compare(raw_context_value, operator, value, regex_flags, get_regex) if from.nil?
+
+      # Two attributes compared. Only an attribute is read from the context alone, and
+      # nothing on the other side is read when the left side is missing.
+      source = from.is_a?(Hash) ? from[:attribute] || from["attribute"] : nil
+      return false unless source.is_a?(String) && !raw_context_value.equal?(MISSING)
+
+      reads_are_matched(raw_context_value, get_value_with_presence(context, source), operator)
+    end
+
+    # A value read from the context or a variable, or MISSING, compared with a literal.
+    def self.compare(raw_context_value, operator, value, regex_flags, get_regex)
       context_value_from_path = raw_context_value.equal?(MISSING) ? nil : raw_context_value
       attribute_exists = !raw_context_value.equal?(MISSING)
 
@@ -212,6 +254,8 @@ module Featurevisor
         false
       end
     end
+
+    private_class_method :compare
 
     def self.portable_date(value)
       if value.is_a?(String)

@@ -160,4 +160,26 @@ RSpec.describe "SDK backed CLI segment gates" do
       end
     end
   end
+
+  it "preflights what valueFrom reads on the other side of a comparison" do
+    source = datafile
+    source[:features][:shipping] = feature.merge(variablesSchema: { minimum: { type: "integer", defaultValue: 2500 } })
+    source[:variables][:threshold] = { type: "integer", defaultValue: 4000 }
+    segments = {
+      abroad: { conditions: { attribute: "shipping", operator: "notEquals", valueFrom: { attribute: "billing" } } },
+      global: { conditions: [{ attribute: "total", operator: "lessThan", valueFrom: { variable: "threshold" } }] },
+      feature: { conditions: [{ attribute: "total", operator: "lessThan", valueFrom: { feature: "shipping", variable: "minimum" } }] },
+      missing: { conditions: [{ attribute: "total", operator: "lessThan", valueFrom: { variable: "absent" } }] },
+      unknown: { conditions: [{ attribute: "total", operator: "lessThan", valueFrom: { feature: "shipping", variable: "absent" } }] }
+    }
+    %w[abroad global feature].each { |key| FeaturevisorCLI::SegmentTests.references!(key, source, segments) }
+    # Two attributes need nothing from the datafile, a variable on the other side does.
+    FeaturevisorCLI::SegmentTests.references!("abroad", datafile, segments)
+    expect { FeaturevisorCLI::SegmentTests.references!("global", datafile, segments) }
+      .to raise_error(FeaturevisorCLI::TestChecks::CheckError, /variable "threshold" is absent/)
+    expect { FeaturevisorCLI::SegmentTests.references!("missing", source, segments) }
+      .to raise_error(FeaturevisorCLI::TestChecks::CheckError, /variable "absent" is absent/)
+    expect { FeaturevisorCLI::SegmentTests.references!("unknown", source, segments) }
+      .to raise_error(FeaturevisorCLI::TestChecks::CheckError, /variable "absent" is absent from feature "shipping"/)
+  end
 end

@@ -33,6 +33,16 @@ module Featurevisor
             add.call(:feature, value[:feature], dependent)
           elsif !value.key?(:attribute)
             %i[and or not].each { |group| conditions.call(value[group], dependent) if value.key?(group) }
+            next
+          end
+          # What a comparison reads through valueFrom is a dependency too.
+          source = value[:valueFrom]
+          if source.is_a?(Hash)
+            if source[:feature].is_a?(String)
+              add.call(:feature, source[:feature], dependent)
+            elsif source[:variable].is_a?(String)
+              add.call(:variable, source[:variable], dependent)
+            end
           end
         end
       end
