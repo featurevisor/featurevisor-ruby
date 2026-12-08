@@ -95,7 +95,10 @@ module Featurevisor
           evaluation: camelize_diagnostic_value(evaluation)
         }
       end
-      report_diagnostic(level: level, code: code.to_s, message: message, details: details, originalError: original_error)
+      diagnostic = { level: level, code: code.to_s, message: message, details: details }
+      # Only a diagnostic with an error carries one, as condition_unsupported carries none.
+      diagnostic[:originalError] = original_error unless original_error.nil?
+      report_diagnostic(diagnostic)
     end
     private :handle_evaluation_diagnostic
 

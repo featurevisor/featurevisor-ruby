@@ -30,18 +30,30 @@ module Featurevisor
       end
     end
 
-    def self.entity(kind, key, source, legacy = false)
+    # Normalize one definition. Diagnostics are returned so callers can cache before
+    # reporting. Conditions holding a construct this SDK does not know become
+    # InvalidConditions, so they never match, with one condition_unsupported
+    # diagnostic for the definition.
+    def self.entity(kind, key, source, legacy = false, featurevisor_version = nil)
       errors = []
+      unsupported = nil
       parse = lambda do |value|
-        next value unless value.is_a?(String) && value.lstrip.match?(/\A[\{\[\"]/)
-        begin
-          JSON.parse(value, symbolize_names: true)
-        rescue JSON::ParserError => error
-          errors << { level: "error", code: "conditions_parse_error", message: "Error parsing conditions",
-                      original_error: error,
-                      details: { conditions: value, entityType: kind.to_s, entityKey: key.to_s } }
-          InvalidConditions.new
+        parsed = value
+        if value.is_a?(String) && value.lstrip.match?(/\A[\{\[\"]/)
+          begin
+            parsed = JSON.parse(value, symbolize_names: true)
+          rescue JSON::ParserError => error
+            errors << { level: "error", code: "conditions_parse_error", message: "Error parsing conditions",
+                        original_error: error,
+                        details: { conditions: value, entityType: kind.to_s, entityKey: key.to_s } }
+            next InvalidConditions.new
+          end
         end
+        found = Supported.find_unsupported_condition(parsed)
+        next parsed unless found
+
+        unsupported ||= found
+        InvalidConditions.new
       end
       select = lambda do |entry, old = false|
         result = entry.reject { |name, _| %i[segments requiredFeatures requiredVariables required].include?(name) }
@@ -86,6 +98,7 @@ module Featurevisor
           end
         end
       end
+      errors << Supported.unsupported_diagnostic(kind, key, unsupported, featurevisor_version) if unsupported
       [result, errors]
     end
 
@@ -95,7 +108,7 @@ module Featurevisor
       { features: :feature, segments: :segment, variables: :variable }.each do |name, kind|
         next unless source[name]
         result[name] = source[name].each_with_object({}) do |(key, entry), values|
-          values[key], diagnostics = entity(kind, key, entry, true)
+          values[key], diagnostics = entity(kind, key, entry, true, source[:featurevisorVersion])
           errors.concat(diagnostics)
         end
       end

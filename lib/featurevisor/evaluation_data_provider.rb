@@ -154,14 +154,14 @@ module Featurevisor
       value = @normalization_mutex.synchronize do
         slot = @normalization_slots[kind][name] ||= []
         if slot.empty?
-          normalized, errors = Normalize.entity(kind, name, source)
+          normalized, errors = Normalize.entity(kind, name, source, false, @featurevisor_version)
           slot << normalized
         end
         @normalized[kind][name] = slot.first
       end
       # Publication precedes diagnostics, and application callbacks never hold the mutex.
       errors.each do |error|
-        @diagnostics.error(error[:message], { code: error[:code], error: error[:original_error], details: error[:details] })
+        @diagnostics.log(error[:level], error[:message], { code: error[:code], error: error[:original_error], details: error[:details] })
       end
       value
     end
