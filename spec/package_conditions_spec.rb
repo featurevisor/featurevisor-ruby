@@ -295,4 +295,197 @@ RSpec.describe "a package's conditions" do
     expect(match.call({ input: "missing", operator: "equals", valueFrom: { input: "absent" } })).to be(true)
     expect(diagnostics).to eq([])
   end
+
+  # Hashes with text keys are matched as they are, by an engine of their own. It must
+  # answer as the engine answers the same conditions with symbol keys, which is what
+  # converting them on each call gave.
+  describe "hashes with text keys" do
+    def text_keys(value)
+      case value
+      when Hash then value.to_h { |key, item| [key.is_a?(Symbol) ? key.name : key, text_keys(item)] }
+      when Array then value.map { |item| text_keys(item) }
+      else value
+      end
+    end
+
+    def parity_datafile
+      {
+        schemaVersion: "4", revision: "1", featurevisorVersion: "4.99.0",
+        segments: {
+          dutch: { conditions: [{ attribute: "country", operator: "equals", value: "nl" }] },
+          future: { conditions: [{ attribute: "country", operator: "equalsIgnoringCase", value: "NL" }] },
+          paying: { conditions: [{ variable: "limit", operator: "greaterThan", value: 10 }] }
+        },
+        features: {
+          paid: { bucketBy: "userId", variablesSchema: { settings: { type: "object", defaultValue: { a: 1, list: [1, 2] } } },
+                  variations: [{ value: "on", weight: 100 }],
+                  traffic: [{ key: "all", conditions: "*", percentage: 100_000, allocation: [{ variation: "on", range: [0, 100_000] }] }] },
+          off: { bucketBy: "userId", variablesSchema: { limit: { type: "integer", defaultValue: 10 } },
+                 traffic: [{ key: "nobody", conditions: "*", percentage: 0 }] }
+        },
+        variables: {
+          limit: { type: "integer", defaultValue: 40 },
+          unset: { type: "integer", defaultValue: 1, conditions: [{ attribute: "never", operator: "exists" }] }
+        }
+      }
+    end
+
+    def parity_context
+      { country: "nl", age: 30, tags: %w[a nl], version: "1.2.3", joined: "2024-01-01T00:00:00Z", blank: "", nothing: nil,
+        userId: "user-1" }
+    end
+
+    def parity_readers
+      input = { "a" => "nl", "b" => 30, "c" => %w[a nl], "d" => nil, "e" => "1.2.0" }
+      read = ->(path) { input.key?(path) ? input[path] : Featurevisor::Conditions.missing_value }
+      { input: read, other: ->(path) { path == "x" ? 30 : Featurevisor::Conditions.missing_value } }
+    end
+
+    # Every kind of leaf and group, those the unknown check refuses included, since the
+    # engines must agree on anything they are given.
+    def parity_shapes
+      operators = Featurevisor.const_get(:Supported)::OPERATORS.keys + ["equalsIgnoringCase", 5, nil]
+      values = ["nl", 30, 30.0, %w[a nl], "1.2.0", "2025-01-01T00:00:00Z", nil, "^N", "", { a: 1 }, true]
+      sides = [{ attribute: "country" }, { attribute: "age" }, { attribute: "tags" }, { attribute: "version" },
+               { attribute: "joined" }, { attribute: "blank" }, { attribute: "nothing" }, { attribute: "absent" },
+               { attribute: 5 }, { input: "a" }, { input: "b" }, { input: "c" }, { input: "d" }, { input: "e" },
+               { input: "absent" }, { other: "x" }, { variable: "limit" }, { variable: "unset" },
+               { feature: "paid", variable: "settings", path: ["list", 1] }, { feature: "off", variable: "limit" }]
+      froms = [{ attribute: "age" }, { attribute: "absent" }, { attribute: 5 }, { input: "a" }, { input: "b" }, { input: "absent" },
+               { other: "x" }, { variable: "limit" }, { variable: "unset" }, { variable: "limit", path: [] },
+               { feature: "paid", variable: "settings", path: ["a"] }, { feature: "off", variable: "limit" }, {}, "age"]
+      leaves = sides.product(operators, values).map { |side, operator, value| side.merge(operator: operator, value: value) }
+      leaves += sides.product(%w[equals notEquals lessThan in notIn includes notIncludes matches exists], froms)
+                     .map { |side, operator, from| side.merge(operator: operator, valueFrom: from) }
+      leaves += sides.map { |side| side.merge(operator: "equals") }
+      leaves += sides.map { |side| side.merge(operator: "matches", value: "^N", regexFlags: "i") }
+      leaves += sides.map { |side| side.merge(operator: "equals", value: "nl", extra: 1) }
+      leaves += sides.map { |side| side.merge(value: "nl") }
+      leaves += [{ feature: "paid" }, { feature: "paid", enabled: false }, { feature: "paid", variation: "on" },
+                 { feature: "off", enabled: true }, { feature: "paid", variation: "off", extra: 1 }, {}, { something: 1 }]
+      groups = [
+        { and: [leaves[0], "dutch"] }, { or: [leaves[1], leaves[2]] }, { not: [leaves[0]] }, { and: [] }, { or: [] },
+        { not: [] }, { or: "dutch" }, { and: [leaves[0]], or: [leaves[1]] }, { not: [{ or: ["future", leaves[0]] }] },
+        { and: [{ not: ["paying"] }, { input: "a", operator: "equals", valueFrom: { attribute: "country" } }] }
+      ]
+      leaves + groups + ["dutch", "future", "paying", "*", "missing", [], [leaves[0], "dutch"], [{ and: ["dutch"] }], 5, nil]
+    end
+
+    it "answers as the conditions with symbol keys do, unknown constructs included" do
+      f = Featurevisor.create_featurevisor(datafile: parity_datafile, context: parity_context, log_level: "fatal")
+      unified = Featurevisor::UnifiedConditions
+      # The engines alone, without the unknown check, as a package's call runs them.
+      engine = lambda do |conditions, readers, text|
+        dependencies = f.send(:get_evaluation_dependencies, {})
+        session = dependencies[:__featurevisor_session] ||= Featurevisor::EvaluationSession.new
+        session.run({ type: "schema", __featurevisor_entry_key: "parity" }) do
+          options = readers.empty? ? dependencies : dependencies.merge(__featurevisor_readers: readers)
+          text ? unified.send(:text_matches?, conditions, options) : unified.matches?(conditions, options)
+        end
+      rescue StandardError => error
+        error.class
+      end
+      shapes = parity_shapes
+      expect(shapes.length).to be > 9000
+      answers = Hash.new(0)
+      [parity_readers, {}].each do |readers|
+        shapes.each do |shape|
+          expected = engine.call(shape, readers, false)
+          answers[expected] += 1
+          expect(engine.call(text_keys(shape), readers, true)).to eq(expected), "#{shape.inspect} with #{readers.keys}"
+          # Within a group and a list too.
+          expect(engine.call(text_keys({ or: [shape] }), readers, true)).to eq(engine.call({ or: [shape] }, readers, false))
+          expect(engine.call(text_keys([shape, "*"]), readers, true)).to eq(engine.call([shape, "*"], readers, false))
+        end
+      end
+      # Both answers are well represented, so agreeing is not agreeing on false alone.
+      expect(answers[true]).to be > 1000
+      expect(answers[false]).to be > 1000
+    end
+
+    it "answers and reports through a package as the conditions with symbol keys do" do
+      run = lambda do |form|
+        diagnostics = []
+        f = Featurevisor.create_featurevisor(datafile: parity_datafile, context: parity_context, log_level: "warn",
+                                             on_diagnostic: ->(diagnostic) { diagnostics << diagnostic[:code] })
+        api = nil
+        f.add_module(name: "package", setup: ->(module_api) { api = module_api })
+        answers = parity_shapes.each_slice(7).flat_map do |shapes|
+          [parity_readers, {}].flat_map do |readers|
+            options = { type: "schema", key: "parity", readers: readers }
+            shapes.map { |shape| 2.times.map { api[:match_conditions].call(form.call(shape), {}, options) } } +
+              [api[:match_conditions].call(form.call(shapes), {}, options)]
+          end
+        end
+        [answers, diagnostics.tally]
+      end
+      symbols = run.call(->(shape) { shape })
+      expect(run.call(->(shape) { text_keys(shape) })).to eq(symbols)
+      expect(symbols[1].keys).to include("condition_unsupported")
+    end
+
+    it "makes no copy of attribute, reader and group leaves on each call" do
+      _f, api, = setup_api
+      copies = 0
+      [[Featurevisor::UnifiedConditions, :symbol_keys], [Featurevisor::PackageConditions, :copy_with_kinds]].each do |owner, name|
+        allow(owner).to receive(name).and_wrap_original do |original, *arguments|
+          copies += 1
+          original.call(*arguments)
+        end
+      end
+      readers = { readers: { "input" => ->(path) { path == "age" ? 30 : Featurevisor::Conditions.missing_value } } }
+      conditions = [
+        "dutch",
+        { "attribute" => "country", "operator" => "in", "value" => %w[nl be] },
+        { "attribute" => "country", "operator" => "notEquals", "valueFrom" => { "input" => "absent" } },
+        { "or" => [{ "input" => "age", "operator" => "greaterThan", "value" => 17 }, "nobody"] },
+        { "not" => [{ "input" => "age", "operator" => "equals", "valueFrom" => { "attribute" => "country" } }] }
+      ]
+      expect(api[:match_conditions].call(conditions, {}, readers)).to be(true)
+      # Only the check on the first call reads a copy.
+      checked = copies
+      expect(checked).to be_positive
+      3.times { expect(api[:match_conditions].call(conditions, {}, readers)).to be(true) }
+      expect(copies).to eq(checked)
+    end
+
+    it "matches a hash with keys of both kinds, or one that answers for keys it does not hold, as a copy" do
+      _f, api, diagnostics = setup_api
+      match = ->(conditions) { api[:match_conditions].call(conditions, {}) }
+      both = [{ "attribute" => "country", :operator => "equals", "value" => "nl" }]
+      expect(match.call(both)).to be(true)
+      both[0]["value"] = "de"
+      expect(match.call(both)).to be(false)
+      # A hash with a default reads its default for a key it does not hold, which its copy does not.
+      defaulted = Hash.new("x").merge("attribute" => "country", "operator" => "equals", "value" => "nl")
+      expect(match.call(defaulted)).to be(true)
+      identity = {}.compare_by_identity
+      identity[+"attribute"] = "country"
+      identity[+"operator"] = "equals"
+      identity[+"value"] = "nl"
+      expect(match.call(identity)).to be(true)
+      expect(diagnostics).to eq([])
+    end
+
+    it "reads each call through its own readers when one scope is matched from several threads" do
+      _f, api, = setup_api
+      wrong = Queue.new
+      api[:evaluate].call({ type: "schema", key: "s" }) do |scope|
+        8.times.map do |index|
+          Thread.new do
+            readers = { "input" => ->(_path) { Thread.pass; index } }
+            # Each thread its own conditions, a literal per leaf, so a leaf read through
+            # another thread's readers answers wrong.
+            own = [
+              { "input" => "first", "operator" => "equals", "valueFrom" => { "input" => "expected" } },
+              { "attribute" => "country", "operator" => "notEquals", "valueFrom" => { "input" => "second" } },
+              { "or" => [{ "input" => "a", "operator" => "equals", "value" => index }, "nobody"] }
+            ] + %w[b c].map { |path| { "input" => path, "operator" => "equals", "value" => index } }
+            25.times { wrong << index unless scope.match_conditions(own, readers) }
+          end
+        end.each(&:join)
+      end
+      expect(wrong.size).to eq(0)
+    end
+  end
 end

@@ -179,6 +179,130 @@ module Featurevisor
     end
     private_class_method :value_or_nothing_matches?
 
+    TEXT_GROUPS = %w[and or not].freeze
+    private_constant :TEXT_GROUPS
+
+    # Conditions a package gives as hashes with text keys, as JSON.parse leaves them,
+    # matched as the package holds them, with no copy made per call. Answers as match
+    # answers the same conditions with symbol keys, which a test holds it to. Segment
+    # keys, "*" and other values that are not hashes go to match as they are. A
+    # feature or variable leaf, which evaluates a definition anyway, is matched as a
+    # copy with symbol keys, made from its values on this call.
+    def self.text_matches?(conditions, options)
+      text_match(conditions, options)
+    rescue Normalize::ParseFailure
+      false
+    end
+
+    def self.text_match(conditions, options)
+      if conditions.is_a?(Array)
+        return !conditions.empty? && conditions.all? { |child| text_match(child, options) }
+      end
+      return match(conditions, options) unless conditions.is_a?(Hash)
+
+      if conditions.key?("attribute")
+        from = conditions["valueFrom"]
+        if from.nil? || (from.is_a?(Hash) && from["attribute"].is_a?(String))
+          return options[:datafile].all_conditions_are_matched(conditions, options[:context])
+        end
+
+        return text_comparison_matches?(conditions, options)
+      end
+      return match(symbol_keys(conditions), options) if conditions.key?("variable") || conditions.key?("feature")
+
+      TEXT_GROUPS.each do |group|
+        children = conditions[group]
+        next unless children.is_a?(Array)
+        return false if children.empty?
+        return children.any? { |child| text_match(child, options) } if group == "or"
+
+        result = children.all? { |child| text_match(child, options) }
+        return group == "not" ? !result : result
+      end
+      readers = options[:__featurevisor_readers]
+      readers&.each_key do |name|
+        return text_reader_leaf_matches?(conditions, name, readers, options) if conditions.key?(name.name)
+      end
+      false
+    end
+    private_class_method :text_match
+
+    # An attribute compared with what its valueFrom reads, a reader's key or a
+    # variable, as comparison_matches? compares them.
+    def self.text_comparison_matches?(leaf, options)
+      value = text_read(leaf, options)
+      return false if value.equal?(MISSING)
+
+      Conditions.send(:reads_are_matched, value, text_read(leaf["valueFrom"], options), leaf["operator"])
+    rescue RequirementError
+      raise
+    rescue => error
+      raise RequirementError, error.message
+    end
+    private_class_method :text_comparison_matches?
+
+    # What a valueFrom with text keys reads, as read reads one with symbol keys.
+    def self.text_read(source, options)
+      return MISSING unless source.is_a?(Hash)
+
+      attribute = source["attribute"]
+      return Conditions.send(:get_value_with_presence, options[:context], attribute) if attribute.is_a?(String)
+
+      readers = options[:__featurevisor_readers]
+      readers&.each { |name, reader| return reader.call(source[name.name].to_s) if source.key?(name.name) }
+      return MISSING unless source["variable"].is_a?(String)
+
+      options[:__featurevisor_instance].send(:read_variable, symbol_keys(source), options)
+    end
+    private_class_method :text_read
+
+    # A reader's leaf with text keys, as reader_leaf_matches? answers one with symbol keys.
+    def self.text_reader_leaf_matches?(leaf, kind, readers, options)
+      operator = leaf["operator"]
+      return false unless operator.is_a?(String)
+
+      actual = readers[kind].call(leaf[kind.name].to_s)
+      unless leaf.key?("valueFrom")
+        return value_or_nothing_matches?(actual, operator, leaf.key?("value") ? leaf["value"] : MISSING,
+                                         leaf["regexFlags"], options)
+      end
+
+      source = leaf["valueFrom"]
+      other = nil
+      readers.each_key do |name|
+        if source.key?(name.name)
+          other = name
+          break
+        end
+      end
+      if other.nil?
+        begin
+          return Conditions.send(:reads_are_matched, actual, actual.equal?(MISSING) ? MISSING : text_read(source, options), operator)
+        rescue RequirementError
+          raise
+        rescue => error
+          raise RequirementError, error.message
+        end
+      end
+      return false if operator.end_with?("atches")
+
+      value_or_nothing_matches?(actual, operator, readers[other].call(source[other.name].to_s), nil, options)
+    end
+    private_class_method :text_reader_leaf_matches?
+
+    # A copy with symbol keys of a leaf and what it holds, made from its values now.
+    def self.symbol_keys(value)
+      case value
+      when Hash
+        result = {}
+        value.each_pair { |key, item| result[key.to_sym] = Hash === item || Array === item ? symbol_keys(item) : item }
+        result
+      when Array then value.map { |item| Hash === item || Array === item ? symbol_keys(item) : item }
+      else value
+      end
+    end
+    private_class_method :symbol_keys
+
     def self.attribute_only?(conditions)
       case conditions
       when Array

@@ -15,7 +15,12 @@ module Featurevisor
     # changes, which also lets go of the conditions the checks keep.
     CHECKS_LIMIT = 4096
     EMPTY_READERS = {}.freeze
-    private_constant :CHECKS_LIMIT, :EMPTY_READERS
+    SYMBOL_KEY = 1
+    TEXT_KEY = 2
+    OTHER_KEY = 4
+    TEXT_KEYS = :text
+    MIXED_KEYS = :mixed
+    private_constant :CHECKS_LIMIT, :EMPTY_READERS, :SYMBOL_KEY, :TEXT_KEY, :OTHER_KEY, :TEXT_KEYS, :MIXED_KEYS
 
     def self.match(instance, conditions, context, options, mod)
       options ||= {}
@@ -124,9 +129,10 @@ module Featurevisor
     # Whether a package's conditions match. Conditions written as JSON text, as Core
     # writes them by default, are parsed once per text for the datafile, and a bare
     # segment key stays a key. Conditions given as objects are matched as the package
-    # holds them on each call, so a change it makes to them is read, those with text
-    # keys converted to symbol keys each time. Each is checked once per text, or
-    # object, and set of readers, a check costing one lookup after that.
+    # holds them on each call, so a change it makes to them is read: with symbol keys
+    # or text keys as they are, and with both as a copy with symbol keys made each
+    # time. Each is checked once per text, or object, and set of readers, a check
+    # costing one lookup after that.
     def self.answer(conditions, dependencies, readers, type, key)
       datafile = dependencies[:datafile]
       if conditions.is_a?(String)
@@ -143,55 +149,77 @@ module Featurevisor
 
           entry = check(checks, conditions, parsed, readers)
         end
-        prepared = entry[0]
       elsif conditions.is_a?(Hash) || conditions.is_a?(Array)
         # Kept by identity, the key holding the conditions, so no other object takes their place.
         checks = datafile.package_object_checks
-        entry = checks[conditions]
-        if entry
-          prepared = entry[4] ? symbolize(conditions) : conditions
-        else
-          text_keys = !symbol_keys?(conditions)
-          prepared = text_keys ? symbolize(conditions) : conditions
-          entry = check(checks, conditions, prepared, readers, text_keys)
-        end
+        entry = checks[conditions] || check_object(checks, conditions, readers)
       else
         return UnifiedConditions.matches?(conditions, dependencies)
       end
-      return false if unsupported?(entry, prepared, readers, datafile, dependencies, type, key)
+      return false if unsupported?(entry, readers, datafile, dependencies, type, key)
 
       # A copy for this call's readers, never written into the dependencies a package
       # evaluation shares, so calls with different readers each read their own. A
       # segment failing closed anywhere in the block fails the whole block, even
       # under not.
-      UnifiedConditions.matches?(prepared, readers.empty? ? dependencies : dependencies.merge(__featurevisor_readers: readers))
+      options = readers.empty? ? dependencies : dependencies.merge(__featurevisor_readers: readers)
+      keys = entry[4]
+      return UnifiedConditions.matches?(entry[0], options) if keys.nil?
+      return UnifiedConditions.text_matches?(entry[0], options) if keys == TEXT_KEYS
+
+      UnifiedConditions.matches?(symbol_keys(entry[0]), options)
     end
     private_class_method :answer
 
     # A check of conditions with the first set of readers they are matched with: text
     # as parsed, or the object a package gave, which the entry holds so no other takes
     # its identity, those readers' names, the construct found or "" when the SDK knows
-    # them all, later sets of readers, and whether the object has text keys to convert
-    # on each call. Past the bound, a check is made for each call and not kept.
-    def self.check(checks, identity, prepared, readers, text_keys = false)
-      found = Supported.find_unsupported_condition(prepared, readers) || ""
-      entry = [identity.is_a?(String) ? prepared : identity, reader_names(readers), found, nil, text_keys]
+    # them all, later sets of readers, and how the object names its keys. Past the
+    # bound, a check is made for each call and not kept.
+    def self.check(checks, text, parsed, readers)
+      keep(checks, text, parsed, readers, Supported.find_unsupported_condition(parsed, readers), nil)
+    end
+    private_class_method :check
+
+    # An object is checked as the package gives it first. With symbol keys, as the
+    # engine reads them, that is the whole check, since a check that finds nothing
+    # has seen only keys it knows, so objects made for each call pay for nothing
+    # else. Only when it finds something are the object's keys walked, and one with
+    # text keys checked again as a copy with symbol keys.
+    def self.check_object(checks, conditions, readers)
+      found = Supported.find_unsupported_condition(conditions, readers)
+      keys = nil
+      if found
+        kinds = [0]
+        copy = copy_with_kinds(conditions, kinds)
+        keys = keys_of(kinds[0])
+        found = Supported.find_unsupported_condition(copy, readers) if keys
+      end
+      keep(checks, conditions, conditions, readers, found, keys)
+    end
+    private_class_method :check_object
+
+    def self.keep(checks, identity, prepared, readers, found, keys)
+      entry = [prepared, reader_names(readers), found || "", nil, keys]
       checks[identity] = entry if checks.size < CHECKS_LIMIT
       entry
     end
-    private_class_method :check
+    private_class_method :keep
 
     # Whether a check's conditions hold a construct neither this SDK nor the readers
     # know, reported once for each entry, set of readers and construct. A later set
     # of readers checks the conditions as this call matches them.
-    def self.unsupported?(entry, prepared, readers, datafile, dependencies, type, key)
+    def self.unsupported?(entry, readers, datafile, dependencies, type, key)
       names = reader_names(readers)
       if entry[1] == names
         found = entry[2]
       else
         more = (entry[3] ||= {})
         found = more[names]
-        found = more[names] = Supported.find_unsupported_condition(prepared, readers) || "" if found.nil?
+        if found.nil?
+          checked = entry[4].nil? ? entry[0] : symbol_keys(entry[0])
+          found = more[names] = Supported.find_unsupported_condition(checked, readers) || ""
+        end
       end
       return false if found.empty?
 
@@ -239,28 +267,48 @@ module Featurevisor
     end
     private_class_method :parsed_text
 
-    # Whether every key of the conditions is a symbol, as the engine reads them.
-    def self.symbol_keys?(value)
-      case value
-      when Hash then value.all? { |key, item| key.is_a?(Symbol) && symbol_keys?(item) }
-      when Array then value.all? { |item| symbol_keys?(item) }
-      else true
-      end
-    end
-    private_class_method :symbol_keys?
+    # How conditions the check found something in name their keys, from the kinds
+    # of keys they hold, kept by identity with their check, since a package that
+    # changes its shape passes a new object: nil when every key is a symbol, as the
+    # engine reads them, TEXT_KEYS when every key is text, as JSON.parse leaves them,
+    # and MIXED_KEYS otherwise.
+    def self.keys_of(kinds)
+      return nil if kinds <= SYMBOL_KEY
 
-    # Conditions with symbol keys, as the engine reads them, made on each call for
-    # conditions a package gives with text keys. Plain values are taken as they are.
-    def self.symbolize(value)
-      case value
-      when Hash
-        result = {}
-        value.each_pair { |key, item| result[key.to_sym] = Hash === item || Array === item ? symbolize(item) : item }
-        result
-      when Array then value.map { |item| Hash === item || Array === item ? symbolize(item) : item }
-      else value
+      kinds == TEXT_KEY ? TEXT_KEYS : MIXED_KEYS
+    end
+    private_class_method :keys_of
+
+    # A copy with symbol keys, for the check, made in the same walk that finds the
+    # kinds of keys the conditions hold, as bits in kinds[0]. A hash that answers for
+    # keys it does not hold, or compares keys by identity, would read differently
+    # from its copy, so one with text keys is matched as a copy, as one with both
+    # kinds is.
+    def self.copy_with_kinds(value, kinds)
+      if value.is_a?(Hash)
+        kinds[0] |= OTHER_KEY if value.compare_by_identity? || value.default_proc || !value.default.nil?
+        copy = {}
+        value.each_pair do |key, item|
+          kinds[0] |= if key.is_a?(Symbol) then SYMBOL_KEY
+                      elsif key.is_a?(String) then TEXT_KEY
+                      else OTHER_KEY
+                      end
+          copy[key.to_sym] = item.is_a?(Hash) || item.is_a?(Array) ? copy_with_kinds(item, kinds) : item
+        end
+        copy
+      elsif value.is_a?(Array)
+        value.map { |item| item.is_a?(Hash) || item.is_a?(Array) ? copy_with_kinds(item, kinds) : item }
+      else
+        value
       end
     end
-    private_class_method :symbolize
+    private_class_method :copy_with_kinds
+
+    # A copy with symbol keys, as the engine reads them, made on each call for
+    # conditions a package gives with keys of both kinds, and for checking.
+    def self.symbol_keys(conditions)
+      UnifiedConditions.send(:symbol_keys, conditions)
+    end
+    private_class_method :symbol_keys
   end
 end
