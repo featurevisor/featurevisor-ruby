@@ -83,6 +83,40 @@ RSpec.describe "conditions this SDK does not know" do
       end
     end
 
+    it "answers in a list, where the common leaf has a fast path, as for the leaf alone" do
+      readers = { input: ->(_path) { 1 } }
+      leaves = [nil, 5, true, "equals", "in", "exists", "equalsIgnoringCase", "", :equals].flat_map do |operator|
+        [{ attribute: "country", operator: operator, value: "nl" },
+         { attribute: "country", value: "nl", operator: operator },
+         { attribute: "country", operator: operator, extra: "nl" },
+         { attribute: "country", operator: operator },
+         { attribute: "country", operator: operator, value: "nl", regexFlags: "i" },
+         { attribute: 5, operator: operator, value: nil },
+         { variable: "v", operator: operator, value: "nl" },
+         { input: "a", operator: operator, value: "nl" }]
+      end
+      leaves += [{ attribute: "country" }, { operator: "equals" }, { and: [] }, { or: "dutch" }, { not: nil }, {},
+                 Hash.new([]).merge(and: [dutch]), Hash.new("equals").merge(attribute: "country"),
+                 { attribute: "country", value: "nl", valueFrom: { attribute: "x" } }, { attribute: "country", value: "nl", extra: 1 },
+                 { attribute: "country", extra: 1, value: "nl" }, { extra: 1, value: "nl", operator: "equals" },
+                 Hash.new("equals").merge(attribute: "country", value: "nl", extra: 1)]
+      leaves.each do |leaf|
+        [nil, readers].each do |given|
+          alone = supported.find_unsupported_condition(leaf, given)
+          expect(supported.find_unsupported_condition([leaf], given)).to eq(alone), leaf.inspect
+          expect(supported.find_unsupported_condition(["dutch", leaf], given)).to eq(alone), leaf.inspect
+          expect(supported.find_unsupported_condition({ or: [leaf] }, given)).to eq(alone), leaf.inspect
+          # A group alone in its hash, in a list too, where it has a fast path of its own.
+          expect(supported.find_unsupported_condition([{ or: [leaf] }], given)).to eq(alone), leaf.inspect
+          expect(supported.find_unsupported_condition([{ not: [{ and: [leaf, "dutch"] }] }], given)).to eq(alone), leaf.inspect
+          expect(supported.find_unsupported_condition([{ and: leaf }], given)).to eq(supported.find_unsupported_condition({ and: leaf }, given))
+          # A group with one key has nothing beside it, one with two has.
+          expect(supported.find_unsupported_condition({ or: [leaf], extra: 1 }, given)).to eq("key extra")
+        end
+      end
+      expect(leaves.map { |leaf| supported.find_unsupported_condition(leaf) }.uniq.length).to be > 5
+    end
+
     it "knows the keys of the readers it is given" do
       readers = { input: ->(_path) { Featurevisor::Conditions.missing_value } }
       expect(supported.find_unsupported_condition({ input: "a", operator: "equals", valueFrom: { input: "b" } }, readers)).to be_nil
@@ -97,6 +131,32 @@ RSpec.describe "conditions this SDK does not know" do
   end
 
   describe "in definitions" do
+    it "tells JSON text from a segment key by its first byte as lstrip and a pattern did" do
+      definition = Featurevisor::Normalize.const_get(:Definition).new(:segment, :s, false)
+      answer = lambda do |text|
+        slow = begin
+          text.lstrip.match?(/\A[\{\[\"]/)
+        rescue StandardError => error
+          error.class
+        end
+        quick = begin
+          definition.send(:json_text?, text)
+        rescue StandardError => error
+          error.class
+        end
+        [slow, quick]
+      end
+      texts = ["", "dutch", "*", "{}", "[1]", "\"dutch\"", " {", "\t[", "\n\"x\"", "\0{", "\v{", " {", "é{",
+               "~{", "\x7F{", "ab\xFF", "\xFF{", " \xFF{", "{\xFF", "{".b, "\xFF{".b, " {".encode("UTF-16LE"),
+               "dutch".encode("UTF-16BE"), "{".encode("ISO-8859-1"), "{".encode("Windows-1252")]
+      texts += (0..255).flat_map { |byte| [byte.chr, byte.chr + "{", byte.chr.b + "[", byte.chr.force_encoding("UTF-8") + "\""] }
+      texts.each do |text|
+        slow, quick = answer.call(text)
+        expect(quick).to eq(slow), text.inspect
+      end
+      expect(texts.map { |text| answer.call(text)[0] }.uniq).to include(true, false, ArgumentError)
+    end
+
     def datafile(features, schema = "4")
       {
         schemaVersion: schema, revision: "1", featurevisorVersion: "4.99.0",

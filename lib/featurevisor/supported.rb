@@ -47,11 +47,28 @@ module Featurevisor
           item = conditions[index]
           index += 1
           if item.is_a?(Hash)
-            # An attribute compared with a value, the most common leaf, is known without
-            # a call when it has only those keys and its operator is known.
-            if item.size == 3 && item.key?(:attribute) && item.key?(:operator) && item.key?(:value)
-              operator = item[:operator]
-              next if !operator.is_a?(String) || OPERATORS.key?(operator)
+            size = item.size
+            if size == 1
+              # A group alone in its hash, the other common node, has nothing beside it,
+              # so its members are checked without a call for the group.
+              group = if item.key?(:and) then :and
+                      elsif item.key?(:or) then :or
+                      elsif item.key?(:not) then :not
+                      end
+              if group
+                found = find_unsupported_condition(item[group], readers)
+                return found if found
+
+                next
+              end
+            elsif (size == 3 && item.key?(:value)) || size == 2
+              # An attribute compared with a value, the most common leaf, or with
+              # nothing, as exists is, is known without a call when it has only those
+              # keys and its operator is known.
+              if item.key?(:attribute) && item.key?(:operator)
+                operator = item[:operator]
+                next if !operator.is_a?(String) || OPERATORS.key?(operator)
+              end
             end
           elsif !item.is_a?(Array)
             # Segment keys and other values that are not objects keep their answers.
@@ -64,6 +81,15 @@ module Featurevisor
         return nil
       end
       return nil unless conditions.is_a?(Hash)
+
+      # A group alone in its hash, as at the root of most conditions, has nothing beside it.
+      if conditions.size == 1
+        group = if conditions.key?(:and) then :and
+                elsif conditions.key?(:or) then :or
+                elsif conditions.key?(:not) then :not
+                end
+        return find_unsupported_condition(conditions[group], readers) if group
+      end
 
       # Comparisons first, as they are most of what conditions hold. Something beside a
       # group is unknown whichever is found first, only its description differs.
@@ -87,10 +113,8 @@ module Featurevisor
                 elsif conditions.key?(:or) then :or
                 elsif conditions.key?(:not) then :not
                 end
-        if group
-          conditions.each_key { |key| return "key #{key}" unless key == group }
-          return find_unsupported_condition(conditions[group], readers)
-        end
+        # A group here has something beside it, as one alone returned above.
+        conditions.each_key { |key| return "key #{key}" unless key == group } if group
         own = reader_key(conditions, readers)
         return "comparison #{conditions.keys.join(",")}" unless own
 
