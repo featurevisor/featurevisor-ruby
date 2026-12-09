@@ -23,6 +23,17 @@ module FeaturevisorCLI
     def references!(key, datafile, segments)
       pending = [[:segment, key, nil]]
       seen = {}
+      # Adds the variable or the feature one side of a comparison reads, and says whether it read one.
+      read = lambda do |side|
+        if side.key?(:variable)
+          pending << [side[:feature] ? :feature : :variable, side[:feature] || side[:variable], side[:feature] && side[:variable]]
+        elsif side.key?(:feature)
+          pending << [:feature, side[:feature], nil]
+        else
+          next false
+        end
+        true
+      end
       expression = nil
       expression = lambda do |value|
         case value
@@ -40,13 +51,11 @@ module FeaturevisorCLI
         when Array
           value.each { |child| expression.call(child) }
         when Hash
-          if value.key?(:variable)
-            pending << [value[:feature] ? :feature : :variable, value[:feature] || value[:variable], value[:feature] && value[:variable]]
-          elsif value.key?(:feature)
-            pending << [:feature, value[:feature], nil]
-          else
+          unless read.call(value)
             %i[and or not].each { |group| expression.call(value[group]) if value.key?(group) }
           end
+          # A comparison's other side can read a variable or a feature's variable too.
+          read.call(value[:valueFrom]) if value[:valueFrom].is_a?(Hash)
         end
       end
       cursor = 0

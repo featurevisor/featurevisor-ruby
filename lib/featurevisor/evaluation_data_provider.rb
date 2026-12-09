@@ -6,7 +6,7 @@ module Featurevisor
   # Private datafile and matching adapter used by the evaluator.
   class InstanceEvaluationDataProvider
     attr_reader :schema_version, :revision, :featurevisor_version, :segments, :features, :variables, :diagnostics, :regex_cache, :normalized,
-                :package_conditions
+                :package_conditions, :package_checks, :package_object_checks
     attr_accessor :dependency_index
 
     # Initialize a new evaluation data provider.
@@ -35,10 +35,25 @@ module Featurevisor
       # A package's conditions as Core writes them, JSON text, parsed once per text
       # for this datafile.
       @package_conditions = {}
+      # Whether a package's conditions hold a construct this SDK does not know, by
+      # their text, and for conditions given as objects by identity, the key keeping
+      # the object so no other can take its place while its check is kept.
+      @package_checks = {}
+      @package_object_checks = {}.compare_by_identity
+      # The unknown constructs reported for each package entry and set of readers,
+      # so each is reported once until this memory starts over at its bound.
+      @package_reports = {}
+      # Guards what is added to these memories. Reading one takes a lookup without it.
+      @package_mutex = Mutex.new
       @conditions_cache = {}
       @segments_cache = {}
       @attribute_conditions_cache = {}
       @get_regex = method(:get_regex)
+    end
+
+    # get_regex as one callable, made once, for comparisons that compile patterns.
+    def regex_getter
+      @get_regex
     end
 
     # Get the revision of the datafile
@@ -113,6 +128,26 @@ module Featurevisor
       read_entity(:variable, variable_key, @variables)
     end
 
+    # Keeps a value in one of a package's memories, which starts over when it reaches
+    # its bound, so it never holds more. Returns the value.
+    def keep_package(memory, key, value, limit)
+      @package_mutex.synchronize do
+        memory.clear if memory.size >= limit
+        memory[key] = value
+      end
+    end
+
+    # Whether this is the first report of a package's unknown construct since the
+    # reports started over, for this datafile or at their bound.
+    def first_package_report?(report, limit)
+      @package_mutex.synchronize do
+        next false if @package_reports.key?(report)
+
+        @package_reports.clear if @package_reports.size >= limit
+        @package_reports[report] = true
+      end
+    end
+
     def attribute_only_conditions?(conditions)
       key = conditions.object_id
       cached = @attribute_conditions_cache[key]
@@ -154,14 +189,14 @@ module Featurevisor
       value = @normalization_mutex.synchronize do
         slot = @normalization_slots[kind][name] ||= []
         if slot.empty?
-          normalized, errors = Normalize.entity(kind, name, source)
+          normalized, errors = Normalize.entity(kind, name, source, false, @featurevisor_version)
           slot << normalized
         end
         @normalized[kind][name] = slot.first
       end
       # Publication precedes diagnostics, and application callbacks never hold the mutex.
       errors.each do |error|
-        @diagnostics.error(error[:message], { code: error[:code], error: error[:original_error], details: error[:details] })
+        @diagnostics.log(error[:level], error[:message], { code: error[:code], error: error[:original_error], details: error[:details] })
       end
       value
     end
@@ -438,6 +473,10 @@ module Featurevisor
         @normalization_slots.each_value(&:clear)
       end
       @regex_cache.clear
+      @package_conditions.clear
+      @package_checks.clear
+      @package_object_checks.clear
+      @package_mutex.synchronize { @package_reports.clear }
       @conditions_cache.clear
       @segments_cache.clear
       @attribute_conditions_cache.clear

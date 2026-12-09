@@ -3,23 +3,38 @@
 require "json"
 
 module Featurevisor
-  # A package's conditions, such as a schema mutation's, as Core writes them.
-  # Groups, JSON text and leaves only the package knows, such as input, are
-  # answered here, and every other leaf by the instance's engine, in one
-  # dependency session whose feature and variable leaves read as dependencies of
-  # the package's entry.
+  # A package's conditions, such as a schema mutation's, as Core writes them,
+  # answered by the instance's one engine in one dependency session whose feature
+  # and variable leaves read as dependencies of the package's entry. The package's
+  # readers answer the leaves only it knows, such as input. Conditions holding a
+  # construct neither this SDK nor the readers know do not match, even under not.
   module PackageConditions
-    OWN_LEAVES = %i[attribute variable feature].freeze
-    private_constant :OWN_LEAVES
+    # Bounds on what a package's conditions keep for the datafile, for conditions a
+    # package makes up at run time: checks by text and by object each, parses of
+    # text, and the reports made. A memory that reaches its bound starts over, so it
+    # never holds more, a construct not seen before always reports, and one seen
+    # before reports again at most once each time its memory starts over. A new
+    # datafile starts them all over, and lets go of the conditions the checks keep.
+    CHECKS_LIMIT = 4096
+    PARSES_LIMIT = 1000
+    REPORTS_LIMIT = 1000
+    EMPTY_READERS = {}.freeze
+    SYMBOL_KEY = 1
+    TEXT_KEY = 2
+    OTHER_KEY = 4
+    TEXT_KEYS = :text
+    MIXED_KEYS = :mixed
+    PENDING_KEYS = :pending
+    private_constant :CHECKS_LIMIT, :PARSES_LIMIT, :REPORTS_LIMIT, :EMPTY_READERS, :SYMBOL_KEY, :TEXT_KEY, :OTHER_KEY, :TEXT_KEYS, :MIXED_KEYS, :PENDING_KEYS
 
     def self.match(instance, conditions, context, options, mod)
       options ||= {}
       type = (options[:type] || options["type"] || mod&.name || "package").to_s
       key = options[:key] || options["key"]
-      readers = (options[:readers] || options["readers"] || {}).transform_keys(&:to_s)
+      readers = reader_map(options[:readers] || options["readers"])
       dependencies = instance.send(:get_evaluation_dependencies, context || {})
       session = dependencies[:__featurevisor_session] ||= EvaluationSession.new
-      session.run({ type: type, __featurevisor_entry_key: key }) { walk(conditions, dependencies, readers) }
+      session.run({ type: type, __featurevisor_entry_key: key }) { answer(conditions, dependencies, readers, type, key) }
     rescue StandardError, SystemStackError => error
       instance.send(:report_diagnostic, {
         level: "error",
@@ -43,7 +58,10 @@ module Featurevisor
       end
 
       # Answers conditions as the module API's match_conditions does, with readers
-      # for leaves only the package knows, such as input.
+      # for leaves only the package knows, such as input. Calls with different
+      # readers each read their own. Calls that read features or variables share the
+      # evaluation's one dependency session, which is not safe across threads, so a
+      # scope's matches that read them must not run concurrently.
       def match_conditions(conditions, readers = {})
         @match.call(conditions, readers)
       end
@@ -61,7 +79,7 @@ module Featurevisor
         options = dependencies.merge(type: type, key: key)
         evaluated = before_modules(instance, options, mod, details)
         match = lambda do |conditions, readers|
-          walk(conditions, evaluated, (readers || {}).transform_keys(&:to_s))
+          answer(conditions, evaluated, reader_map(readers), type, key)
         rescue StandardError, SystemStackError => error
           report(instance, error, details, mod, "matchConditions failed")
           false
@@ -105,20 +123,147 @@ module Featurevisor
     end
     private_class_method :report
 
+    # A package's readers by symbol, as conditions name them.
+    def self.reader_map(readers)
+      return EMPTY_READERS if readers.nil? || readers.empty?
+
+      readers.transform_keys(&:to_sym)
+    end
+    private_class_method :reader_map
+
+    # Whether a package's conditions match. Conditions written as JSON text, as Core
+    # writes them by default, are parsed once per text for the datafile, and a bare
+    # segment key stays a key. Conditions given as objects are matched as the package
+    # holds them on each call, so a change it makes to them is read: with symbol keys
+    # or text keys as they are, and with both as a copy with symbol keys made each
+    # time. Each is checked once per text, or object, and set of readers, a check
+    # costing one lookup after that.
+    def self.answer(conditions, dependencies, readers, type, key)
+      datafile = dependencies[:datafile]
+      if conditions.is_a?(String)
+        checks = datafile.package_checks
+        entry = checks[conditions]
+        if entry.nil?
+          text = conditions.lstrip
+          return UnifiedConditions.matches?(conditions, dependencies) unless text.start_with?("{", "[", "\"")
+
+          parsed = parsed_text(conditions, text, dependencies)
+          return false if parsed.nil?
+          # Text holding a segment key, as JSON.
+          return UnifiedConditions.matches?(parsed, dependencies) unless parsed.is_a?(Hash) || parsed.is_a?(Array)
+
+          entry = check(datafile, checks, conditions, parsed, readers)
+        end
+      elsif conditions.is_a?(Hash) || conditions.is_a?(Array)
+        # Kept by identity, the key holding the conditions, so no other object takes their place.
+        checks = datafile.package_object_checks
+        entry = checks[conditions]
+        # The copy a check of text keys makes is matched on its own call, the values
+        # being those the conditions hold now. Later calls read the conditions.
+        entry, copy = check_object(datafile, checks, conditions, readers) if entry.nil?
+      else
+        return UnifiedConditions.matches?(conditions, dependencies)
+      end
+      return false if unsupported?(entry, readers, datafile, dependencies, type, key)
+
+      # A copy for this call's readers, never written into the dependencies a package
+      # evaluation shares, so calls with different readers each read their own. A
+      # segment failing closed anywhere in the block fails the whole block, even
+      # under not.
+      options = readers.empty? ? dependencies : dependencies.merge(__featurevisor_readers: readers)
+      keys = entry[4]
+      return UnifiedConditions.matches?(entry[0], options) if keys.nil?
+      return UnifiedConditions.matches?(copy, options) if copy
+
+      # Walked for their keys once, when they are matched a second time.
+      keys = entry[4] = keys_of(entry[0]) if keys == PENDING_KEYS
+      return UnifiedConditions.text_matches?(entry[0], options) if keys == TEXT_KEYS
+
+      UnifiedConditions.matches?(symbol_keys(entry[0]), options)
+    end
+    private_class_method :answer
+
+    # A check of conditions with the first set of readers they are matched with: text
+    # as parsed, or the object a package gave, which the entry holds so no other takes
+    # its identity, those readers' names, the construct found or "" when the SDK knows
+    # them all, later sets of readers, and how the object names its keys. Past the
+    # bound, a check is made for each call and not kept.
+    def self.check(datafile, checks, text, parsed, readers)
+      keep(datafile, checks, text, parsed, readers, Supported.find_unsupported_condition(parsed, readers), nil)
+    end
+    private_class_method :check
+
+    # An object is checked as the package gives it first. With symbol keys, as the
+    # engine reads them, that is the whole check, since a check that finds nothing
+    # has seen only keys it knows, so objects made for each call pay for nothing
+    # else. Only when it finds something is the object checked again as a copy with
+    # symbol keys, which this call matches. Which keys it holds, text alone or both
+    # kinds, is worked out only if it is matched again, so conditions made for each
+    # call never pay for it. Returns the check and the copy.
+    def self.check_object(datafile, checks, conditions, readers)
+      return [keep(datafile, checks, conditions, conditions, readers, nil, nil), nil] \
+        unless Supported.find_unsupported_condition(conditions, readers)
+
+      copy = symbol_keys(conditions)
+      found = Supported.find_unsupported_condition(copy, readers)
+      [keep(datafile, checks, conditions, conditions, readers, found, PENDING_KEYS), copy]
+    end
+    private_class_method :check_object
+
+    def self.keep(datafile, checks, identity, prepared, readers, found, keys)
+      entry = [prepared, reader_names(readers), found || "", nil, keys]
+      datafile.keep_package(checks, identity, entry, CHECKS_LIMIT)
+    end
+    private_class_method :keep
+
+    # Whether a check's conditions hold a construct neither this SDK nor the readers
+    # know, reported once for each entry, set of readers and construct. A later set
+    # of readers checks the conditions as this call matches them.
+    def self.unsupported?(entry, readers, datafile, dependencies, type, key)
+      names = reader_names(readers)
+      if entry[1] == names
+        found = entry[2]
+      else
+        more = (entry[3] ||= {})
+        found = more[names]
+        if found.nil?
+          checked = entry[4].nil? ? entry[0] : symbol_keys(entry[0])
+          found = more[names] = Supported.find_unsupported_condition(checked, readers) || ""
+        end
+      end
+      return false if found.empty?
+
+      if datafile.first_package_report?([type, key, names, found], REPORTS_LIMIT)
+        dependencies[:__featurevisor_instance].send(
+          :report_diagnostic, Supported.unsupported_diagnostic(type, key, found, datafile.featurevisor_version)
+        )
+      end
+      true
+    end
+    private_class_method :unsupported?
+
+    # The names of a package's readers apart from their order, as a check is kept by them.
+    def self.reader_names(readers)
+      return "" if readers.empty?
+      return readers.each_key { |name| break name.name } if readers.size == 1
+
+      readers.keys.map(&:name).sort.join("\0")
+    end
+    private_class_method :reader_names
+
     # JSON text parsed once per text for the current datafile. Text that does not
     # parse is reported on every call, as JavaScript does, and never kept.
     def self.parsed_text(conditions, text, dependencies)
-      cache = dependencies[:datafile].respond_to?(:package_conditions) ? dependencies[:datafile].package_conditions : nil
-      return cache[conditions] if cache&.key?(conditions)
+      cache = dependencies[:datafile].package_conditions
+      # One lookup, so a clear from another thread between two cannot lose the parse.
+      parsed = cache[conditions]
+      return parsed if parsed
 
-      # Frozen, since every later call shares it.
+      # Frozen, since every later call shares it. Text a package makes up at run time
+      # cannot grow the cache without bound. It holds parses, not reports, so starting
+      # over costs nothing visible.
       parsed = JSON.parse(text, symbolize_names: true, freeze: true)
-      if cache
-        # Text a package makes up at run time cannot grow the cache without bound.
-        cache.clear if cache.size >= 1000
-        cache[conditions] = parsed
-      end
-      parsed
+      dependencies[:datafile].keep_package(cache, conditions, parsed, PARSES_LIMIT)
     rescue JSON::ParserError => error
       dependencies[:__featurevisor_instance]&.send(:report_diagnostic, {
         level: "error",
@@ -131,83 +276,41 @@ module Featurevisor
     end
     private_class_method :parsed_text
 
-    def self.walk(conditions, dependencies, readers)
-      case conditions
-      when String
-        return true if conditions == "*"
+    # How conditions the check found something in, as the package gives them, name
+    # their keys, kept by identity with their check, since a package that changes its
+    # shape passes a new object: TEXT_KEYS when every key is text, as JSON.parse
+    # leaves them, and MIXED_KEYS otherwise, matched as a copy.
+    def self.keys_of(conditions)
+      key_kinds(conditions) == TEXT_KEY ? TEXT_KEYS : MIXED_KEYS
+    end
+    private_class_method :keys_of
 
-        text = conditions.lstrip
-        # Conditions written as JSON text, as Core writes them by default. A bare segment key stays a key.
-        if text.start_with?("{", "[", "\"")
-          parsed = parsed_text(conditions, text, dependencies)
-          return false if parsed.nil?
-
-          return walk(parsed, dependencies, readers)
+    # The kinds of keys conditions hold, as bits. A hash that answers for keys it does
+    # not hold, or compares keys by identity, would read differently from its copy,
+    # so one with text keys is matched as a copy, as one with both kinds is.
+    def self.key_kinds(value)
+      kinds = 0
+      if value.is_a?(Hash)
+        kinds |= OTHER_KEY if value.compare_by_identity? || value.default_proc || !value.default.nil?
+        value.each_pair do |key, item|
+          kinds |= if key.is_a?(Symbol) then SYMBOL_KEY
+                   elsif key.is_a?(String) then TEXT_KEY
+                   else OTHER_KEY
+                   end
+          kinds |= key_kinds(item) if item.is_a?(Hash) || item.is_a?(Array)
         end
-        UnifiedConditions.matches?(conditions, dependencies)
-      when Array
-        !conditions.empty? && conditions.all? { |child| walk(child, dependencies, readers) }
-      when Hash
-        leaf = conditions.transform_keys(&:to_sym)
-        return UnifiedConditions.matches?(symbolize(leaf), dependencies) if OWN_LEAVES.any? { |name| leaf.key?(name) }
-
-        # A leaf only a package knows, such as input, is read through the package's reader.
-        kind = leaf.keys.find { |name| readers.key?(name.to_s) }
-        return reader_leaf(leaf, kind, readers, dependencies) if kind
-
-        %i[and or not].each do |group|
-          next unless leaf.key?(group)
-
-          children = leaf[group]
-          return false unless children.is_a?(Array) && !children.empty?
-          return children.any? { |child| walk(child, dependencies, readers) } if group == :or
-
-          result = children.all? { |child| walk(child, dependencies, readers) }
-          return group == :not ? !result : result
-        end
-        false
-      else
-        false
+      elsif value.is_a?(Array)
+        value.each { |item| kinds |= key_kinds(item) if item.is_a?(Hash) || item.is_a?(Array) }
       end
+      kinds
     end
-    private_class_method :walk
+    private_class_method :key_kinds
 
-    def self.reader_leaf(leaf, kind, readers, dependencies)
-      operator = leaf[:operator]
-      return false unless operator.is_a?(String)
-
-      # value is always a value. valueFrom reads the other side, such as another input.
-      missing = Conditions.missing_value
-      compared = leaf.key?(:value) ? leaf[:value] : missing
-      if leaf.key?(:valueFrom)
-        source = leaf[:valueFrom]
-        other = source.is_a?(Hash) ? source.keys.find { |name| readers.key?(name.to_s) } : nil
-        # A source no reader answers matches nothing, and a pattern read from a value is one nobody reviewed, so it never runs.
-        return false if other.nil? || operator.end_with?("atches")
-
-        compared = readers[other.to_s].call(source[other].to_s)
-      end
-      read = readers[kind.to_s].call(leaf[kind].to_s)
-      if compared.equal?(missing)
-        # Without a value to compare, JavaScript compares with undefined, which only an absent read equals.
-        return read.equal?(missing) if operator == "equals"
-        return !read.equal?(missing) if operator == "notEquals"
-
-        compared = nil
-      end
-      condition = { operator: operator, value: compared }
-      condition[:regexFlags] = leaf[:regexFlags] if leaf[:regexFlags].is_a?(String)
-      Conditions.value_is_matched(read, condition, dependencies[:datafile].method(:get_regex))
+    # A copy with symbol keys, as the engine reads them, made on each call for
+    # conditions a package gives with keys of both kinds, and for checking.
+    def self.symbol_keys(conditions)
+      UnifiedConditions.send(:symbol_keys, conditions)
     end
-    private_class_method :reader_leaf
-
-    def self.symbolize(value)
-      case value
-      when Hash then value.each_with_object({}) { |(key, item), result| result[key.to_sym] = symbolize(item) }
-      when Array then value.map { |item| symbolize(item) }
-      else value
-      end
-    end
-    private_class_method :symbolize
+    private_class_method :symbol_keys
   end
 end

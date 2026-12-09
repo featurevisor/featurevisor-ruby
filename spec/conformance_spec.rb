@@ -6,7 +6,7 @@ require "featurevisor"
 RSpec.describe "Featurevisor v3 conformance" do
   it "uses the shared inclusive allocation contract" do
     fixture = JSON.parse(File.read(File.expand_path("../conformance/sdk-v3.json", __dir__), encoding: "UTF-8"), symbolize_names: true)
-    expect(fixture[:version]).to eq(15)
+    expect(fixture[:version]).to eq(16)
     expect(fixture[:conditionCases].length).to eq(189)
     reader = Featurevisor.const_get(:InstanceEvaluationDataProvider).new(
       datafile: { schemaVersion: "2", revision: "conformance", segments: {}, features: {} },
@@ -17,6 +17,13 @@ RSpec.describe "Featurevisor v3 conformance" do
     fixture.dig(:bucketing, :allocationExpectations).each do |bucket, expected|
       allocation = reader.get_matched_allocation(traffic, bucket.to_s.to_i)
       expect(allocation[:variation]).to eq(expected)
+    end
+
+    # MurmurHash3 of each key's UTF-8 bytes under seed 1, and the bucket derived from it.
+    expect(fixture[:bucketedNumbers]).not_to be_empty
+    fixture[:bucketedNumbers].each do |test_case|
+      expect(Featurevisor.murmur_hash_v3(test_case[:bucketKey], 1)).to eq(test_case[:hash]), test_case[:bucketKey].inspect
+      expect(Featurevisor::Bucketer.get_bucketed_number(test_case[:bucketKey])).to eq(test_case[:bucketedNumber]), test_case[:bucketKey].inspect
     end
 
     fixture[:numericBucketKeys].each do |test_case|

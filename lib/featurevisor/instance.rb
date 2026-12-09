@@ -6,6 +6,10 @@ require "securerandom"
 module Featurevisor
   # Instance class for managing feature flag evaluations
   class Instance
+    # Path parts a compiled variable path never reads through.
+    UNSAFE_PATH_PARTS = %w[__proto__ prototype constructor].freeze
+    private_constant :UNSAFE_PATH_PARTS
+
     # Empty datafile template
     EMPTY_DATAFILE = {
       schemaVersion: "2",
@@ -95,7 +99,10 @@ module Featurevisor
           evaluation: camelize_diagnostic_value(evaluation)
         }
       end
-      report_diagnostic(level: level, code: code.to_s, message: message, details: details, originalError: original_error)
+      diagnostic = { level: level, code: code.to_s, message: message, details: details }
+      # Only a diagnostic with an error carries one, as condition_unsupported carries none.
+      diagnostic[:originalError] = original_error unless original_error.nil?
+      report_diagnostic(diagnostic)
     end
     private :handle_evaluation_diagnostic
 
@@ -442,7 +449,9 @@ module Featurevisor
             evaluation[:variable_value]
           end
         else
-          nil
+          # A comparison reading the variable through valueFrom tells no value from null.
+          getter_options = variable_key_or_context.is_a?(String) ? options : context_or_options
+          getter_options.is_a?(Hash) ? getter_options[:__featurevisor_no_value] : nil
         end
       rescue => e
         getter_options = variable_key_or_context.is_a?(String) ? options : context_or_options
@@ -708,7 +717,11 @@ module Featurevisor
       evaluation.merge(variable_value: nil, __featurevisor_decoded_json: true)
     end
 
-    def evaluate_required_variable(required, dependencies)
+    # A variable a condition reads, through its getter as a dependency. Without a
+    # value, such as a disabled feature's variable without a disabledValue, it is
+    # nil, or no_value where a comparison tells no value from null. The dependency
+    # memo keeps the evaluation, so a second read of it evaluates nothing.
+    def evaluate_required_variable(required, dependencies, no_value = nil)
         options = {
         __featurevisor_sticky_features_source: dependencies[:__featurevisor_sticky_features_source],
         __featurevisor_sticky_variables_source: dependencies[:__featurevisor_sticky_variables_source],
@@ -719,6 +732,7 @@ module Featurevisor
         dependency_purpose: "condition",
         __featurevisor_project_variable: method(:project_variable_dependency)
       }
+      options[:__featurevisor_no_value] = no_value unless no_value.nil?
       if required[:feature]
         get_variable(required[:feature], required[:variable], dependencies[:context], options)
       else
@@ -759,39 +773,57 @@ module Featurevisor
       end
     end
 
+    # A variable compared with a literal value. A variable with no value has always
+    # compared as null with a literal, read whole, with no path or an empty one.
     def variable_condition_matches?(required, dependencies)
       value = evaluate_required_variable(required, dependencies)
-      if required.key?(:path)
-        raise ArgumentError, "Variable requirement path must be compiled" unless required[:path].is_a?(Array)
-        required[:path].each do |part|
-          raise ArgumentError, "Unsafe variable requirement path" if %w[__proto__ prototype constructor].include?(part)
-          index = Mutations.send(:array_index, part)
-          if part.is_a?(Numeric) && index.nil?
-            raise ArgumentError, "Invalid variable requirement path"
-          end
-          value = if !index.nil?
-                    value.is_a?(Array) && index < value.length ? value[index] : Conditions.missing_value
-                  elsif part.is_a?(String)
-                    if value.is_a?(Hash)
-                      key = value.key?(part.to_sym) ? part.to_sym : part
-                      value.key?(key) ? value[key] : Conditions.missing_value
-                    elsif value.is_a?(Array) && part == "length"
-                      value.length
-                    elsif value.is_a?(Array) && part.match?(/\A(?:0|[1-9]\d*)\z/) && part.to_i < value.length
-                      value[part.to_i]
-                    else
-                      Conditions.missing_value
-                    end
-                  else
-                    raise ArgumentError, "Invalid variable requirement path"
-                  end
-        end
-      end
-      Conditions.value_is_matched(value, required, ->(pattern, flags) { @datafile.get_regex(pattern, flags) })
+      value = value_at_path(value, required[:path]) if required.key?(:path)
+      Conditions.value_is_matched(value, required, @datafile.regex_getter)
     rescue RequirementError
       raise
     rescue => error
       raise RequirementError, error.message
+    end
+
+    # A variable one side of a comparison reads, with its compiled path, MISSING
+    # when it has no value or the path finds nothing.
+    def read_variable(source, dependencies)
+      value = evaluate_required_variable(source, dependencies, Conditions.missing_value)
+      source.key?(:path) ? value_at_path(value, source[:path]) : value
+    rescue RequirementError
+      raise
+    rescue => error
+      raise RequirementError, error.message
+    end
+
+    # A compiled path into a variable's value, MISSING where it reads nothing.
+    def value_at_path(value, path)
+      raise ArgumentError, "Variable requirement path must be compiled" unless path.is_a?(Array)
+
+      path.each do |part|
+        raise ArgumentError, "Unsafe variable requirement path" if UNSAFE_PATH_PARTS.include?(part)
+        index = Mutations.send(:array_index, part)
+        value = if !index.nil?
+                  value.is_a?(Array) && index < value.length ? value[index] : Conditions.missing_value
+                elsif part.is_a?(String)
+                  if value.is_a?(Hash)
+                    key = value.key?(part.to_sym) ? part.to_sym : part
+                    value.key?(key) ? value[key] : Conditions.missing_value
+                  elsif value.is_a?(Array) && part == "length"
+                    value.length
+                  elsif value.is_a?(Array) && part.match?(/\A(?:0|[1-9]\d*)\z/) && part.to_i < value.length
+                    value[part.to_i]
+                  else
+                    Conditions.missing_value
+                  end
+                else
+                  # A number that is no index, such as a negative one or a fraction, and
+                  # a part that is neither a number nor text read nothing, so the
+                  # comparison does not match rather than failing the evaluation.
+                  Conditions.missing_value
+                end
+      end
+      value
     end
 
     # Get evaluation dependencies
