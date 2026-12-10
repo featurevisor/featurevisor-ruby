@@ -398,9 +398,9 @@ module Featurevisor
           nil
         end
       rescue => e
-        raise if e.is_a?(RequirementError) && options[:__featurevisor_prerequisite]
+        raise if e.is_a?(RequirementError) && options.is_a?(Hash) && options[:__featurevisor_prerequisite]
         report_diagnostic(level: "error", code: "evaluation_error", message: "getVariation failed", originalError: e, details: { featureKey: feature_key })
-        options[:default_variation_value]
+        options.is_a?(Hash) ? options[:default_variation_value] : nil
       end
     end
 
