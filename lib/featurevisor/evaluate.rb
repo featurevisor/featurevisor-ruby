@@ -168,7 +168,6 @@ module Featurevisor
       end
     end
 
-    PRIVATE_OPTION_PREFIX = "__featurevisor_"
     # Every option of the SDK's own, which modules never see. Taken out in C rather than
     # by testing each key, and a spec holds that it lists every one the SDK uses.
     PRIVATE_OPTIONS = %i[
@@ -178,7 +177,7 @@ module Featurevisor
       __featurevisor_datafile_source __featurevisor_child_sticky_features __featurevisor_child_sticky_variables
       __featurevisor_bulk __featurevisor_generation __featurevisor_no_value
     ].freeze
-    private_constant :PRIVATE_OPTION_PREFIX, :PRIVATE_OPTIONS
+    private_constant :PRIVATE_OPTIONS
 
     # The options without the SDK's own, as a new hash, for modules.
     def self.public_options(options)
@@ -188,12 +187,6 @@ module Featurevisor
     # The SDK's own options alone, as a new hash.
     def self.private_options(options)
       options.slice(*PRIVATE_OPTIONS)
-    end
-
-    # Whether an option is the SDK's own, never shown to modules. Symbols, as options
-    # are written, are tested without making a string.
-    def self.private_evaluation_option?(key)
-      key.is_a?(Symbol) ? key.start_with?(PRIVATE_OPTION_PREFIX) : key.to_s.start_with?(PRIVATE_OPTION_PREFIX)
     end
 
     # Main evaluation function

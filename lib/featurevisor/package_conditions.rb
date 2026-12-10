@@ -78,7 +78,6 @@ module Featurevisor
         PackageConditions.send(:report, @instance, error, @type, @key, "matchConditions failed")
         false
       end
-
     end
 
     # A package's evaluation of one of its entries, for the module API's read and,
@@ -138,7 +137,8 @@ module Featurevisor
         end
       end
       # Observed once the evaluation's session has ended, as a getter's is.
-      dependencies[:modules_manager].observe(evaluation, context, "application")
+      modules_manager = dependencies[:modules_manager]
+      modules_manager.observe(evaluation, context, "application") unless modules_manager.observers.empty?
       evaluation
     end
 
