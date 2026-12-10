@@ -62,9 +62,9 @@ module Featurevisor
         # The field's title, so a message can say {title} is required.
         params = params.merge(title: found.title) unless found.title.nil?
         message = Messages.choose(code, params, path, found, run.sources, own)
-        # Frozen through, keys included, since modules that see the validation share it.
-        frozen = path.all?(&:frozen?) ? path.dup : path.map { |part| part.frozen? ? part : -part }
-        run.issues << Issue.new(message, frozen.freeze, code, params.freeze, run.schema, nil)
+        # Frozen through, since modules that see the validation share it: its keys are the
+        # value's own, frozen as hash keys are, or the schema's, frozen when it compiles.
+        run.issues << Issue.new(message, path.dup.freeze, code, params.freeze, run.schema, nil)
       end
 
       # Hands each issue from an index on to the instance's translate, the last step of its wording,
@@ -286,7 +286,8 @@ module Featurevisor
         # Fields by their names as strings, the keys of the values validated.
         fields = (properties || {}).to_h { |key, property| [key.to_s, property] }
         compiled = fields.transform_values { |property| compile_node(property, resolver) }
-        required = node[:required].is_a?(Array) ? node[:required].grep(String) : []
+        # Frozen, since a missing key's issue path holds it.
+        required = node[:required].is_a?(Array) ? node[:required].grep(String).map { |key| -key } : []
         has_additional = node.key?(:additionalProperties)
         additional = node[:additionalProperties]
         compiled_additional = additional.is_a?(Hash) ? compile_node(additional, resolver) : nil
@@ -509,6 +510,8 @@ module Featurevisor
       # An issue whose rule a matching mutation set or changed names the last such mutation.
       def compile_mutations(node, resolver)
         mutations = node[:mutations]
+        # Each mutation's name, frozen, since the issues it names carry it to modules.
+        names = mutations.map { |mutation| mutation.is_a?(Hash) && mutation[:key].is_a?(String) ? -mutation[:key] : mutation.is_a?(Hash) ? mutation[:key] : nil }
         variants = {}
         mutex = Mutex.new
         lambda do |value, run, at|
@@ -553,7 +556,7 @@ module Featurevisor
               paths = (mutation[:operations] || []).map { |operation| operation.is_a?(Hash) ? operation[:path] || [] : [] }
               next unless paths.any?(&sets)
 
-              run.issues[position] = issue.with(mutation: mutation[:key])
+              run.issues[position] = issue.with(mutation: names[index])
               break
             end
           end
@@ -570,7 +573,8 @@ module Featurevisor
         waits = entries.map do |entry|
           next [[]] unless entry.is_a?(Hash)
 
-          own = [entry[:path].is_a?(String) && !entry[:path].empty? ? entry[:path].split(".") : []]
+          # Frozen, since the entry's issue path holds its own path's keys.
+          own = [entry[:path].is_a?(String) && !entry[:path].empty? ? entry[:path].split(".").map { |part| -part } : []]
           Views.inputs_of(entry[:conditions]) { |path| own << path.split(".") }
           own
         end

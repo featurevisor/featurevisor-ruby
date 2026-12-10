@@ -102,7 +102,15 @@ RSpec.describe "Featurevisor::Schemas a schema's evaluation" do
 
     expect(result.issues.map(&:path)).to eq([["state"], ["email"]])
     expect(result.issues.flat_map(&:path)).to all(be_frozen)
+    expect(result.issues.map(&:mutation)).to eq(["unitedStates", nil])
+    expect(result.issues.first.mutation).to be_frozen
     expect(diagnostics).to eq(["module_observer_error"])
+
+    # A check's issue sits at the check's own path, frozen too.
+    check = Featurevisor::Schemas::Refinement.new(key: "never", path: "state", check: ->(_value, _info) { false })
+    checked = s.get("signUp", refine: [check]).validate({ email: "ada@example.com", state: "NY" })
+    expect(checked.issues.map(&:path)).to eq([["state"]])
+    expect(checked.issues.flat_map(&:path)).to all(be_frozen)
   end
 
   it "is a read, not an answer, when describing a field, so nothing is observed" do

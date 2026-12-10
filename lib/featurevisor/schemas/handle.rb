@@ -280,7 +280,7 @@ module Featurevisor
           if issue.mutation.nil?
             { path: issue.path, code: issue.code }.freeze
           else
-            { path: issue.path, code: issue.code, mutation: issue.mutation.is_a?(String) ? -issue.mutation : issue.mutation }.freeze
+            { path: issue.path, code: issue.code, mutation: issue.mutation }.freeze
           end
         end.freeze
         return { reason: "schema_not_found", details: { valid: false, issues: issues }.freeze } unless node
