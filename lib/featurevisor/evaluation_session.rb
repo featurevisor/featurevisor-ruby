@@ -225,21 +225,32 @@ module Featurevisor
         # Keys compared by identity stay so, as the context's own keys.
         copied = value.compare_by_identity? ? {}.compare_by_identity : {}
         value.each_pair do |key, item|
-          path.push(key)
-          copied[key] = copy(item, extras, path, depth + 1, count)
-          path.pop
+          # Values that need nothing beside them are copied here, without a call each.
+          copied[key] = case item
+                        when Integer, Symbol, nil, true, false then item
+                        when String then item.frozen? ? item : item.dup
+                        else
+                          path.push(key)
+                          made = copy(item, extras, path, depth + 1, count)
+                          path.pop
+                          made
+                        end
         end
         copied
       when Array
         raise Unremembered if depth >= MAX_DEPTH || (count[0] += value.length) > MAX_VALUES
-        # A list of integers alone, as ids often are, is checked in C and shared until written.
-        return Array.new(value) if value.all?(Integer)
+
+        # A list of integers alone, as ids often are, or of floats none of which is zero, is
+        # checked in C and shared until written, so comparing it costs nothing.
+        return Array.new(value) if value.all?(Integer) || (value.all?(Float) && !value.include?(0.0))
+        # A list of text alone, such as tags, is copied in one pass, its frozen strings shared.
+        return value.map { |item| item.frozen? ? item : item.dup } if value.all?(String)
 
         copied = Array.new(value.length)
         value.each_with_index do |item, index|
-          copied[index] = if item.is_a?(Integer) || item.is_a?(Symbol) || item.nil? || item == true || item == false ||
-                             (item.is_a?(Float) && !item.zero?)
-                            item
+          copied[index] = case item
+                          when Integer, Symbol, nil, true, false then item
+                          when String then item.frozen? ? item : item.dup
                           else
                             path.push(index)
                             made = copy(item, extras, path, depth + 1, count)

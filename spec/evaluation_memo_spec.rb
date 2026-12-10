@@ -93,6 +93,32 @@ RSpec.describe "The evaluation memo" do
     expect(copies).to eq(1)
   end
 
+  it "tells a rational from the integer it equals, and sees a text in a list of texts changed in place" do
+    changes = {
+      "a Rational swapped for the Integer it equals" => [{ value: Rational(1, 1) }, ->(context) { context[:value] = 1 }],
+      "a text in a list of texts changed in place" => [{ tags: [+"a", "b".freeze] }, ->(context) { context[:tags][0] << "!" }],
+      "a frozen text in a list of texts swapped" => [{ tags: ["a".freeze, "b".freeze] }, ->(context) { context[:tags][1] = "c" }],
+      "a float in a list of floats swapped for -0.0" => [{ scores: [1.5, 0.0] }, ->(context) { context[:scores][1] = -0.0 }],
+      "a value in a hash of many changed in place" => [{ map: (1..50).to_h { |index| ["k#{index}", +"v#{index}"] } },
+                                                       ->(context) { context[:map]["k7"] << "!" }]
+    }
+    changes.each do |name, (context, change)|
+      reads = 0
+      _f, api = setup([{ name: "count", after_evaluation: lambda { |evaluation, _options|
+        reads += 1 if evaluation[:key] == "paid"
+        evaluation
+      } }])
+      api[:evaluate].call({ type: "test", key: "first", context: context }) do |scope|
+        scope.match_conditions([{ feature: "paid" }])
+        # A test writes into the context in place, which a module must never do, to show the memo sees it.
+        change.call(scope.context)
+        scope.match_conditions([{ feature: "paid" }])
+        { reason: "answered" }
+      end
+      expect(reads).to eq(2), name
+    end
+  end
+
   it "remembers a context of up to 10,000 values, and gives up on a larger one by its sizes, before walking it" do
     [[{ list: (1..9_990).to_a }, 1], [{ list: (1..10_000).to_a }, 2], [{ lists: [[1] * 6_000, ["a"] * 6_000] }, 2]].each do |context, expected|
       reads = 0
