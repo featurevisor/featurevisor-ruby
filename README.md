@@ -688,7 +688,7 @@ Schemas are experimental, so their API may change in a minor release, as in Java
 They are a separate gem, released with the same version as the SDK:
 
 ```ruby
-gem 'featurevisor-schemas', '~> 4.1'
+gem 'featurevisor-schemas', '~> 4.3'
 ```
 
 Create it from the SDK instance. Call it `s`, as the SDK instance is `f`:
