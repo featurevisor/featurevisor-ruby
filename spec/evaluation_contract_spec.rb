@@ -207,6 +207,18 @@ RSpec.describe "The evaluation contract" do
       expect(diagnostics.count("module_observer_error")).to eq(2)
     end
 
+    it "lets go of a removed module's record of its observer failing" do
+      f, _api, diagnostics = setup([{ name: "broken", observe_evaluation: ->(_evaluation, _options) { raise "observer failed" } }])
+      provider = -> { f.instance_variable_get(:@datafile) }
+
+      f.is_enabled("paid")
+      expect(provider.call.instance_variable_get(:@observer_failures).length).to eq(1)
+
+      f.remove_module("broken")
+      expect(provider.call.instance_variable_get(:@observer_failures)).to be_empty
+      expect(diagnostics).to eq(["module_observer_error"])
+    end
+
     it "reports a failed observer with its module, the evaluation's type and key and the error, to every subscriber" do
       received = []
       own = []
@@ -275,6 +287,59 @@ RSpec.describe "The evaluation contract" do
       f.get_variable("theme")
 
       expect(evaluations.map { |evaluation| evaluation[:key] }).to eq(%w[paid theme])
+    end
+
+    it "keys a new evaluation an after_evaluation returns before anything observes it, never writing into the module's hash" do
+      returned = []
+      seen = []
+      f, = setup([
+                   { name: "replace", after_evaluation: lambda { |evaluation, _options|
+                     made = evaluation[:type] == "flag" ? { type: "flag", feature_key: evaluation[:feature_key], reason: "rule", enabled: false } : { type: "variable", variable_key: evaluation[:variable_key], reason: "variable_default", variable_value: "dark" }
+                     returned << made
+                     made
+                   } },
+                   { name: "watch", observe_evaluation: ->(evaluation, _options) { seen << [evaluation[:type], evaluation.key?(:key), evaluation[:key]] } }
+                 ])
+
+      flag = f.evaluate_flag("paid")
+      variable = f.evaluate_variable("theme")
+
+      expect(seen).to eq([["flag", true, "paid"], ["variable", true, "theme"]])
+      expect(flag).to include(key: "paid", enabled: false)
+      expect(variable).to include(key: "theme", variable_value: "dark")
+      expect(returned.map { |made| made.key?(:key) }).to eq([false, false])
+    end
+
+    it "gives an observer added while evaluating an evaluation with its key" do
+      seen = []
+      added = false
+      f = nil
+      f, = setup([{ name: "adder", before_evaluation: lambda { |options|
+        if options[:dependency_of] && !added
+          added = true
+          f.add_module(name: "late", observe_evaluation: ->(evaluation, observed) { seen << [evaluation[:key], observed[:source]] })
+        end
+        options
+      } }])
+
+      expect(f.is_enabled("checkout")).to be(true)
+
+      expect(seen).to eq([%w[paid dependency], %w[checkout application]])
+    end
+
+    it "observes a failed before phase with the context the call began with, a getter's, a global variable's and a package's" do
+      contexts = []
+      f, api = setup([
+                       { name: "eu", before_evaluation: ->(options) { options.merge(context: options[:context].merge(region: "eu")) } },
+                       { name: "boom", before_evaluation: ->(_options) { raise "module failed" } },
+                       { name: "watch", observe_evaluation: ->(evaluation, options) { contexts << [evaluation[:type], evaluation[:reason], options[:context].key?(:region)] } }
+                     ])
+
+      f.is_enabled("paid")
+      f.get_variable("theme")
+      api[:evaluate].call({ type: "test", key: "first" }) { |_scope| { reason: "answered" } }
+
+      expect(contexts).to eq([["flag", "error", false], ["variable", "error", false], ["test", "error", false]])
     end
 
     it "gives a detailed getter key even when a module returns a frozen evaluation without one" do
@@ -496,6 +561,53 @@ RSpec.describe "The evaluation contract" do
   end
 
   describe "errors" do
+    it "lets no diagnostic handler or listener that raises a ScriptError stop later observers or escape a getter" do
+      observed = []
+      f = Featurevisor.create_featurevisor(datafile: datafile, log_level: "error", context: { userId: "user-1" },
+                                           on_diagnostic: ->(_diagnostic) { raise NotImplementedError, "handler" })
+      f.on("error", ->(_details) { raise NotImplementedError, "listener" })
+      f.add_module(name: "audit", observe_evaluation: ->(_evaluation, _options) { raise "observer failed" },
+                   setup: ->(api) { api[:on_diagnostic].call(->(_diagnostic) { raise NotImplementedError, "subscription" }, level: "error") })
+      f.add_module(name: "later", observe_evaluation: ->(evaluation, _options) { observed << evaluation[:key] })
+
+      2.times { expect(f.is_enabled("paid")).to be(true) }
+
+      expect(observed).to eq(%w[paid paid])
+    end
+
+    it "lets an interrupt in a dependency's module or observer pass through, and keeps working" do
+      mode = nil
+      f, api = setup([
+                       { name: "stops", before_evaluation: lambda { |options|
+                         raise Interrupt if mode == :before && options[:dependency_of]
+
+                         options
+                       } },
+                       { name: "watch", observe_evaluation: ->(_evaluation, options) { raise Interrupt if mode == :observer && options[:source] == "dependency" } }
+                     ])
+      read = -> { api[:evaluate].call({ type: "test", key: "first" }) { |scope| { reason: "answered", details: scope.match_conditions([{ feature: "paid" }]) } } }
+
+      mode = :before
+      expect { f.is_enabled("checkout") }.to raise_error(Interrupt)
+      expect { read.call }.to raise_error(Interrupt)
+      mode = :observer
+      expect { f.is_enabled("checkout") }.to raise_error(Interrupt)
+      mode = nil
+      expect(f.is_enabled("checkout")).to be(true)
+      expect(read.call[:details]).to be(true)
+    end
+
+    it "reports a variation and a variable whose flag failed while bucketing once each, keeping their defaults" do
+      seen = []
+      f, _api, diagnostics = setup([{ name: "bucket", bucket_key: ->(_options) { raise "bucket key failed" } }, observer(seen)])
+
+      expect(f.get_variable("plain", "limit", {}, default_variable_value: 9)).to eq(9)
+      expect(f.get_variation("plain", {}, default_variation_value: "fallback")).to eq("fallback")
+
+      expect(diagnostics).to eq(%w[evaluation_error evaluation_error])
+      expect(seen).to eq([%w[variable plain error application], %w[variation plain error application]])
+    end
+
     it "fails an evaluation for a ScriptError or a stack overflow a module raises, in every phase" do
       [NotImplementedError, SystemStackError, UncaughtThrowError].each do |kind|
         raises = kind == UncaughtThrowError ? -> { throw :nobody_catches } : -> { raise kind, "module failed" }
@@ -536,6 +648,28 @@ RSpec.describe "The evaluation contract" do
   end
 
   describe "module options" do
+    it "keeps the instance's own state when a module builds its own options, a getter's, a global variable's and a package's" do
+      after = []
+      own = lambda do |options|
+        { type: options[:type], key: options[:key], feature_key: options[:feature_key], variable_key: options[:variable_key],
+          context: options[:context].merge(region: "eu") }.compact
+      end
+      f, api, diagnostics = setup([{ name: "own", before_evaluation: own, after_evaluation: lambda { |evaluation, _options|
+        after << "#{evaluation[:type]} #{evaluation[:key]}"
+        evaluation
+      } }])
+
+      expect(f.evaluate_flag("checkout")).to include(reason: "rule", enabled: true)
+      expect(f.evaluate_variable("theme")).to include(reason: "variable_default", variable_value: "light")
+      evaluation = api[:evaluate].call({ type: "test", key: "first" }) do |scope|
+        { reason: "answered", details: [scope.match_conditions([{ feature: "paid" }]), scope.context[:region]] }
+      end
+
+      expect(evaluation).to eq(type: "test", key: "first", reason: "answered", details: [true, "eu"])
+      expect(after).to eq(["flag paid", "flag checkout", "variable theme", "flag paid", "test first"])
+      expect(diagnostics).to eq([])
+    end
+
     it "lists every option of the SDK's own that modules never see" do
       used = Dir[File.expand_path("../lib/featurevisor/**/*.rb", __dir__)].flat_map do |path|
         File.read(path).scan(/\b(__featurevisor_[a-z_]+)\b/).flatten
@@ -606,61 +740,188 @@ RSpec.describe "The evaluation contract" do
       expect(child.instance_variable_get(:@sticky_variables).length).to eq(400)
     end
 
-    it "runs everything at once on many threads without a read failing or an exception escaping" do
-      f, api, diagnostics = setup([observer([])])
+    it "publishes the membership whole, so a module being added is seen with all its hooks or not at all" do
+      gate = Queue.new
+      go = Queue.new
+      slow = Class.new(Featurevisor::Modules::FeaturevisorModule) do
+        attr_accessor :gate, :go
+
+        # Holds the change while the new membership is being worked out.
+        def bucket_value?
+          if (waiting = @gate)
+            @gate = nil
+            waiting << :inside
+            @go.pop
+          end
+          super
+        end
+      end
+      seen = []
+      mod = slow.new(name: "late", after_evaluation: lambda { |evaluation, _options|
+        seen << :after
+        evaluation.merge(enabled: false)
+      }, observe_evaluation: ->(evaluation, _options) { seen << [:observe, evaluation.key?(:key)] })
+      mod.gate = gate
+      mod.go = go
+      f, = setup
+      adding = Thread.new { f.add_module(mod) }
+      gate.pop
+
+      manager = f.instance_variable_get(:@modules_manager)
+      expect([manager.modules.include?(mod), manager.after_evaluation?, manager.observers]).to eq([false, false, []])
+      expect(f.evaluate_flag("paid")[:enabled]).to be(true)
+      expect(seen).to eq([])
+
+      go << :ok
+      adding.join
+      expect(f.evaluate_flag("paid")[:enabled]).to be(false)
+      expect(seen).to eq([:after, [:observe, true]])
+    end
+
+    it "lets hooks and observers add and remove modules, and set the datafile, the context and sticky values, without a deadlock" do
+      f = nil
+      f, api = setup([{
+                       name: "busy",
+                       before_evaluation: lambda { |options|
+                         f.set_context({ touched: true })
+                         options
+                       },
+                       after_evaluation: lambda { |evaluation, _options|
+                         f.add_module(name: "temporary", observe_evaluation: ->(_evaluation, _options) {})&.call
+                         evaluation
+                       },
+                       observe_evaluation: lambda { |evaluation, _options|
+                         f.set_datafile(datafile("2"), true) if evaluation[:key] == "checkout"
+                         f.set_sticky_features({ other: { enabled: true } })
+                       }
+                     }])
+      result = nil
+      reading = Thread.new do
+        result = [f.is_enabled("checkout"), f.get_variable("theme"),
+                  api[:evaluate].call({ type: "test", key: "first" }) { |scope| { reason: "answered", details: scope.match_conditions([{ feature: "paid" }]) } }[:reason]]
+      end
+
+      expect(reading.join(5)).not_to be_nil
+      expect(result).to eq([true, "light", "answered"])
+    end
+
+    it "keeps every thread's observations its own, with everything changing at once on other threads" do
+      require "featurevisor/schemas"
+      schemas_datafile = lambda do |revision|
+        datafile(revision).merge(schemas: { form: { hash: "h1", type: "object", properties: { name: { type: "string", minLength: 2 } },
+                                                    mutations: [{ key: "paidOnly", conditions: [{ feature: "paid" }],
+                                                                  operations: [{ op: "set", path: %w[properties name minLength], value: 3 }] }] } })
+      end
+      errors = Queue.new
+      f = Featurevisor.create_featurevisor(datafile: schemas_datafile.call("1"), log_level: "error", context: { userId: "user-1" },
+                                           on_diagnostic: ->(diagnostic) { errors << diagnostic[:code] })
+      # Every evaluation yields to the other threads before and after it, so they change
+      # things in the middle of a read, dependencies included.
+      f.add_module(name: "yields", before_evaluation: lambda { |options|
+        Thread.pass
+        options
+      })
+      # Each reader records what it observes itself, and reads once more from inside an observer.
+      f.add_module(name: "recorder", observe_evaluation: lambda { |evaluation, options|
+        Thread.pass
+        list = Thread.current[:seen]
+        list << [evaluation[:type], evaluation[:key], options[:source], evaluation[:reason] == "error"] if list
+      })
+      f.add_module(name: "reentrant", observe_evaluation: lambda { |evaluation, options|
+        next if Thread.current[:inside] || Thread.current[:seen].nil?
+        next unless (evaluation[:key] == "plain" && evaluation[:type] == "variation") || (evaluation[:key] == "paid" && options[:source] == "bulk")
+
+        Thread.current[:inside] = true
+        begin
+          f.is_enabled("paid")
+        ensure
+          Thread.current[:inside] = false
+        end
+      })
+      api = nil
+      f.add_module(name: "@featurevisor/test", setup: ->(module_api) { api = module_api })
+      s = Featurevisor::Schemas.create(f)
+      expected = [
+        %w[flag paid dependency], %w[flag checkout application],
+        %w[variation plain application], %w[flag paid application],
+        %w[variable plain application], %w[variable theme application],
+        %w[flag paid dependency], %w[flag checkout application],
+        %w[flag paid bulk], %w[flag paid application], %w[flag paid dependency], %w[flag checkout bulk],
+        %w[variable theme bulk],
+        %w[flag paid dependency], %w[test first application],
+        %w[flag paid dependency], %w[schema form application]
+      ].map { |row| row + [false] }
+
       failures = Queue.new
-      stop = false
+      writing = true
       readers = 4.times.map do |index|
         Thread.new do
-          count = 0
-          until stop
+          Thread.current[:seen] = []
+          rounds = 0
+          while writing
+            Thread.current[:seen].clear
             child = f.spawn(userId: "user-#{index}")
             values = [
               f.is_enabled("checkout"), f.get_variation("plain"), f.get_variable("plain", "limit"), f.get_variable("theme"),
-              child.is_enabled("beta"), f.get_feature_evaluations({}, %w[paid checkout])["checkout"][:enabled],
+              child.is_enabled("checkout"), f.get_feature_evaluations({}, %w[paid checkout])["checkout"][:enabled],
               child.get_variable_evaluations({}, ["theme"])["theme"],
-              api[:evaluate].call({ type: "test", key: "first" }) { |scope| { reason: "answered", details: scope.match_conditions([{ feature: "paid" }]) } }[:details]
+              api[:evaluate].call({ type: "test", key: "first" }) { |scope| { reason: "answered", details: scope.match_conditions([{ feature: "paid" }]) } }[:details],
+              s.validate("form", { "name" => "ab" }).valid?
             ]
-            failures << [index, values] unless values == [true, "treatment", 5, "light", true, true, "light", true]
-            count += 1
+            failures << [index, :values, values] unless values == [true, "treatment", 5, "light", true, true, "light", true, false]
+            failures << [index, :seen, Thread.current[:seen].dup] unless Thread.current[:seen] == expected
+            rounds += 1
+            # Readers yield each round, so the writers change things between and during their reads.
+            Thread.pass
           end
-          count
+          rounds
         rescue Exception => e # rubocop:disable Lint/RescueException
-          failures << [index, e]
+          failures << [index, e.class, e.message]
           0
         end
       end
-      # Each writer keeps changing what the readers read for about a second, as often as the lock lets it.
-      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 1.0
-      running = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline }
+      # A fixed number of changes each, made while the readers read.
+      changes = 600
       writers = [
         Thread.new do
-          round = 0
-          while running.call
-            remove = f.add_module(name: "flaky-#{round += 1}", observe_evaluation: ->(_evaluation, _options) { raise "observer failed" },
+          changes.times do |round|
+            remove = f.add_module(name: "flaky-#{round}", before_evaluation: ->(options) { options },
+                                  observe_evaluation: ->(_evaluation, _options) { raise "observer failed" },
                                   after_evaluation: ->(evaluation, _options) { evaluation })
             Thread.pass
-            remove&.call
+            round.even? ? remove&.call : f.remove_module("flaky-#{round}")
           end
+          changes
         end,
         Thread.new do
-          round = 0
-          f.set_datafile(datafile((round += 1).to_s), round.even?) && Thread.pass while running.call
+          changes.times do |round|
+            f.set_datafile(schemas_datafile.call((round + 2).to_s), round.even?)
+            Thread.pass
+          end
+          changes
         end,
         Thread.new do
-          round = 0
-          f.set_context({ round: round += 1 }) && Thread.pass while running.call
+          changes.times do |round|
+            f.set_context({ round: round })
+            f.set_sticky_features({ "other-#{round % 5}": { enabled: true } })
+            Thread.pass
+          end
+          changes
         end
       ]
-      writers.each(&:join)
-      stop = true
-      reads = readers.map(&:value)
+      made = writers.map(&:value)
+      writing = false
+      rounds = readers.map(&:value)
 
       collected = []
       collected << failures.pop until failures.empty?
+      codes = []
+      codes << errors.pop until errors.empty?
+      expect(made).to eq([changes] * 3)
       expect(collected).to eq([])
-      expect(reads).to all(be > 0)
-      expect(diagnostics - %w[module_observer_error]).to eq([])
+      expect(rounds).to all(be > 0)
+      expect(codes - %w[module_observer_error]).to eq([])
+      expect(codes).to include("module_observer_error")
     end
   end
 end

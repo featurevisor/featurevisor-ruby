@@ -71,11 +71,14 @@ module Featurevisor
           # The usual read has no modules. Keep its evaluation options intact so
           # it does not allocate two filtered hashes and a merged hash.
           result_options = options
-          if modules_manager&.before_evaluation?
+          membership = modules_manager&.membership
+          if membership&.before_evaluation
             # Modules get a copy without the SDK's own options, so the options the call
-            # began with stay as they were until every module has returned.
-            result_options = modules_manager.run_before_evaluation_modules(public_options(options))
-            result_options = public_options(result_options).merge!(private_options(options))
+            # began with stay as they were until every module has returned. What they
+            # return keeps the SDK's own options and the instance's state, whatever a
+            # module built.
+            result_options = modules_manager.run_before_evaluation_modules(public_options(options), membership)
+            result_options = with_own_state(result_options, options)
           end
           { sticky: :__featurevisor_sticky_features_source,
             sticky_variables: :__featurevisor_sticky_variables_source }.each do |field, source|
@@ -107,11 +110,15 @@ module Featurevisor
             evaluation[:variable_value] = result_options[:default_variable_value]
           end
 
+          # The membership for the after phase, read once it starts, since a module may be
+          # added while evaluating.
+          membership = modules_manager&.membership
+
           # key names the feature read, a redirected one included. It goes on what a
           # module or an observer can see, and a detailed getter sets it for its caller.
           # A value getter's evaluation is seen by nobody, and a ninth entry makes Ruby
           # build a larger hash.
-          if modules_manager && (modules_manager.after_evaluation? || !modules_manager.observers.empty?)
+          if membership && (membership.after_evaluation || !membership.observers.empty?)
             evaluation[:key] = result_options[:feature_key]
           end
 
@@ -120,9 +127,9 @@ module Featurevisor
           # after hook still receives only public options. Only an evaluation that
           # completes reaches them: one that failed while evaluating, such as when a
           # bucket_key hook raised, is seen by observers alone, as every failure is.
-          if modules_manager&.after_evaluation? && evaluation[:reason] != Featurevisor::EvaluationReason::ERROR
+          if membership&.after_evaluation && evaluation[:reason] != Featurevisor::EvaluationReason::ERROR
             evaluation = modules_manager.run_after_evaluation_modules(
-              evaluation, public_options(result_options)
+              evaluation, public_options(result_options), membership
             )
           end
 
@@ -150,7 +157,10 @@ module Featurevisor
       # Observed once the evaluation's session, or its frame in the session, has ended,
       # with the context after every before_evaluation and how it was reached.
       modules_manager = options[:modules_manager]
-      if observed && modules_manager && !modules_manager.observers.empty?
+      if observed && modules_manager && !modules_manager.membership.observers.empty?
+        # An observer added since the after phase began still gets key. An evaluation
+        # without one is the SDK's own, since after_evaluation keys what a module returns.
+        observed[:key] = (named || options)[:feature_key] unless observed.key?(:key)
         modules_manager.observe(observed, (named || options)[:context], source_of(options))
       end
       result
@@ -187,6 +197,18 @@ module Featurevisor
     # The SDK's own options alone, as a new hash.
     def self.private_options(options)
       options.slice(*PRIVATE_OPTIONS)
+    end
+
+    # What a module never replaces in the options it returns: the SDK's own options, and
+    # the instance's state, its datafile, diagnostics and modules.
+    KEPT_OPTIONS = (PRIVATE_OPTIONS + %i[datafile diagnostics modules_manager]).freeze
+    private_constant :KEPT_OPTIONS
+
+    # The options a before_evaluation phase returned, without any of the SDK's own a module
+    # put there, and with the SDK's own and the instance's state from the options the phase
+    # began with, so a module that builds its own options cannot drop or replace them.
+    def self.with_own_state(returned, options)
+      public_options(returned).merge!(options.slice(*KEPT_OPTIONS))
     end
 
     # Main evaluation function
@@ -479,24 +501,30 @@ module Featurevisor
           diagnostics: diagnostics
         })
 
-        # Run bucket key modules
-        bucket_key = modules_manager.run_bucket_key_modules({
-          feature_key: feature_key,
-          context: context,
-          bucket_by: feature[:bucketBy],
-          bucket_key: bucket_key
-        }) if modules_manager&.bucket_key?
+        # Run bucket key modules, with the membership the phase begins with
+        membership = modules_manager&.membership
+        if membership&.bucket_key
+          bucket_key = modules_manager.run_bucket_key_modules({
+            feature_key: feature_key,
+            context: context,
+            bucket_by: feature[:bucketBy],
+            bucket_key: bucket_key
+          }, membership)
+        end
 
         # bucketValue
         bucket_value = Featurevisor::Bucketer.get_bucketed_number(bucket_key)
 
-        # Run bucket value modules
-        bucket_value = modules_manager.run_bucket_value_modules({
-          feature_key: feature_key,
-          bucket_key: bucket_key,
-          context: context,
-          bucket_value: bucket_value
-        }) if modules_manager&.bucket_value?
+        # Run bucket value modules, with the membership the phase begins with
+        membership = modules_manager&.membership
+        if membership&.bucket_value
+          bucket_value = modules_manager.run_bucket_value_modules({
+            feature_key: feature_key,
+            bucket_key: bucket_key,
+            context: context,
+            bucket_value: bucket_value
+          }, membership)
+        end
 
         matched_traffic = nil
         matched_allocation = nil

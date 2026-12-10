@@ -90,17 +90,19 @@ module Featurevisor
     end
 
     class ModulesManager
-      NO_OBSERVERS = [].freeze
-      private_constant :NO_OBSERVERS
+      # The modules at one moment, with whether any takes part in each phase and those
+      # with observe_evaluation alone. Built whole and published with one write whenever
+      # modules change, so a phase reads one membership when it begins, never a mix.
+      Membership = Struct.new(:modules, :before_evaluation, :after_evaluation, :bucket_key, :bucket_value, :observers)
+      EMPTY = Membership.new([].freeze, false, false, false, false, [].freeze).freeze
+      private_constant :EMPTY
 
-      # The modules, and those with observe_evaluation alone, each a list replaced whole
-      # whenever modules change, so a phase iterates the list it read when it began.
-      attr_reader :modules, :observers
+      attr_reader :membership
 
       def initialize(options = {})
         # Guards changes to the membership, never held while a module's code runs.
         @membership_mutex = Mutex.new
-        assign([])
+        @membership = EMPTY
         @on_change = options[:on_change]
         @on_observer_error = options[:on_observer_error]
         @report_diagnostic = options[:report_diagnostic]
@@ -116,7 +118,7 @@ module Featurevisor
         mod = FeaturevisorModule.new(mod) if mod.is_a?(Hash)
         return nil unless mod
 
-        if named_twice?(@modules, mod)
+        if named_twice?(@membership.modules, mod)
           report_duplicate(mod)
           return nil
         end
@@ -142,9 +144,9 @@ module Featurevisor
         # so modules added or removed on other threads at the same time are all kept, and
         # of two with one name added at once, only the first.
         added = @membership_mutex.synchronize do
-          next false if named_twice?(@modules, mod)
+          next false if named_twice?(@membership.modules, mod)
 
-          assign(@modules + [mod])
+          assign(@membership.modules + [mod])
           true
         end
         unless added
@@ -161,7 +163,7 @@ module Featurevisor
       def remove(name_or_module)
         removed = []
         @membership_mutex.synchronize do
-          assign(@modules.reject do |mod|
+          assign(@membership.modules.reject do |mod|
             matches = name_or_module.equal?(mod) || mod.name == name_or_module
             removed << mod if matches
             matches
@@ -175,33 +177,42 @@ module Featurevisor
         end
       end
 
+      def modules
+        @membership.modules
+      end
+
       def get_all
-        @modules
+        @membership.modules
+      end
+
+      # The modules with observe_evaluation.
+      def observers
+        @membership.observers
       end
 
       # Whether any module takes part in a phase. A getter skips a phase no
       # module takes part in, so a module without hooks costs evaluations nothing.
       def before_evaluation?
-        @before_evaluation
+        @membership.before_evaluation
       end
 
       def after_evaluation?
-        @after_evaluation
+        @membership.after_evaluation
       end
 
       def bucket_key?
-        @bucket_key
+        @membership.bucket_key
       end
 
       def bucket_value?
-        @bucket_value
+        @membership.bucket_value
       end
 
       # Every module's before_evaluation in registration order, each given what the one
       # before it returned. One that returns no options, nil or anything but a Hash, fails
       # the evaluation as one that raises does, before the next module runs.
-      def run_before_evaluation_modules(options)
-        @modules.reduce(options) do |result, mod|
+      def run_before_evaluation_modules(options, membership = @membership)
+        membership.modules.reduce(options) do |result, mod|
           next result unless mod.before_evaluation?
 
           changed = mod.call_before_evaluation(result)
@@ -213,14 +224,18 @@ module Featurevisor
 
       # Every module's after_evaluation in registration order. One that returns no
       # evaluation, nil or anything but a Hash, fails the evaluation as one that raises does.
-      def run_after_evaluation_modules(evaluation, options)
-        @modules.reduce(evaluation) do |result, mod|
+      # A new evaluation without a key gets the one the evaluation had, on a copy the SDK
+      # makes as soon as the module returns, so nothing observes it without one and the
+      # module's own hash is never written into.
+      def run_after_evaluation_modules(evaluation, options, membership = @membership)
+        key = evaluation[:key]
+        membership.modules.reduce(evaluation) do |result, mod|
           next result unless mod.after_evaluation?
 
           changed = mod.call_after_evaluation(result, options)
           raise TypeError, "after_evaluation of #{mod.name || "a module"} returned no evaluation" unless changed.is_a?(Hash)
 
-          changed
+          key.nil? || changed.key?(:key) ? changed : changed.merge(key: key)
         end
       end
 
@@ -230,7 +245,7 @@ module Featurevisor
       # a module removed during after_evaluation does not observe. An observer that raises
       # changes nothing, and the ones after it still observe.
       def observe(evaluation, context, source)
-        observers = @observers
+        observers = @membership.observers
         return if observers.empty?
 
         options = { source: source, context: context }.freeze
@@ -241,24 +256,24 @@ module Featurevisor
         end
       end
 
-      def run_bucket_key_modules(options)
+      def run_bucket_key_modules(options, membership = @membership)
         bucket_key = options[:bucket_key]
-        @modules.each do |mod|
+        membership.modules.each do |mod|
           bucket_key = mod.call_bucket_key(options.merge(bucket_key: bucket_key))
         end
         bucket_key
       end
 
-      def run_bucket_value_modules(options)
+      def run_bucket_value_modules(options, membership = @membership)
         bucket_value = options[:bucket_value]
-        @modules.each do |mod|
+        membership.modules.each do |mod|
           bucket_value = mod.call_bucket_value(options.merge(bucket_value: bucket_value))
         end
         bucket_value
       end
 
       def close_all
-        closing = @membership_mutex.synchronize { @modules.tap { assign([]) } }
+        closing = @membership_mutex.synchronize { @membership.modules.tap { assign([]) } }
         @on_change&.call unless closing.empty?
         closing.each do |mod|
           @clear_module_diagnostic_subscriptions.call(mod) if @clear_module_diagnostic_subscriptions
@@ -268,15 +283,17 @@ module Featurevisor
 
       private
 
-      # The list is replaced whole on every change, so the phases are known up front.
+      # Builds the new membership whole, then publishes it with one write. Called with the lock held.
       def assign(modules)
-        @modules = modules.freeze
-        @before_evaluation = modules.any?(&:before_evaluation?)
-        @after_evaluation = modules.any?(&:after_evaluation?)
-        @bucket_key = modules.any?(&:bucket_key?)
-        @bucket_value = modules.any?(&:bucket_value?)
-        observers = modules.select(&:observe_evaluation?)
-        @observers = observers.empty? ? NO_OBSERVERS : observers.freeze
+        modules = modules.freeze
+        @membership = Membership.new(
+          modules,
+          modules.any?(&:before_evaluation?),
+          modules.any?(&:after_evaluation?),
+          modules.any?(&:bucket_key?),
+          modules.any?(&:bucket_value?),
+          modules.select(&:observe_evaluation?).freeze
+        ).freeze
       end
 
       def named_twice?(modules, mod)

@@ -113,6 +113,50 @@ RSpec.describe "Featurevisor::Schemas a schema's evaluation" do
     expect(checked.issues.flat_map(&:path)).to all(be_frozen)
   end
 
+  it "shares details frozen through, down to every issue's path, for issues of every kind" do
+    seen = []
+    df = datafile.merge(schemas: { s: { hash: "abc", type: "object", required: %w[name missing], additionalProperties: false,
+                                        properties: { name: { type: "string", minLength: 3 }, tags: { type: "array", items: { type: "string", maxLength: 2 } },
+                                                      meta: { type: "object", additionalProperties: { type: "integer" } } } } })
+    f = Featurevisor.create_featurevisor(datafile: df, log_level: "fatal")
+    f.add_module(name: "audit", observe_evaluation: ->(evaluation, _options) { seen << evaluation })
+
+    Featurevisor::Schemas.create(f).validate("s", { "name" => +"ab", "tags" => [+"abc"], "meta" => { +"k" => "x" }, +"extra" => 1 })
+
+    details = seen.last[:details]
+    expect(details[:issues].map { |issue| issue[:code] }).to contain_exactly("required", "minLength", "maxLength", "type", "additionalProperties")
+    loose = []
+    walk = lambda do |value, path|
+      loose << path unless value.frozen?
+      case value
+      when Hash then value.each { |key, item| walk.call(item, path + [key]) }
+      when Array then value.each_with_index { |item, index| walk.call(item, path + [index]) }
+      end
+    end
+    walk.call(details, [])
+    expect(loose).to eq([])
+    # The evaluation itself is the module's to replace, so it stays a hash it can copy.
+    expect(seen.last).not_to be_frozen
+  end
+
+  it "keeps the instance's own state when a module builds its own options, so a validation still answers" do
+    after = []
+    own = lambda do |options|
+      { type: options[:type], key: options[:key], feature_key: options[:feature_key], variable_key: options[:variable_key],
+        context: options[:context].merge(region: "eu") }.compact
+    end
+    _f, s, diagnostics = setup({ name: "own", before_evaluation: own, after_evaluation: lambda { |evaluation, _options|
+      after << "#{evaluation[:type]} #{evaluation[:reason]}"
+      evaluation
+    } }, cyclic: false)
+
+    expect(s.validate("signUp", { email: "ada@example.com" }).valid?).to be(true)
+    expect(s.validate("signUp", { email: "a", country: "US" }).issues.map(&:code)).to contain_exactly("required", "minLength")
+
+    expect(after).to eq(["schema valid", "schema invalid"])
+    expect(diagnostics).to eq([])
+  end
+
   it "is a read, not an answer, when describing a field, so nothing is observed" do
     seen = []
     _f, s = setup({ name: "audit", observe_evaluation: ->(evaluation, _options) { seen << evaluation } })

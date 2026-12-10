@@ -129,7 +129,7 @@ module Featurevisor
           failure = scope.instance_variable_get(:@failure)
           raise failure if failure
 
-          evaluation_of(answered, evaluated, type, key)
+          evaluation_of(answered, evaluated, dependencies[:modules_manager], type, key)
         rescue *Modules::CAUGHT => error
           failure = scope.instance_variable_get(:@failure) || error
           report(instance, failure, type, key, "Package evaluation failed")
@@ -138,13 +138,13 @@ module Featurevisor
       end
       # Observed once the evaluation's session has ended, as a getter's is.
       modules_manager = dependencies[:modules_manager]
-      modules_manager.observe(evaluation, context, "application") unless modules_manager.observers.empty?
+      modules_manager.observe(evaluation, context, "application") unless modules_manager.membership.observers.empty?
       evaluation
     end
 
     # The evaluation a block's answer makes, a new hash { type:, key:, reason:, details: },
-    # through every module's after_evaluation.
-    def self.evaluation_of(answered, options, type, key)
+    # through every module's after_evaluation, which the instance's own modules run.
+    def self.evaluation_of(answered, options, modules_manager, type, key)
       reason = answered[:reason] if answered.is_a?(Hash)
       unless reason.is_a?(String)
         # An answer with text keys, or a reason as a symbol, read once the usual shape is not there.
@@ -163,23 +163,25 @@ module Featurevisor
       details = answered[:details]
       details = answered["details"] if details.nil? && !answered.key?(:details)
       evaluation = details.nil? ? { type: type, key: key, reason: reason } : { type: type, key: key, reason: reason, details: details }
-      modules_manager = options[:modules_manager]
-      return evaluation unless modules_manager&.after_evaluation?
+      membership = modules_manager.membership
+      return evaluation unless membership.after_evaluation
 
-      modules_manager.run_after_evaluation_modules(evaluation, Evaluate.public_options(options))
+      modules_manager.run_after_evaluation_modules(evaluation, Evaluate.public_options(options), membership)
     end
     private_class_method :evaluation_of
 
     # Every module's before_evaluation in registration order, as a getter runs them,
-    # keeping the private options and the sticky sources they would otherwise lose.
-    # Modules get a copy without the SDK's own options, and the options are used only
-    # once every module has returned, so a phase in which one raises leaves no change.
+    # keeping the private options, the instance's state and the sticky sources they would
+    # otherwise lose, whatever options a module built. Modules get a copy without the
+    # SDK's own options, and the options are used only once every module has returned,
+    # so a phase in which one raises leaves no change.
     def self.before_modules(options)
       modules_manager = options[:modules_manager]
-      return options unless modules_manager&.before_evaluation?
+      membership = modules_manager.membership
+      return options unless membership.before_evaluation
 
-      evaluated = modules_manager.run_before_evaluation_modules(Evaluate.public_options(options))
-      evaluated = Evaluate.public_options(evaluated).merge!(Evaluate.private_options(options))
+      evaluated = modules_manager.run_before_evaluation_modules(Evaluate.public_options(options), membership)
+      evaluated = Evaluate.with_own_state(evaluated, options)
       { sticky: :__featurevisor_sticky_features_source,
         sticky_variables: :__featurevisor_sticky_variables_source }.each do |field, source|
         next if evaluated[field].equal?(options[field])

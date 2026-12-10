@@ -602,7 +602,7 @@ module Featurevisor
     # The options a bulk getter reads with: the caller's, marked as its own reads, made only
     # when a module observes, since nothing else reads the mark.
     def bulk_options(options)
-      @modules_manager.observers.empty? ? options : (options || {}).merge(BULK)
+      @modules_manager.membership.observers.empty? ? options : (options || {}).merge(BULK)
     end
 
     # A flag's or a variation's evaluation, for a getter that reads its value.
@@ -617,12 +617,15 @@ module Featurevisor
     end
 
     # A detailed evaluation for its caller, with key, which the SDK sets while evaluating
-    # only when a module or an observer sees it. A global variable's has it already.
+    # only when a module or an observer sees it. An evaluation without one is the SDK's
+    # own, since after_evaluation keys what a module returns, so it is written into. A
+    # global variable's key is its own, and is set already.
     def with_key(evaluation)
       return evaluation if !evaluation.is_a?(Hash) || evaluation.key?(:key)
 
-      key = evaluation[:feature_key]
-      evaluation.frozen? ? evaluation.merge(key: key) : evaluation.merge!(key: key)
+      evaluation = evaluation.dup if evaluation.frozen?
+      evaluation[:key] = evaluation.key?(:feature_key) ? evaluation[:feature_key] : evaluation[:variable_key]
+      evaluation
     end
 
     # An observer that raised, reported once per module and datafile revision. The record
@@ -661,9 +664,10 @@ module Featurevisor
         session_options = options[:__featurevisor_prerequisite] ? global_variable_session_options(evaluation_options, options) : evaluation_options
         result = session.run(session_options,
                              prerequisite: options[:__featurevisor_prerequisite]) do
-        if @modules_manager.before_evaluation?
+        membership = @modules_manager.membership
+        if membership.before_evaluation
           # Without any option of the SDK's own a module returned, as a getter's are.
-          evaluation_options = Evaluate.public_options(@modules_manager.run_before_evaluation_modules(evaluation_options))
+          evaluation_options = Evaluate.public_options(@modules_manager.run_before_evaluation_modules(evaluation_options, membership))
         end
         named = evaluation_options
         session.update_current(evaluation_options)
@@ -734,8 +738,9 @@ module Featurevisor
         if !evaluation.key?(:variable_value) && evaluation_options.key?(:default_variable_value)
           evaluation[:variable_value] = evaluation_options[:default_variable_value]
         end
-        if @modules_manager.after_evaluation?
-          evaluation = @modules_manager.run_after_evaluation_modules(evaluation, evaluation_options)
+        membership = @modules_manager.membership
+        if membership.after_evaluation
+          evaluation = @modules_manager.run_after_evaluation_modules(evaluation, evaluation_options, membership)
         end
         # Built only when something receives debug diagnostics.
         if diagnostic_interested?("debug")
@@ -754,7 +759,7 @@ module Featurevisor
         observed = result = evaluation
       end
       # Observed once the evaluation's session, or its frame in the session, has ended.
-      unless observed.nil? || @modules_manager.observers.empty?
+      unless observed.nil? || @modules_manager.membership.observers.empty?
         @modules_manager.observe(observed, named ? named[:context] : asked_context, Evaluate.source_of(options))
       end
       result
@@ -1039,7 +1044,9 @@ module Featurevisor
       }
     end
 
+    # A removed module's subscriptions go, and so does any record of its observer failing.
     def clear_module_diagnostic_subscriptions(mod)
+      @datafile.forget_observer_failure(mod)
       @state_mutex.synchronize do
         @module_diagnostic_subscriptions = @module_diagnostic_subscriptions.reject { |item| item[:module_id] == mod.id }
       end
@@ -1070,7 +1077,7 @@ module Featurevisor
 
         begin
           subscription[:handler].call(diagnostic)
-        rescue => e
+        rescue *Modules::CAUGHT => e
           Kernel.warn("[Featurevisor] Diagnostic handler failed: #{e}")
         end
       end
@@ -1079,7 +1086,7 @@ module Featurevisor
         if should_report_diagnostic?(diagnostic[:level], @diagnostics.level)
           begin
             @on_diagnostic.call(diagnostic)
-          rescue => e
+          rescue *Modules::CAUGHT => e
             Kernel.warn("[Featurevisor] Diagnostic handler failed: #{e}")
           end
         end

@@ -46,7 +46,7 @@ module Featurevisor
       listeners.dup.each do |listener|
         begin
           listener.call(details)
-        rescue => err
+        rescue *Modules::CAUGHT => err
           # Log error but don't stop execution
           warn "Error in event listener: #{err.message}"
         end

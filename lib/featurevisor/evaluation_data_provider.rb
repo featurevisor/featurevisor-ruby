@@ -59,6 +59,11 @@ module Featurevisor
       @package_mutex.synchronize { @observer_failures.key?(mod.id) ? false : (@observer_failures[mod.id] = true) }
     end
 
+    # Lets go of a removed module's record.
+    def forget_observer_failure(mod)
+      @package_mutex.synchronize { @observer_failures.delete(mod.id) } unless @observer_failures.empty?
+    end
+
     # get_regex as one callable, made once, for comparisons that compile patterns.
     def regex_getter
       @get_regex
