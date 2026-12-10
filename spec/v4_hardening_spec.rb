@@ -298,6 +298,14 @@ RSpec.describe "native v4 normalization, sessions and ownership" do
     f&.close
   end
 
+  it "returns nil from get_variation and get_variable with no options when the evaluation raises" do
+    f = Featurevisor.create_featurevisor(datafile: datafile, log_level: "fatal", modules: [{ before_evaluation: ->(_options) { raise "boom" } }])
+    expect(f.get_variation("a", {}, nil)).to be_nil
+    expect(f.get_variable("a", "b", {}, nil)).to be_nil
+  ensure
+    f&.close
+  end
+
   it "skips all sources for a missed gate and returns deliberate null rather than a caller default" do
     source = datafile
     source[:variables][:screen] = { type: "json", compose: "healthy", conditions: [], overrideProgram: [{ key: "wrong", conditions: "*", operations: [{ op: "set", path: [], value: "wrong" }], onMatch: 1, onMiss: 1 }] }

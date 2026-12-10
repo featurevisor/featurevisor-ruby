@@ -35,14 +35,8 @@ module Featurevisor
       dependencies = instance.send(:get_evaluation_dependencies, context || {})
       session = dependencies[:__featurevisor_session] ||= EvaluationSession.new
       session.run({ type: type, __featurevisor_entry_key: key }) { answer(conditions, dependencies, readers, type, key) }
-    rescue StandardError, SystemStackError => error
-      instance.send(:report_diagnostic, {
-        level: "error",
-        code: "evaluation_error",
-        message: "matchConditions failed",
-        original_error: error,
-        details: { type: type, key: key }.compact
-      }, mod)
+    rescue *Modules::CAUGHT => error
+      report(instance, error, type, key, "matchConditions failed")
       false
     end
 
@@ -52,9 +46,14 @@ module Featurevisor
     class Scope
       attr_reader :context
 
-      def initialize(context, match)
-        @context = context
-        @match = match
+      def initialize(instance, dependencies, type, key, strict, failure = nil)
+        @instance = instance
+        @dependencies = dependencies
+        @context = dependencies[:context]
+        @type = type
+        @key = key
+        @strict = strict
+        @failure = failure
       end
 
       # Answers conditions as the module API's match_conditions does, with readers
@@ -62,42 +61,127 @@ module Featurevisor
       # readers each read their own. Calls that read features or variables share the
       # evaluation's one dependency session, which is not safe across threads, so a
       # scope's matches that read them must not run concurrently.
+      #
+      # In evaluate, a condition that cannot be answered, such as one reading a
+      # dependency cycle, fails the whole evaluation: it raises, and so does every
+      # later call, so a package that rescues cannot answer in part. In read, it
+      # does not match and reports evaluation_error.
       def match_conditions(conditions, readers = {})
-        @match.call(conditions, readers)
+        raise @failure if @failure
+
+        PackageConditions.send(:answer, conditions, @dependencies, PackageConditions.send(:reader_map, readers), @type, @key)
+      rescue *Modules::CAUGHT => error
+        if @strict
+          @failure ||= error
+          raise
+        end
+        PackageConditions.send(:report, @instance, error, @type, @key, "matchConditions failed")
+        false
       end
     end
 
-    def self.evaluate(instance, request, mod)
+    # A package's evaluation of one of its entries, for the module API's read and,
+    # strict, its evaluate. The request's context is merged over the instance's and
+    # every module's before_evaluation runs in the evaluation's one dependency session,
+    # then the block runs with the scope. read returns what the block returns.
+    # evaluate keeps the first failure, a module's or a condition's, fails every
+    # condition after it, and answers through after_evaluation and observe_evaluation,
+    # with "error" after any failure.
+    def self.evaluate(instance, request, _mod, strict, &callback)
       request ||= {}
       type = (request[:type] || request["type"]).to_s
       key = request[:key] || request["key"]
-      details = { type: type, key: key }.compact
+      # The evaluation's own options, naming the entry, made once and never shared.
       dependencies = instance.send(:get_evaluation_dependencies, request[:context] || request["context"] || {})
       session = dependencies[:__featurevisor_session] ||= EvaluationSession.new
-      # One session for every condition the package answers in this evaluation.
-      session.run({ type: type, __featurevisor_entry_key: key }) do
-        options = dependencies.merge(type: type, key: key)
-        evaluated = before_modules(instance, options, mod, details)
-        match = lambda do |conditions, readers|
-          answer(conditions, evaluated, reader_map(readers), type, key)
-        rescue StandardError, SystemStackError => error
-          report(instance, error, details, mod, "matchConditions failed")
-          false
+      dependencies[:type] = type
+      dependencies[:key] = key
+      unless strict
+        # One session for every condition the package answers in this evaluation.
+        return session.run({ type: type, __featurevisor_entry_key: key }) do
+          evaluated = begin
+            before_modules(dependencies)
+          rescue *Modules::CAUGHT => error
+            # A read goes on with the options from before the phase.
+            report(instance, error, type, key, "beforeEvaluation failed")
+            dependencies
+          end
+          callback.call(Scope.new(instance, evaluated, type, key, false))
         end
-        yield Scope.new(evaluated[:context], match)
       end
+
+      evaluation = nil
+      context = nil
+      session.run({ type: type, __featurevisor_entry_key: key }) do
+        failure = nil
+        evaluated = begin
+          before_modules(dependencies)
+        rescue *Modules::CAUGHT => error
+          # None of the phase's changes apply, and the evaluation fails.
+          failure = error
+          dependencies
+        end
+        context = evaluated[:context]
+        scope = Scope.new(instance, evaluated, type, key, true, failure)
+        evaluation = begin
+          answered = failure ? nil : callback.call(scope)
+          # A failure, a module's or a condition's, fails the answer whatever the block did with it.
+          failure = scope.instance_variable_get(:@failure)
+          raise failure if failure
+
+          evaluation_of(answered, evaluated, dependencies[:modules_manager], type, key)
+        rescue *Modules::CAUGHT => error
+          failure = scope.instance_variable_get(:@failure) || error
+          report(instance, failure, type, key, "Package evaluation failed")
+          { type: type, key: key, reason: Featurevisor::EvaluationReason::ERROR, error: failure }
+        end
+      end
+      # Observed once the evaluation's session has ended, as a getter's is.
+      modules_manager = dependencies[:modules_manager]
+      modules_manager.observe(evaluation, context, "application") unless modules_manager.membership.observers.empty?
+      evaluation
     end
 
-    # Every module's before_evaluation in registration order, as a getter runs them,
-    # keeping the private options and the sticky sources they would otherwise lose.
-    def self.before_modules(instance, options, mod, details)
-      modules_manager = options[:modules_manager]
-      return options unless modules_manager&.before_evaluation?
+    # The evaluation a block's answer makes, a new hash { type:, key:, reason:, details: },
+    # through every module's after_evaluation, which the instance's own modules run.
+    def self.evaluation_of(answered, options, modules_manager, type, key)
+      reason = answered[:reason] if answered.is_a?(Hash)
+      unless reason.is_a?(String)
+        # An answer with text keys, or a reason as a symbol, read once the usual shape is not there.
+        reason = answered["reason"] if reason.nil? && answered.is_a?(Hash)
+        reason = reason.name if reason.is_a?(Symbol)
+        unless reason.is_a?(String)
+          raise TypeError, "The callback of evaluate for #{type} #{key.to_s.inspect} answered no reason. " \
+                           "Answer { reason:, details: }, or use read for a result that is not an answer."
+        end
+      end
+      # An error is raised, so it has an error, one diagnostic and no after_evaluation.
+      if reason == Featurevisor::EvaluationReason::ERROR
+        raise "The callback of evaluate for #{type} #{key.to_s.inspect} answered error. Raise the error instead."
+      end
 
-      private_options = options.select { |name, _| Evaluate.private_evaluation_option?(name) }
-      public_options = options.reject { |name, _| Evaluate.private_evaluation_option?(name) }
-      evaluated = modules_manager.run_before_evaluation_modules(public_options)
-      evaluated = evaluated.reject { |name, _| Evaluate.private_evaluation_option?(name) }.merge(private_options)
+      details = answered[:details]
+      details = answered["details"] if details.nil? && !answered.key?(:details)
+      evaluation = details.nil? ? { type: type, key: key, reason: reason } : { type: type, key: key, reason: reason, details: details }
+      membership = modules_manager.membership
+      return evaluation unless membership.after_evaluation
+
+      modules_manager.run_after_evaluation_modules(evaluation, Evaluate.public_options(options), membership)
+    end
+    private_class_method :evaluation_of
+
+    # Every module's before_evaluation in registration order, as a getter runs them,
+    # keeping the private options, the instance's state and the sticky sources they would
+    # otherwise lose, whatever options a module built. Modules get a copy without the
+    # SDK's own options, and the options are used only once every module has returned,
+    # so a phase in which one raises leaves no change.
+    def self.before_modules(options)
+      modules_manager = options[:modules_manager]
+      membership = modules_manager.membership
+      return options unless membership.before_evaluation
+
+      evaluated = modules_manager.run_before_evaluation_modules(Evaluate.public_options(options), membership)
+      evaluated = Evaluate.with_own_state(evaluated, options)
       { sticky: :__featurevisor_sticky_features_source,
         sticky_variables: :__featurevisor_sticky_variables_source }.each do |field, source|
         next if evaluated[field].equal?(options[field])
@@ -106,26 +190,26 @@ module Featurevisor
         evaluated[source] = -> { replacement }
       end
       evaluated
-    rescue StandardError => error
-      report(instance, error, details, mod, "beforeEvaluation failed")
-      options
     end
     private_class_method :before_modules
 
-    def self.report(instance, error, details, mod, message)
+    # One evaluation_error, which reaches every diagnostic subscriber, the calling module's own included.
+    def self.report(instance, error, type, key, message)
       instance.send(:report_diagnostic, {
         level: "error",
         code: "evaluation_error",
         message: message,
         original_error: error,
-        details: details
-      }, mod)
+        details: key.nil? ? { type: type } : { type: type, key: key }
+      })
     end
     private_class_method :report
 
     # A package's readers by symbol, as conditions name them.
     def self.reader_map(readers)
       return EMPTY_READERS if readers.nil? || readers.empty?
+      # Symbol keys, as a package usually gives them, need no copy.
+      return readers if readers.all? { |name, _| name.is_a?(Symbol) }
 
       readers.transform_keys(&:to_sym)
     end

@@ -136,7 +136,7 @@ RSpec.describe "a package's conditions" do
     # Only the new set of readers checked them again, a group and its members.
     expect(checked - before).to eq(2)
     # Within a package evaluation too.
-    api[:evaluate].call({ type: "schema", key: "signUp" }) do |scope|
+    api[:read].call({ type: "schema", key: "signUp" }) do |scope|
       expect(scope.match_conditions(conditions)).to be(false)
       conditions["or"][0]["operator"] = "equals"
       expect(scope.match_conditions(conditions)).to be(true)
@@ -219,7 +219,7 @@ RSpec.describe "a package's conditions" do
     # Reached, as an or whose earlier branch matched never reaches it.
     [{ not: ["future"] }, { or: ["future", "dutch"] }, ["dutch", { not: [{ not: ["future"] }] }]].each do |conditions|
       expect(api[:match_conditions].call(conditions, {})).to be(false), conditions.inspect
-      expect(api[:evaluate].call({ type: "schema", key: "s" }) { |scope| scope.match_conditions(conditions) }).to be(false)
+      expect(api[:read].call({ type: "schema", key: "s" }) { |scope| scope.match_conditions(conditions) }).to be(false)
     end
     expect(api[:match_conditions].call({ not: ["dutch"] }, { country: "de" })).to be(true)
     expect(api[:match_conditions].call({ or: ["dutch", "future"] }, {})).to be(true)
@@ -246,7 +246,7 @@ RSpec.describe "a package's conditions" do
       { attribute: "country", operator: "notEquals", valueFrom: { input: "second" } }
     ]
     wrong = Queue.new
-    api[:evaluate].call({ type: "schema", key: "s" }) do |scope|
+    api[:read].call({ type: "schema", key: "s" }) do |scope|
       8.times.map do |index|
         Thread.new do
           readers = { input: ->(_path) { Thread.pass; index } }
@@ -301,7 +301,7 @@ RSpec.describe "a package's conditions" do
     value = { "guests" => 5000, "total" => 10 }
     readers = { "input" => ->(path) { value.key?(path) ? value[path] : Featurevisor::Conditions.missing_value } }
     match = lambda do |conditions, context = {}|
-      api[:evaluate].call({ type: "schema", key: "booking", context: context }) { |scope| scope.match_conditions(conditions, readers) }
+      api[:read].call({ type: "schema", key: "booking", context: context }) { |scope| scope.match_conditions(conditions, readers) }
     end
     expect(match.call({ input: "guests", operator: "greaterThan", valueFrom: { variable: "limit" } })).to be(true)
     expect(reads).to include(["variable", nil, "limit", { type: "schema", key: "booking" }])
@@ -495,7 +495,7 @@ RSpec.describe "a package's conditions" do
     it "reads each call through its own readers when one scope is matched from several threads" do
       _f, api, = setup_api
       wrong = Queue.new
-      api[:evaluate].call({ type: "schema", key: "s" }) do |scope|
+      api[:read].call({ type: "schema", key: "s" }) do |scope|
         8.times.map do |index|
           Thread.new do
             readers = { "input" => ->(_path) { Thread.pass; index } }

@@ -18,7 +18,7 @@ Gem::Specification.new do |spec|
     "rubygems_mfa_required" => "true"
   }
 
-  spec.files = %w[lib/featurevisor-schemas.rb lib/featurevisor/schemas.rb] + Dir.glob("lib/featurevisor/schemas/*.rb") + %w[README.md LICENSE]
+  spec.files = %w[lib/featurevisor-schemas.rb lib/featurevisor/schemas.rb] + Dir.glob("lib/featurevisor/schemas/*.rb") + %w[README.md RELEASE_NOTES.md LICENSE]
   spec.require_paths = ["lib"]
 
   spec.add_dependency "featurevisor", "= #{Featurevisor::VERSION}"

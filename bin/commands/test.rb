@@ -296,7 +296,9 @@ module FeaturevisorCLI
                 end
               end,
               after_evaluation: ->(evaluation, _evaluation_options) do
-                record_coverage_selection(evaluation, assertion, set) if @options.coverage && !(datafile[:_segment_test_keys] || {}).value?(evaluation[:feature_key].to_s)
+                # A package's evaluation, such as a schema validation, selects no feature.
+                getter = Featurevisor::EVALUATION_TYPES.include?(evaluation[:type])
+                record_coverage_selection(evaluation, assertion, set) if getter && @options.coverage && !(datafile[:_segment_test_keys] || {}).value?(evaluation[:feature_key].to_s)
                 evaluation
               end
             }

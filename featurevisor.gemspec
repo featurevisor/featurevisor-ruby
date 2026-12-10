@@ -18,7 +18,7 @@ Gem::Specification.new do |spec|
     "rubygems_mfa_required" => "true"
   }
 
-  spec.files         = (Dir.glob("lib/**/*") + Dir.glob("bin/**/*") + %w[README.md LICENSE]).reject do |file|
+  spec.files         = (Dir.glob("lib/**/*") + Dir.glob("bin/**/*") + %w[README.md RELEASE_NOTES.md LICENSE]).reject do |file|
     file == "lib/featurevisor/openfeature_provider.rb" || file == "lib/featurevisor-openfeature.rb" ||
       file == "lib/featurevisor-schemas.rb" || file == "lib/featurevisor/schemas.rb" || file.start_with?("lib/featurevisor/schemas/")
   end

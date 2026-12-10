@@ -8,13 +8,24 @@ module Featurevisor
     module Views
       module_function
 
-      # Applies a node's mutations whose conditions match the value at it, in the schema's package evaluation.
-      def adjuster(match, resolver)
+      # Applies a node's mutations whose conditions match the value at it, in the schema's
+      # package evaluation. A node whose mutations cannot be applied stays as it is, since a
+      # view describes a form and validating reports the failure. In a validation,
+      # fail_closed, a condition that fails is raised instead, so the walk stops: the value
+      # fails closed, and nothing words issues the caller never gets.
+      def adjuster(match, resolver, fail_closed = false)
         lambda do |node, value|
           next node unless Engine.mutations?(node)
 
           begin
-            Engine.mutated_rules(node, Engine.matching_mutations(node, value, match), resolver)
+            matched = Engine.matching_mutations(node, value, match)
+          rescue *Modules::CAUGHT
+            raise if fail_closed
+
+            next node
+          end
+          begin
+            Engine.mutated_rules(node, matched, resolver)
           rescue StandardError
             node
           end

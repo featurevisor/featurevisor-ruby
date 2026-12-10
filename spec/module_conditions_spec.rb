@@ -92,7 +92,7 @@ RSpec.describe "match_conditions on the module API" do
     }
     api = setup_api([geo])
 
-    result = api[:evaluate].call({ type: "schema", key: "signUp", context: { country: "de" } }) do |scope|
+    result = api[:read].call({ type: "schema", key: "signUp", context: { country: "de" } }) do |scope|
       {
         country: scope.context[:country],
         dutch: scope.match_conditions("dutch"),

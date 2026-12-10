@@ -28,7 +28,8 @@ module Featurevisor
         return VALUES if text == "*"
         return Step.new(:index, nil, text.to_i) if INDEX.match?(text)
 
-        Step.new(:key, name, nil)
+        # Frozen, since an issue's path can hold it.
+        Step.new(:key, -name, nil)
       end
 
       # Whether parse reads a key as that one key, so 2fa does and 2, * and a.b do not.

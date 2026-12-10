@@ -22,6 +22,7 @@ Gem::Specification.new do |spec|
     lib/featurevisor-openfeature.rb
     lib/featurevisor/openfeature_provider.rb
     README.md
+    RELEASE_NOTES.md
     LICENSE
   ]
   spec.require_paths = ["lib"]

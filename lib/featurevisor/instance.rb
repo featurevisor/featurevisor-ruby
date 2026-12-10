@@ -41,6 +41,9 @@ module Featurevisor
       @closed = false
       @evaluation_generation = 0
       @datafile_mutex = Mutex.new
+      # Guards merges into the context and the sticky maps, so several threads merging at
+      # once lose no update. Never held while application code runs.
+      @state_mutex = Mutex.new
       @module_diagnostic_subscriptions = []
 
       # datafile
@@ -54,6 +57,7 @@ module Featurevisor
         report_diagnostic: method(:report_diagnostic),
         module_api_factory: method(:create_module_api),
         on_change: method(:invalidate_evaluation_memo),
+        on_observer_error: method(:observer_failed),
         clear_module_diagnostic_subscriptions: method(:clear_module_diagnostic_subscriptions)
       )
 
@@ -92,6 +96,9 @@ module Featurevisor
       details.merge!(nested_details) if nested_details.is_a?(Hash)
       if details.key?(:feature_key) && details.key?(:reason)
         evaluation = details.dup
+        # key, as the evaluation the caller gets has it, set here for diagnostics reported
+        # while evaluating, before it is set.
+        evaluation[:key] = evaluation[:feature_key] unless evaluation.key?(:key)
         details = {
           featureKey: evaluation[:feature_key],
           variableKey: evaluation[:variable_key],
@@ -181,19 +188,14 @@ module Featurevisor
     # @param sticky [Hash] Sticky features
     # @param replace [Boolean] Whether to replace existing sticky features
     def set_sticky_features(sticky, replace = false)
-      previous_sticky_features = @sticky_features || {}
-
-      if replace
-        @sticky_features = sticky
-      else
-        @sticky_features = {
-          **@sticky_features,
-          **sticky
-        }
+      previous_sticky_features, current = @state_mutex.synchronize do
+        previous = @sticky_features || {}
+        @sticky_features = replace ? sticky : { **previous, **sticky }
+        @evaluation_generation += 1
+        [previous, @sticky_features]
       end
 
-      params = Featurevisor::Events.get_params_for_sticky_features_set_event(previous_sticky_features, @sticky_features, replace)
-      @evaluation_generation += 1
+      params = Featurevisor::Events.get_params_for_sticky_features_set_event(previous_sticky_features, current, replace)
 
       report_diagnostic(
         level: "info",
@@ -205,10 +207,13 @@ module Featurevisor
     end
 
     def set_sticky_variables(sticky, replace = false)
-      previous = @sticky_variables || {}
-      @sticky_variables = replace ? sticky : { **@sticky_variables, **sticky }
-      @evaluation_generation += 1
-      params = Featurevisor::Events.get_params_for_sticky_variables_set_event(previous, @sticky_variables, replace)
+      previous, current = @state_mutex.synchronize do
+        before = @sticky_variables || {}
+        @sticky_variables = replace ? sticky : { **before, **sticky }
+        @evaluation_generation += 1
+        [before, @sticky_variables]
+      end
+      params = Featurevisor::Events.get_params_for_sticky_variables_set_event(previous, current, replace)
       report_diagnostic(level: "info", code: "sticky_variables_set", message: "Sticky variables set", details: params)
       @emitter.trigger("sticky_variables_set", params)
     end
@@ -254,7 +259,7 @@ module Featurevisor
     end
 
     def invalidate_evaluation_memo
-      @evaluation_generation += 1
+      @state_mutex.synchronize { @evaluation_generation += 1 }
     end
     private :invalidate_evaluation_memo
 
@@ -291,19 +296,19 @@ module Featurevisor
     # @param context [Hash] Context to set
     # @param replace [Boolean] Whether to replace existing context
     def set_context(context, replace = false)
-      previous = @context
-      if replace
-        @context = context
-      else
-        @context = { **@context, **context }
+      # A new hash, never one an evaluation or an observer already holds changed in place.
+      previous, current = @state_mutex.synchronize do
+        before = @context
+        @context = replace ? context : { **before, **context }
+        @evaluation_generation += 1
+        [before, @context]
       end
-      @evaluation_generation += 1
 
-      details = { context: @context, replaced: replace }
+      details = { context: current, replaced: replace }
       # Only a listener or a debug diagnostic receiver reads the changed keys, so
       # only then are they worked out.
       if @emitter.listeners["context_set"]&.any? || diagnostic_interested?("debug", nil)
-        details[:keys] = Events.get_changed_context_keys(previous, @context, replace ? nil : context)
+        details[:keys] = Events.get_changed_context_keys(previous, current, replace ? nil : context)
       end
       @emitter.trigger("context_set", details)
 
@@ -348,12 +353,7 @@ module Featurevisor
     # @param options [Hash] Override options
     # @return [Hash] Evaluation result
     def evaluate_flag(feature_key, context = {}, options = {})
-      Featurevisor::Evaluate.evaluate_with_modules(
-        get_evaluation_dependencies(context, options).merge(
-          type: "flag",
-          feature_key: feature_key
-        )
-      )
+      with_key(read_feature("flag", feature_key, context, options))
     end
 
     # Check if a feature is enabled
@@ -363,7 +363,7 @@ module Featurevisor
     # @return [Boolean] True if feature is enabled
     def is_enabled(feature_key, context = {}, options = {})
       begin
-        evaluation = evaluate_flag(feature_key, context, options)
+        evaluation = read_feature("flag", feature_key, context, options)
         evaluation[:enabled] == true
       rescue => e
         raise if e.is_a?(RequirementError) && options[:__featurevisor_prerequisite]
@@ -378,12 +378,7 @@ module Featurevisor
     # @param options [Hash] Override options
     # @return [Hash] Evaluation result
     def evaluate_variation(feature_key, context = {}, options = {})
-      Featurevisor::Evaluate.evaluate_with_modules(
-        get_evaluation_dependencies(context, options).merge(
-          type: "variation",
-          feature_key: feature_key
-        )
-      )
+      with_key(read_feature("variation", feature_key, context, options))
     end
 
     # Get variation value
@@ -393,7 +388,7 @@ module Featurevisor
     # @return [String, nil] Variation value or nil
     def get_variation(feature_key, context = {}, options = {})
       begin
-        evaluation = evaluate_variation(feature_key, context, options)
+        evaluation = read_feature("variation", feature_key, context, options)
 
         if evaluation.key?(:variation_value)
           evaluation[:variation_value]
@@ -403,9 +398,9 @@ module Featurevisor
           nil
         end
       rescue => e
-        raise if e.is_a?(RequirementError) && options[:__featurevisor_prerequisite]
+        raise if e.is_a?(RequirementError) && options.is_a?(Hash) && options[:__featurevisor_prerequisite]
         report_diagnostic(level: "error", code: "evaluation_error", message: "getVariation failed", originalError: e, details: { featureKey: feature_key })
-        nil
+        options.is_a?(Hash) ? options[:default_variation_value] : nil
       end
     end
 
@@ -416,19 +411,24 @@ module Featurevisor
     # @param options [Hash] Override options
     # @return [Hash] Evaluation result
     def evaluate_variable(feature_or_variable_key, variable_key_or_context = nil, context_or_options = {}, options = {})
+      with_key(variable_evaluation(feature_or_variable_key, variable_key_or_context, context_or_options, options))
+    end
+
+    # A feature's variable's evaluation, or a global variable's, for a getter that reads its value.
+    def variable_evaluation(feature_or_variable_key, variable_key_or_context = nil, context_or_options = {}, options = {})
       if variable_key_or_context.nil? || variable_key_or_context.is_a?(Hash)
         context = variable_key_or_context || {}
         return evaluate_variable_without_feature(feature_or_variable_key, context, context_or_options)
       end
 
-      Featurevisor::Evaluate.evaluate_with_modules(
-        get_evaluation_dependencies(context_or_options, options).merge(
-          type: "variable",
-          feature_key: feature_or_variable_key,
-          variable_key: variable_key_or_context
-        )
-      )
+      dependencies = get_evaluation_dependencies(context_or_options, options)
+      dependencies[:type] = "variable"
+      dependencies[:feature_key] = feature_or_variable_key
+      dependencies[:variable_key] = variable_key_or_context
+      dependencies[:__featurevisor_session] ||= EvaluationSession.new
+      Featurevisor::Evaluate.evaluate_with_modules(dependencies)
     end
+    private :variable_evaluation
 
     # Get variable value
     # @param feature_key [String] Feature key
@@ -438,7 +438,7 @@ module Featurevisor
     # @return [Object, nil] Variable value or nil
     def get_variable(feature_or_variable_key, variable_key_or_context = nil, context_or_options = {}, options = {})
       begin
-        evaluation = evaluate_variable(feature_or_variable_key, variable_key_or_context, context_or_options, options)
+        evaluation = variable_evaluation(feature_or_variable_key, variable_key_or_context, context_or_options, options)
 
         if evaluation.key?(:variable_value)
           variable_type = evaluation.dig(:variable_schema, :type) || evaluation.dig(:variable, :type)
@@ -457,7 +457,7 @@ module Featurevisor
         getter_options = variable_key_or_context.is_a?(String) ? options : context_or_options
         raise if e.is_a?(RequirementError) && getter_options[:__featurevisor_prerequisite]
         report_diagnostic(level: "error", code: "evaluation_error", message: "getVariable failed", originalError: e, details: { variableKey: variable_key_or_context || feature_or_variable_key })
-        nil
+        getter_options.is_a?(Hash) ? getter_options[:default_variable_value] : nil
       end
     end
 
@@ -544,6 +544,10 @@ module Featurevisor
     # @param options [Hash] Override options
     # @return [Hash] All evaluations
     def get_feature_evaluations(context = {}, feature_keys = [], options = {})
+      # The reads it makes itself are bulk reads, marked in the options it reads with,
+      # which observers alone tell apart, never on the instance, so a read a module or
+      # another thread makes meanwhile is that code's own.
+      options = bulk_options(options)
       result = {}
 
       keys = feature_keys.size > 0 ? feature_keys : @datafile.get_feature_keys
@@ -585,11 +589,59 @@ module Featurevisor
     end
 
     def get_variable_evaluations(context = {}, variable_keys = [], options = {})
+      options = bulk_options(options)
       keys = variable_keys.empty? ? @datafile.get_variable_keys : variable_keys
       keys.to_h { |key| [key, get_variable(key.to_s, context, options)] }
     end
 
     private
+
+    BULK = { __featurevisor_bulk: true }.freeze
+    private_constant :BULK
+
+    # The options a bulk getter reads with: the caller's, marked as its own reads, made only
+    # when a module observes, since nothing else reads the mark.
+    def bulk_options(options)
+      @modules_manager.membership.observers.empty? ? options : (options || {}).merge(BULK)
+    end
+
+    # A flag's or a variation's evaluation, for a getter that reads its value.
+    def read_feature(type, feature_key, context, options)
+      # The dependencies are made for this read alone, so it names itself in them, and a
+      # public read starts its session there.
+      dependencies = get_evaluation_dependencies(context, options)
+      dependencies[:type] = type
+      dependencies[:feature_key] = feature_key
+      dependencies[:__featurevisor_session] ||= EvaluationSession.new
+      Featurevisor::Evaluate.evaluate_with_modules(dependencies)
+    end
+
+    # A detailed evaluation for its caller, with key, which the SDK sets while evaluating
+    # only when a module or an observer sees it. An evaluation without one is the SDK's
+    # own, since after_evaluation keys what a module returns, so it is written into. A
+    # global variable's key is its own, and is set already.
+    def with_key(evaluation)
+      return evaluation if !evaluation.is_a?(Hash) || evaluation.key?(:key)
+
+      evaluation = evaluation.dup if evaluation.frozen?
+      evaluation[:key] = evaluation.key?(:feature_key) ? evaluation[:feature_key] : evaluation[:variable_key]
+      evaluation
+    end
+
+    # An observer that raised, reported once per module and datafile revision. The record
+    # belongs to the datafile, so a new one starts it over and nothing needs clearing.
+    def observer_failed(mod, evaluation, error)
+      return unless @datafile.first_observer_failure?(mod)
+
+      report_diagnostic(
+        level: "error",
+        code: "module_observer_error",
+        message: "observeEvaluation failed",
+        module_name: mod.name,
+        original_error: error,
+        details: { type: evaluation[:type], key: evaluation[:key] }
+      )
+    end
 
     def evaluate_variable_without_feature(variable_key, context = {}, options = {})
       evaluation_options = {
@@ -597,6 +649,12 @@ module Featurevisor
         variable_key: variable_key.to_s,
         context: options[:__featurevisor_effective_context] ? context : get_context(context)
       }
+      # A failed evaluation is named as asked, from the call's own key and starting context,
+      # until every before_evaluation has returned, and after the modules once they have.
+      asked_key = evaluation_options[:variable_key]
+      asked_context = evaluation_options[:context]
+      named = nil
+      observed = nil
       session = options[:__featurevisor_session] || EvaluationSession.new
       evaluation_options[:dependency_of] = session.dependency_of if options[:__featurevisor_prerequisite]
       evaluation_options[:dependency_purpose] = options[:dependency_purpose] || "condition" if options[:__featurevisor_prerequisite]
@@ -604,16 +662,19 @@ module Featurevisor
       begin
         # Only prerequisite entries fingerprint effective dependency inputs.
         session_options = options[:__featurevisor_prerequisite] ? global_variable_session_options(evaluation_options, options) : evaluation_options
-        return session.run(session_options,
-                           prerequisite: options[:__featurevisor_prerequisite]) do
-        if @modules_manager.before_evaluation?
-          evaluation_options = @modules_manager.run_before_evaluation_modules(evaluation_options)
+        result = session.run(session_options,
+                             prerequisite: options[:__featurevisor_prerequisite]) do
+        membership = @modules_manager.membership
+        if membership.before_evaluation
+          # Without any option of the SDK's own a module returned, as a getter's are.
+          evaluation_options = Evaluate.public_options(@modules_manager.run_before_evaluation_modules(evaluation_options, membership))
         end
+        named = evaluation_options
         session.update_current(evaluation_options)
         resolved_key = evaluation_options[:variable_key]
         variable = @datafile.get_global_variable(resolved_key)
         sticky = options[:__featurevisor_sticky_variables_source]&.call || options[:__featurevisor_child_sticky_variables] || @sticky_variables
-        evaluation = { type: "variable", variable_key: resolved_key, reason: Featurevisor::EvaluationReason::VARIABLE_NOT_FOUND }
+        evaluation = { type: "variable", key: resolved_key, variable_key: resolved_key, reason: Featurevisor::EvaluationReason::VARIABLE_NOT_FOUND }
 
         if sticky.key?(resolved_key) || sticky.key?(resolved_key.to_sym)
           sticky_value = sticky.key?(resolved_key) ? sticky[resolved_key] : sticky[resolved_key.to_sym]
@@ -677,21 +738,33 @@ module Featurevisor
         if !evaluation.key?(:variable_value) && evaluation_options.key?(:default_variable_value)
           evaluation[:variable_value] = evaluation_options[:default_variable_value]
         end
-        if @modules_manager.after_evaluation?
-          evaluation = @modules_manager.run_after_evaluation_modules(evaluation, evaluation_options)
+        membership = @modules_manager.membership
+        if membership.after_evaluation
+          evaluation = @modules_manager.run_after_evaluation_modules(evaluation, evaluation_options, membership)
         end
-        report_diagnostic(level: "debug", code: evaluation[:reason], message: "Global variable evaluated", details: evaluation)
-        evaluation
+        # Built only when something receives debug diagnostics.
+        if diagnostic_interested?("debug")
+          report_diagnostic(level: "debug", code: evaluation[:reason], message: "Global variable evaluated", details: evaluation)
         end
-      rescue => e
+        observed = evaluation
+        end
+      rescue *Modules::CAUGHT => e
         raise if e.is_a?(RequirementError) && options[:__featurevisor_prerequisite]
-        evaluation = { type: "variable", variable_key: evaluation_options[:variable_key],
+        failed_key = named ? named[:variable_key] : asked_key
+        evaluation = { type: "variable", key: failed_key, variable_key: failed_key,
                        reason: Featurevisor::EvaluationReason::ERROR, error: e }
         session.remember(global_variable_session_options(evaluation_options, options).merge(__featurevisor_prerequisite: true), evaluation) if options[:__featurevisor_prerequisite]
         report_diagnostic(level: "error", code: "evaluation_error", message: "Global variable evaluation failed",
                           originalError: e, details: evaluation)
-        evaluation
+        # The call's default applies whatever failed, as for a feature's variable.
+        Evaluate.with_default(evaluation, evaluation_options)
+        observed = result = evaluation
       end
+      # Observed once the evaluation's session, or its frame in the session, has ended.
+      unless observed.nil? || @modules_manager.membership.observers.empty?
+        @modules_manager.observe(observed, named ? named[:context] : asked_context, Evaluate.source_of(options))
+      end
+      result
     end
 
     def global_variable_session_options(evaluation_options, options)
@@ -856,6 +929,7 @@ module Featurevisor
         dependencies[:dependency_of] = options[:__featurevisor_session].dependency_of if options[:__featurevisor_prerequisite] && options[:__featurevisor_session]
         dependencies[:default_variation_value] = options[:default_variation_value] if options.key?(:default_variation_value)
         dependencies[:default_variable_value] = options[:default_variable_value] if options.key?(:default_variable_value)
+        dependencies[:__featurevisor_bulk] = true if options[:__featurevisor_bulk]
       end
     end
 
@@ -933,8 +1007,13 @@ module Featurevisor
             handler: handler,
             level: options[:level] || options[:log_level] || "info"
           }
-          @module_diagnostic_subscriptions << subscription
-          -> { @module_diagnostic_subscriptions.reject! { |item| item[:id] == subscription[:id] } }
+          # Replaced whole under the lock, so a report on another thread reads a complete list.
+          @state_mutex.synchronize { @module_diagnostic_subscriptions += [subscription] }
+          lambda do
+            @state_mutex.synchronize do
+              @module_diagnostic_subscriptions = @module_diagnostic_subscriptions.reject { |item| item[:id] == subscription[:id] }
+            end
+          end
         end,
         report_diagnostic: ->(diagnostic) { report_diagnostic(diagnostic, mod) },
         # An entry of a datafile section, such as ("schemas", "signUp"), as stored with symbol keys, so treat it as read only.
@@ -947,18 +1026,32 @@ module Featurevisor
         match_conditions: lambda do |conditions, context = {}, options = {}|
           PackageConditions.match(instance, conditions, context, options, mod)
         end,
-        # Evaluates a package's own entry as a getter evaluates a feature: every
-        # module's before_evaluation runs first, with type and key naming the entry,
-        # and the block answers conditions with the context the modules leave, in
-        # one dependency session. The block's result is returned.
+        # Answers for a package's own entry as a getter answers for a flag, through every
+        # phase: every module's before_evaluation, with type and key naming the entry, then
+        # the block, which answers conditions with the context the modules leave in one
+        # dependency session and returns { reason:, details: }, then every module's
+        # after_evaluation and observe_evaluation. Returns the evaluation, { type:, key:,
+        # reason:, details: }, or reason "error" with :error after any failure. To fail,
+        # raise. Build the package's result from what comes back.
         evaluate: lambda do |request, callback = nil, &block|
-          PackageConditions.evaluate(instance, request, mod, &(callback || block))
+          PackageConditions.evaluate(instance, request, mod, true, &(callback || block))
+        end,
+        # Reads a package's own entry without answering for it, such as a field's
+        # description: before_evaluation and the scope as evaluate has them, and the
+        # block's result returned as it is. No after_evaluation runs and nothing is
+        # observed, and a condition that fails fails only itself.
+        read: lambda do |request, callback = nil, &block|
+          PackageConditions.evaluate(instance, request, mod, false, &(callback || block))
         end
       }
     end
 
+    # A removed module's subscriptions go, and so does any record of its observer failing.
     def clear_module_diagnostic_subscriptions(mod)
-      @module_diagnostic_subscriptions.reject! { |item| item[:module_id] == mod.id }
+      @datafile.forget_observer_failure(mod)
+      @state_mutex.synchronize do
+        @module_diagnostic_subscriptions = @module_diagnostic_subscriptions.reject { |item| item[:module_id] == mod.id }
+      end
     end
 
     def report_diagnostic(diagnostic, source_module = nil)
@@ -980,13 +1073,13 @@ module Featurevisor
       diagnostic.select! { |key, _| %i[level code message module moduleName originalError details].include?(key) }
       diagnostic[:details] = details
 
-      @module_diagnostic_subscriptions.dup.each do |subscription|
+      @module_diagnostic_subscriptions.each do |subscription|
         next if source_module && subscription[:module_id] == source_module.id
         next unless should_report_diagnostic?(diagnostic[:level], subscription[:level])
 
         begin
           subscription[:handler].call(diagnostic)
-        rescue => e
+        rescue *Modules::CAUGHT => e
           Kernel.warn("[Featurevisor] Diagnostic handler failed: #{e}")
         end
       end
@@ -995,7 +1088,7 @@ module Featurevisor
         if should_report_diagnostic?(diagnostic[:level], @diagnostics.level)
           begin
             @on_diagnostic.call(diagnostic)
-          rescue => e
+          rescue *Modules::CAUGHT => e
             Kernel.warn("[Featurevisor] Diagnostic handler failed: #{e}")
           end
         end

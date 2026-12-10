@@ -8,6 +8,11 @@ module Featurevisor
     class Handle
       View = Struct.new(:values, :context, :start)
       Check = Struct.new(:key, :message, :kind, :steps, :reads, :callable, :path)
+      # Shared by every valid answer, which has no issues to list.
+      NO_ISSUES = [].freeze
+      # The matcher of a run whose evaluation failed before its block ran, which no condition reaches.
+      NO_MATCH = ->(_conditions, _reader) { false }
+      private_constant :NO_ISSUES, :NO_MATCH
 
       # The schema's key, such as "signUp".
       attr_reader :key
@@ -26,6 +31,8 @@ module Featurevisor
         @handles = {}
         @located = nil
         @memo = nil
+        # The schema's node and its valid answer, made once per node and shared, frozen.
+        @valid_answer = nil
       end
 
       # Its own key in the object it sits in, such as "city", or empty for the schema itself.
@@ -38,7 +45,7 @@ module Featurevisor
       def validate(value, context: nil)
         input = Values.plain(value)
         # The rules run in the schema's evaluation, and checks in code after it.
-        run, located = evaluated(context) { |current| [current, apply_rules(input, current)] }
+        run, located = answered(context, input)
         checks = located ? self.checks : []
         return Result.new(value, run.issues.freeze) if checks.empty?
 
@@ -220,14 +227,84 @@ module Featurevisor
         @schemas.send(:store)
       end
 
-      # Runs the block with a run in the schema's package evaluation, so modules see it and
-      # its conditions read the context they leave. A view's context comes first, with one
-      # given to the call merged over it.
+      # Runs the block with a run in a read of the schema, so modules' before_evaluation sees
+      # it and its conditions read the context they leave. A view's context comes first, with
+      # one given to the call merged over it.
       def evaluated(given)
-        store.evaluate(@key, context_for(given)) do |context, match|
-          info = MessageInfo.new(-> { context })
-          yield Engine::Run.new(@key, Messages::Sources.new(@form, @schemas.send(:messages), info), @schemas.send(:translate), match)
+        store.read(@key, context_for(given)) do |context, match|
+          yield new_run(context, match)
         end
+      end
+
+      def new_run(context, match)
+        info = MessageInfo.new(-> { context })
+        Engine::Run.new(@key, Messages::Sources.new(@form, @schemas.send(:messages), info), @schemas.send(:translate), match)
+      end
+
+      # Validates a value against the schema's rules in the schema's evaluation as an
+      # answer, so modules see the validation through every phase and observers count it,
+      # and answers from what comes back: "valid" drops the rules' issues, and an evaluation
+      # that failed, or "invalid" with no issue to show, fails the value closed, since no
+      # value can be shown to meet rules that could not be read. The schema is resolved once.
+      def answered(given, value)
+        run = nil
+        located = nil
+        context = context_for(given)
+        evaluation = store.evaluate(@key, context) do |current, match|
+          root = store.resolve(@key)
+          run = new_run(current, match)
+          located = apply_rules(value, run, root)
+          validation_answer(run, root)
+        end
+        run ||= new_run(context || {}, NO_MATCH)
+        reason = evaluation[:reason]
+        if reason == "valid"
+          run.issues.clear unless run.issues.empty?
+        elsif reason == Featurevisor::EvaluationReason::ERROR || run.issues.empty?
+          run.issues.clear
+          located = nil
+          # Worded as every other issue is, the translator included.
+          Engine.report(run, Engine::Position.new([], Engine.lookup([], [])), "refineError", {})
+          Engine.translate(run)
+        end
+        [run, located]
+      end
+
+      # What a validation of the schema's rules answers for modules: its reason, and each
+      # issue by its path, its code and its mutation, never a value or a message.
+      def validation_answer(run, root)
+        node = root&.first
+        return node ? valid_answer(node) : { reason: "schema_not_found", details: { valid: true, issues: NO_ISSUES }.freeze } unless run.failed
+
+        issues = run.issues.map do |issue|
+          if issue.mutation.nil?
+            { path: issue.path, code: issue.code }.freeze
+          else
+            { path: issue.path, code: issue.code, mutation: issue.mutation }.freeze
+          end
+        end.freeze
+        return { reason: "schema_not_found", details: { valid: false, issues: issues }.freeze } unless node
+
+        hash = valid_answer(node)[:details][:hash]
+        details = hash.nil? ? { valid: false, issues: issues } : { valid: false, hash: hash, issues: issues }
+        { reason: "invalid", details: details.freeze }
+      end
+
+      # The answer of every valid validation of a node, made once and frozen through, so a
+      # module cannot change it for later validations. A node without a hash has none.
+      def valid_answer(node)
+        cached = @valid_answer
+        return cached.last if cached && cached.first.equal?(node)
+
+        hash = node[:hash]
+        details = if hash.is_a?(String)
+                    { valid: true, hash: -hash, issues: NO_ISSUES }
+                  else
+                    { valid: true, issues: NO_ISSUES }
+                  end
+        answer = { reason: "valid", details: details.freeze }.freeze
+        @valid_answer = [node, answer].freeze
+        answer
       end
 
       # The context a call evaluates with: a view's, with one given to the call merged over it.
@@ -235,16 +312,15 @@ module Featurevisor
         @view&.context ? @view.context.merge(given || {}) : given
       end
 
-      # The context a source's function gets, evaluated as a validation is.
+      # The context a source's function gets, read as a validation reads it.
       def source_context(given)
-        store.evaluate(@key, context_for(given)) { |context, _match| context }
+        store.read(@key, context_for(given)) { |context, _match| context }
       end
 
       # Where this handle's field sits in its schema, or nil when the datafile lacks
       # it. In a view, the fields around it read the view's values, with the value
       # being validated in the field's place. Its validator is the instance's, kept per node.
-      def field_for(value, run)
-        root = store.resolve(@key)
+      def field_for(value, run, root)
         return nil unless root
 
         node, validate = root
@@ -263,14 +339,15 @@ module Featurevisor
           @mutex.synchronize { @located = cached }
           return [store.compile(field.node), field.node, cached[2]]
         end
+        # A condition that fails stops the walk, so nothing words issues the caller never gets.
         walk = Store::Walk.new(Views.place(@view.values, @steps[@view.start..], value), @view.start,
-                               Views.adjuster(run.match, store))
+                               Views.adjuster(run.match, store, true))
         field = Store.locate(store, node, @steps, [], [], walk)
         field && [store.compile(field.node), field.node, Engine.lookup(field.mpath, field.scopes)]
       end
 
-      def apply_rules(value, run)
-        located = field_for(value, run)
+      def apply_rules(value, run, root)
+        located = field_for(value, run, root)
         if located
           located.first.call(value, run, Engine::Position.new([], located.last))
         else
@@ -389,8 +466,8 @@ module Featurevisor
           field = Store.locate(store, root.first, @steps)
           return field && [field.node, field.required]
         end
-        # A view's mutations match in the schema's evaluation, with the view's context.
-        store.evaluate(@key, view.context) do |_context, match|
+        # A view's mutations match in a read of the schema, with the view's context.
+        store.read(@key, view.context) do |_context, match|
           adjust = Views.adjuster(match, store)
           field = Store.locate(store, root.first, @steps, [], [], Store::Walk.new(view.values, view.start, adjust))
           field && [Views.resolve_tree(field.node, field.value, adjust, store), field.required]

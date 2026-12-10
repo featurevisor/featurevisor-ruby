@@ -119,7 +119,7 @@ Create one instance and reuse it. On a server that handles many users, give each
 
 ### Concurrency
 
-On MRI, evaluations are safe from many threads, with one thread refreshing the datafile, since warm reads rely on MRI's execution model. Other Ruby implementations are not guaranteed. Apply changes, such as `set_datafile`, `set_context`, `set_sticky_features`, `set_sticky_variables`, `add_module`, `remove_module` and `close`, from one thread at a time, never during evaluations. Module, event and diagnostic callbacks synchronize any state of their own.
+On MRI, evaluations are safe from many threads, since warm reads rely on MRI's execution model. Other Ruby implementations are not guaranteed. `set_datafile`, `set_context`, `set_sticky_features`, `set_sticky_variables`, `add_module` and `remove_module` can run on any thread while others evaluate: each publishes a complete new value, and merges from several threads at once lose no update. An evaluation already running may finish with what it started with. Call `close` once nothing uses the instance. Module, event and diagnostic callbacks synchronize any state of their own.
 
 ## Context
 
@@ -259,6 +259,8 @@ label = f.get_variable(
 ```
 
 A default counts as given whenever the key is present, so `''`, `0`, `false` and `nil` are all valid defaults.
+
+A failed variation or variable returns the call's default whatever failed: a module's `before_evaluation` or `after_evaluation`, the evaluation or its dependencies, a global variable's included. The detailed evaluation carries it too, with reason `error`, so `evaluate_variation`, `evaluate_variable`, the getters and observers agree. Without a default, a failed read returns `nil`. A failed flag is `false`.
 
 ## Evaluate everything at once
 
@@ -531,6 +533,7 @@ For `user-4`, `evaluate_flag` returns:
 ```ruby
 {
   type: 'flag',
+  key: 'checkout',
   feature_key: 'checkout',
   reason: 'rule',
   bucket_key: 'user-4.checkout',
@@ -540,7 +543,7 @@ For `user-4`, `evaluate_flag` returns:
 }
 ```
 
-Every evaluation has a `:type` and a `:reason`. Others appear when they apply:
+Every evaluation has a `:type`, a `:key` and a `:reason`. `:key` names what was read: the feature's key for flags, variations and a feature's variables, the feature a [module](#modules) redirected to when it changed `:feature_key`, and a global variable's own key. Others appear when they apply:
 
 - `:feature_key`, absent for global variables, so check for it before using it
 - `:bucket_key` and `:bucket_value`, from 0 to 100,000, and the `:rule_key` that matched
@@ -550,6 +553,9 @@ Every evaluation has a `:type` and a `:reason`. Others appear when they apply:
 - `:variable_override_paths`, every override path matched in order, for [accumulating overrides](https://featurevisor.com/docs/mutations/#accumulate-overrides). The singular fields describe the last match
 - `:conditions` when a [root gate](https://featurevisor.com/docs/conditions/) stopped the evaluation
 - `:error` when evaluation failed
+- `:details`, a package's own answer, in an evaluation whose `:type` is the package's, such as a [schema](#schemas) validation's
+
+Reasons are strings, as `Featurevisor::EvaluationReason` holds them, so compare them with `==`. A package's reason, such as a schema's `valid`, is a string too.
 
 ### Evaluation reasons
 
@@ -577,7 +583,7 @@ Every evaluation has a `:type` and a `:reason`. Others appear when they apply:
 
 ## Modules
 
-A module hooks into evaluation. It can change the context before an evaluation, change the result after it, or decide how users are bucketed. Every part is optional:
+A module hooks into evaluation. It can change the context before an evaluation, change the result after it, see every result the caller gets, or decide how users are bucketed. Every part is optional:
 
 ```ruby
 audit_module = {
@@ -600,8 +606,12 @@ audit_module = {
   },
 
   after_evaluation: ->(evaluation, options) {
-    # log evaluation[:error] when evaluation[:reason] is 'error'
+    # return a new evaluation to change the result, such as evaluation.merge(enabled: false)
     evaluation
+  },
+
+  observe_evaluation: ->(evaluation, options) {
+    # count evaluation[:type], [:key] and [:reason], and options[:source]
   },
 
   bucket_key: ->(options) { options[:bucket_key] },
@@ -615,9 +625,15 @@ audit_module = {
 }
 ```
 
-`before_evaluation` and `after_evaluation` run for flags, variations and both kinds of variable, every module in registration order, and must return the options and the evaluation, changed or not. A variable evaluation without a `:feature_key` is a global one.
+Every evaluation runs four phases, once each: every module's `before_evaluation` in registration order, the evaluation itself, every module's `after_evaluation`, then every module's `observe_evaluation`. That holds for flags, variations, both kinds of variable and a package's evaluations, such as a [schema](#schemas) validation, whose `:type` is `schema` and whose `:key` is the schema's, with no `:feature_key`. A variable evaluation without a `:feature_key` is a global one. Check `:type` before reading or changing the rest.
 
-`before_evaluation` also runs when a [schema](#schemas) validates, with `type` `schema` and the schema's `key` instead of a `:feature_key`, so context it adds reaches the schema's conditions too. `after_evaluation` does not run then, since a validation's result is not an evaluation. Check `type` before reading the keys.
+- `before_evaluation` returns the options to continue with. Return new ones, with a new `:context` to change it, such as `options.merge(context: options[:context].merge(plan: 'paid'))`, and never write into the ones it gets, since one call's evaluations share a context. When one module raises, none of the phase's changes apply, and the evaluation fails with reason `error`, named as asked. Options a module builds itself keep the instance's `:datafile`, `:diagnostics` and `:modules_manager`, whatever it returns for them.
+- `after_evaluation` returns the evaluation, or a new one to replace it, never one changed in place, since a package's `:details` may be shared and frozen. It runs only for an evaluation that completes, so it never gets one that failed. One that returns `nil`, or anything but a hash, fails the evaluation.
+- `observe_evaluation` sees what the caller gets, errors included, once the evaluation and its dependencies are done. `options[:source]` is `'application'`, `'dependency'` for a read another evaluation asked for, or `'bulk'` for the reads `get_feature_evaluations` and `get_variable_evaluations` make, a child's included, and `options[:context]` is the context after every `before_evaluation`. The evaluation is the caller's own: read it, never change it. What it returns is ignored. One that raises changes nothing, and is reported once per module and datafile as `module_observer_error`, at `error`, while the modules after it still observe. An observer that calls a getter observes that read too, so guard against reading again from inside it.
+
+A module's hooks are read when it is added, so changing the hash it was given afterwards changes nothing. Remove the module and add it again to change them.
+
+A module's code that raises a `StandardError`, a `ScriptError` such as `NotImplementedError`, or a `SystemStackError` fails the evaluation in any phase. `Interrupt` and other signals, `SystemExit`, `NoMemoryError` and a `throw` to your own `catch` pass through, as they stop the work rather than fail one evaluation.
 
 The before evaluation and after evaluation phases each use the module membership at the start of that phase, and the bucket key and bucket value phases each use their own. Adding or removing a module during a phase does not change the iteration already in progress.
 
@@ -627,7 +643,9 @@ If `setup` raises, the module is not registered. The SDK removes the diagnostic 
 
 [Conditions](https://featurevisor.com/docs/conditions/) and [composition members](https://featurevisor.com/docs/variables/#compose-values) are evaluated through modules too. Their options include `:dependency_of`, naming the requesting evaluation by `type`, `feature_key` and `variable_key`. `:dependency_purpose` is `'condition'` for an eligibility check and `'composition'` for a consumed member value. Direct calls have neither.
 
-When tracking consumed evaluations, skip eligibility checks, not every read with `:dependency_of`, since a variation read through a composition can be an experiment exposure. Within one call, repeated reads with the same inputs and purpose are memoized, so callbacks can run fewer times than there are reads. Return the same result for the same input during one evaluation, and pass values that change through the context.
+When tracking consumed evaluations, skip eligibility checks, not every read with `:dependency_of`, since a variation read through a composition can be an experiment exposure. Within one call, repeated reads with the same inputs and purpose are memoized, so callbacks can run fewer times than there are reads. Return the same result for the same input during one evaluation, and pass values that change through the context. The memo holds for any context, whatever numbers, times, symbols or objects it holds, up to 10,000 values, counting every entry of its hashes and item of its lists, and 64 levels deep. It copies the context once per call and compares it on every dependency read. A larger context is not remembered, so a dependency it reads twice is evaluated, and seen by modules, twice. The same holds when the datafile, the context or the sticky values change while a read is evaluated, on another thread or from a callback such as a module's. The answers are always right.
+
+A dependency is observed as an evaluation of its own, with source `'dependency'`, before the evaluation that asked for it, once for each evaluation that reads it in a call. One that fails is not observed, since its failure fails the evaluation that asked for it.
 
 ### Register a module
 
@@ -651,9 +669,13 @@ A package, such as [schemas](#schemas), reads the datafile through the API `setu
 
 - `api[:get_entry].call(section, key)` returns an entry of a section, a top level key besides Featurevisor's own whose value is an object, such as `schemas`, with symbol keys. Treat it as read only. `api[:get_entry_keys]` lists a section's keys.
 - `api[:match_conditions].call(conditions, context, options)` answers the package's own conditions with the instance's engine, segments and feature leaves included. `options[:readers]` answer leaves only the package knows, such as `input`, returning `Featurevisor::Conditions.missing_value` for no value. [`valueFrom`](https://featurevisor.com/docs/conditions/#compare-with-another-value) reads either side from them, `{ input: 'email' }`, or from the context and variables as any comparison does, so an attribute compares with a field, and a field with a global variable. A condition that cannot be answered does not match and reports `condition_match_error` or `evaluation_error`, and one the SDK does not know reports `condition_unsupported`.
-- `api[:evaluate].call({ type: ..., key: ..., context: ... }) { |scope| ... }` evaluates the package's own entry as a getter evaluates a flag. Every module's `before_evaluation` runs first, with `type` and `key` naming the entry, and the conditions the block answers with `scope.match_conditions(conditions, readers)` read the context the modules leave, in one dependency session. The block's result is returned.
+- `api[:evaluate].call({ type: ..., key: ..., context: ... }) { |scope| ... }` answers for the package's own entry as a getter answers for a flag, through every phase. Every module's `before_evaluation` runs first, with `type` and `key` naming the entry, and the conditions the block answers with `scope.match_conditions(conditions, readers)` read the context the modules leave, in one dependency session. The block returns `{ reason: ..., details: ... }`. The SDK builds the evaluation `{ type:, key:, reason:, details: }`, named by the request whatever a module's options say, runs `after_evaluation` on it, hands it to observers and returns it, so build the package's result from what comes back.
+- In `evaluate`, an exception in any phase, the block's own included, or a condition that cannot be answered, such as one reading a dependency cycle, answers reason `error` with the `:error` and one `evaluation_error` [diagnostic](#diagnostics). Once a condition has failed, every later `match_conditions` raises the same failure, and the answer is `error` whatever the block returns, so a block that rescues cannot answer in part. To fail, raise: a block answering no reason, as one written for `read` does, or answering `error`, fails too.
+- `api[:read].call({ type: ..., key: ..., context: ... }) { |scope| ... }` reads the entry without answering for it, such as describing a form field: `before_evaluation` and the scope as `evaluate` has them, and the block's result returned as it is. No `after_evaluation` runs and nothing is observed, and a condition that fails there does not match and fails only itself. `read` is what `evaluate` was before 4.3.0.
 
-Feature and variable leaves reach modules as dependencies, with `:dependency_of` naming the package's entry. A module with no evaluation callbacks, such as a package's, costs evaluations nothing.
+Feature and variable leaves reach modules as dependencies, with `:dependency_of` naming the package's entry. A module with no evaluation callbacks, such as a package's, costs evaluations nothing. A package evaluation's `evaluation_error` reaches every diagnostic subscriber, the asking module's own included.
+
+Package evaluations are experimental, so this API may change in a minor release.
 
 ## Schemas
 
@@ -666,7 +688,7 @@ Schemas are experimental, so their API may change in a minor release, as in Java
 They are a separate gem, released with the same version as the SDK:
 
 ```ruby
-gem 'featurevisor-schemas', '~> 4.1'
+gem 'featurevisor-schemas', '~> 4.3'
 ```
 
 Create it from the SDK instance. Call it `s`, as the SDK instance is `f`:
@@ -699,7 +721,7 @@ end
 - `s.valid?(key, value)` returns a boolean.
 - `s.parse(key, value)` returns the value, or raises `Featurevisor::Schemas::ValidationError`, for a controller or a script that wants a value or a stop.
 - All three take `context:`, merged over the instance's, for the [conditions](https://featurevisor.com/docs/schemas/#read-the-context) a schema's rules read.
-- A validation runs as the schema's own evaluation, so a [module](#modules)'s `before_evaluation` sees it, with `type` `schema` and the schema's `key`, and context the module adds reaches every condition, as it does for flags.
+- A validation runs as the schema's own evaluation, through every [module](#modules) phase, with `type` `schema` and the schema's `key`, so context a module adds reaches every condition, as it does for flags. Its `:reason` is `valid`, `invalid` or `schema_not_found`, and its `:details` hold `valid`, the schema's `hash` and each issue by `path`, `code` and `mutation`, never a value or a message, all frozen. The result follows what `after_evaluation` returns: `valid` passes the value, and `error`, or `invalid` with no issues, fails it closed with one `refineError`, worded like any other issue. A condition that fails, such as one reading a dependency cycle, fails the value closed too.
 - `s.keys` lists the schemas the datafile has, and `s.key?(key)` says whether it has one.
 
 A value can be hashes with string or symbol keys, arrays and primitives, or a `Struct`.
@@ -1129,7 +1151,7 @@ The build produces `featurevisor-VERSION.gem`, `featurevisor-schemas-VERSION.gem
 
 ### Releasing
 
-The next release is `4.2.0` for all three gems. Keep both Gemfile lockfiles aligned with the shared version. Run `make test`, `make test-base` and `make build` before tagging. The artefact check verifies the provider's exact dependency on the base gem and their separate contents.
+The next release is `4.3.0` for all three gems. Keep both Gemfile lockfiles aligned with the shared version. Run `make test`, `make test-base` and `make build` before tagging. The artefact check verifies the provider's exact dependency on the base gem and their separate contents.
 
 - Update the shared version in `lib/featurevisor/version.rb`
 - Run `bundle install`
@@ -1143,13 +1165,7 @@ The gems are separate RubyGems packages built from the same repository. Publishi
 
 ### Release notes
 
-Changes in 4.2.0 that an application may notice:
-
-- Conditions written for a newer release than the SDK, such as an operator or a `valueFrom` source it does not know, fail closed and report [`condition_unsupported`](#evaluation-errors), in definitions and in a package's conditions alike.
-- A comparison can read its other side through `valueFrom`, from the context, a global variable or a feature's variable, and in a package's conditions from its readers.
-- `Featurevisor::Conditions.condition_is_matched` reads a condition hash with symbol keys when it has the symbol key `:attribute`, and with text keys otherwise. A hash mixing both, which matched before, no longer does. Datafiles are read with symbol keys throughout, so only hashes built by hand are affected.
-- A variable comparison whose path holds a negative number, a fraction or a part that is neither a number nor text does not match, so the next rule is tried, and `not` around it matches. Before, it failed the evaluation with reason `error`.
-- Diagnostics from evaluations carry `:originalError` only when there is an error, as the JavaScript SDK's do. Before, some carried `originalError: nil`.
+Each release's notes are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
 ## License
 
