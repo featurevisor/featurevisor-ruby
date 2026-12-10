@@ -12,6 +12,10 @@ module Featurevisor
       @parent_unsubscribers = []
       @closed = false
       @evaluation_generation = 0
+      # Guards merges into the child's context and sticky maps, so several threads merging
+      # at once lose no update. Each merge makes a new hash, never changing one a read on
+      # another thread or an observer holds.
+      @state_mutex = Mutex.new
     end
 
     def on(event_name, callback = nil, &block)
@@ -46,13 +50,16 @@ module Featurevisor
     end
 
     def set_context(context, replace = false)
-      previous = @context
-      @context = replace ? context : { **@context, **context }
-      @evaluation_generation += 1
-      details = { context: @context, replaced: replace }
+      previous, current = @state_mutex.synchronize do
+        before = @context
+        @context = replace ? context : { **before, **context }
+        @evaluation_generation += 1
+        [before, @context]
+      end
+      details = { context: current, replaced: replace }
       # Only a listener reads the changed keys, so only then are they worked out.
       if @emitter.listeners["context_set"]&.any?
-        details[:keys] = Events.get_changed_context_keys(previous, @context, replace ? nil : context)
+        details[:keys] = Events.get_changed_context_keys(previous, current, replace ? nil : context)
       end
       @emitter.trigger("context_set", details)
     end
@@ -62,20 +69,26 @@ module Featurevisor
     end
 
     def set_sticky_features(sticky, replace = false)
-      previous = @sticky_features
-      @sticky_features = replace ? sticky : { **@sticky_features, **sticky }
-      @evaluation_generation += 1
-      params = Featurevisor::Events.get_params_for_sticky_features_set_event(previous, @sticky_features, replace)
+      previous, current = @state_mutex.synchronize do
+        before = @sticky_features
+        @sticky_features = replace ? sticky : { **before, **sticky }
+        @evaluation_generation += 1
+        [before, @sticky_features]
+      end
+      params = Featurevisor::Events.get_params_for_sticky_features_set_event(previous, current, replace)
       @emitter.trigger("sticky_features_set", params)
     end
 
     def set_sticky_variables(sticky, replace = false)
-      previous = @sticky_variables
-      @sticky_variables = replace ? sticky : { **@sticky_variables, **sticky }
-      @evaluation_generation += 1
+      previous, current = @state_mutex.synchronize do
+        before = @sticky_variables
+        @sticky_variables = replace ? sticky : { **before, **sticky }
+        @evaluation_generation += 1
+        [before, @sticky_variables]
+      end
       @emitter.trigger(
         "sticky_variables_set",
-        Featurevisor::Events.get_params_for_sticky_variables_set_event(previous, @sticky_variables, replace)
+        Featurevisor::Events.get_params_for_sticky_variables_set_event(previous, current, replace)
       )
     end
 

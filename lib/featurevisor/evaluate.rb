@@ -39,10 +39,18 @@ module Featurevisor
       override.key?(:conditions) && UnifiedConditions.matches?(override[:conditions], options)
     end
 
-    # Evaluate with modules
+    # Evaluate with modules: every module's before_evaluation, the evaluation,
+    # every module's after_evaluation and, once the evaluation's dependency session
+    # has ended, every module's observe_evaluation, on what the caller gets.
     # @param options [Hash] Evaluation options
     # @return [Hash] Evaluation result
     def self.evaluate_with_modules(options)
+      # The options after every before_evaluation, once the whole phase has returned. Until
+      # then a failed evaluation is named as asked, from the options the call began with.
+      named = nil
+      # What the evaluation answered, for observers. A memoized dependency answers
+      # nothing new, so nothing is observed for it again.
+      observed = nil
       begin
         session = options[:__featurevisor_session] || EvaluationSession.new
         options = options.merge(__featurevisor_session: session)
@@ -53,77 +61,107 @@ module Featurevisor
         end
         options[:dependency_of] = session.dependency_of if options[:__featurevisor_prerequisite]
         options[:dependency_purpose] ||= "condition" if options[:__featurevisor_prerequisite]
-        return session.run(options, prerequisite: options[:__featurevisor_prerequisite]) do
-        modules_manager = options[:modules_manager]
-        # The usual read has no modules. Keep its evaluation options intact so
-        # it does not allocate two filtered hashes and a merged hash.
-        result_options = options
-        if modules_manager&.before_evaluation?
-          private_options = options.select { |key, _| private_evaluation_option?(key) }
-          public_options = options.reject { |key, _| private_evaluation_option?(key) }
-          result_options = modules_manager.run_before_evaluation_modules(public_options)
-          result_options = result_options.reject { |key, _| private_evaluation_option?(key) }.merge(private_options)
-        end
-        { sticky: :__featurevisor_sticky_features_source,
-          sticky_variables: :__featurevisor_sticky_variables_source }.each do |field, source|
-          if result_options[field].equal?(options[field])
-            result_options[field] = options[source].call if options[source]
-          else
-            replacement = result_options[field]
-            result_options[source] = -> { replacement }
+        result = session.run(options, prerequisite: options[:__featurevisor_prerequisite]) do
+          modules_manager = options[:modules_manager]
+          # The usual read has no modules. Keep its evaluation options intact so
+          # it does not allocate two filtered hashes and a merged hash.
+          result_options = options
+          if modules_manager&.before_evaluation?
+            # Modules get a copy without the SDK's own options, so the options the call
+            # began with stay as they were until every module has returned.
+            private_options = options.select { |key, _| private_evaluation_option?(key) }
+            public_options = options.reject { |key, _| private_evaluation_option?(key) }
+            result_options = modules_manager.run_before_evaluation_modules(public_options)
+            result_options = result_options.reject { |key, _| private_evaluation_option?(key) }.merge(private_options)
           end
-        end
-        session.update_current(result_options)
+          { sticky: :__featurevisor_sticky_features_source,
+            sticky_variables: :__featurevisor_sticky_variables_source }.each do |field, source|
+            if result_options[field].equal?(options[field])
+              result_options[field] = options[source].call if options[source]
+            else
+              replacement = result_options[field]
+              result_options[source] = -> { replacement }
+            end
+          end
+          named = result_options
+          session.update_current(result_options)
 
-        # Evaluate
-        evaluation = evaluate(result_options)
+          # Evaluate
+          evaluation = evaluate(result_options)
 
-        # Default: variation
-        if result_options.key?(:default_variation_value) &&
-           evaluation[:type] == "variation" &&
-           !evaluation.key?(:variation_value) &&
-           !evaluation.key?(:variation)
-          evaluation[:variation_value] = result_options[:default_variation_value]
-        end
+          # Default: variation
+          if result_options.key?(:default_variation_value) &&
+             evaluation[:type] == "variation" &&
+             !evaluation.key?(:variation_value) &&
+             !evaluation.key?(:variation)
+            evaluation[:variation_value] = result_options[:default_variation_value]
+          end
 
-        # Default: variable
-        if result_options.key?(:default_variable_value) &&
-           evaluation[:type] == "variable" &&
-           !evaluation.key?(:variable_value)
-          evaluation[:variable_value] = result_options[:default_variable_value]
-        end
+          # Default: variable
+          if result_options.key?(:default_variable_value) &&
+             evaluation[:type] == "variable" &&
+             !evaluation.key?(:variable_value)
+            evaluation[:variable_value] = result_options[:default_variable_value]
+          end
 
-        # Run after modules
-        # A callback during evaluation may add a module. In that case its
-        # after hook still receives only public options.
-        if modules_manager&.after_evaluation?
-          evaluation = modules_manager.run_after_evaluation_modules(
-            evaluation, result_options.reject { |key, _| private_evaluation_option?(key) }
-          )
-        end
+          # key names the feature read, a redirected one included. It goes on what a
+          # module or an observer can see, and a detailed getter sets it for its caller.
+          # A value getter's evaluation is seen by nobody, and a ninth entry makes Ruby
+          # build a larger hash.
+          if modules_manager && (modules_manager.after_evaluation? || !modules_manager.observers.empty?)
+            evaluation[:key] = result_options[:feature_key]
+          end
 
-        evaluation
+          # Run after modules
+          # A callback during evaluation may add a module. In that case its
+          # after hook still receives only public options. Only an evaluation that
+          # completes reaches them: one that failed while evaluating, such as when a
+          # bucket_key hook raised, is seen by observers alone, as every failure is.
+          if modules_manager&.after_evaluation? && evaluation[:reason] != Featurevisor::EvaluationReason::ERROR
+            evaluation = modules_manager.run_after_evaluation_modules(
+              evaluation, result_options.reject { |key, _| private_evaluation_option?(key) }
+            )
+          end
+
+          observed = evaluation
         end
-      rescue => e
+      rescue *Modules::CAUGHT => e
         raise if e.is_a?(RequirementError) && options[:__featurevisor_prerequisite]
-        type = options[:type]
-        feature_key = options[:feature_key]
-        variable_key = options[:variable_key]
-        diagnostics = options[:diagnostics]
-
+        # Named as a successful evaluation would be, after every before_evaluation.
+        asked = named || options
         evaluation = {
-          type: type,
-          feature_key: feature_key,
-          variable_key: variable_key,
+          type: asked[:type],
+          key: asked[:feature_key],
+          feature_key: asked[:feature_key],
+          variable_key: asked[:variable_key],
           reason: Featurevisor::EvaluationReason::ERROR,
           error: e
         }
 
         session.remember(options, evaluation) if session
 
-        diagnostics.error("Error during evaluation", evaluation)
+        options[:diagnostics].error("Error during evaluation", evaluation)
 
-        evaluation
+        observed = result = evaluation
+      end
+      # Observed once the evaluation's session, or its frame in the session, has ended,
+      # with the context after every before_evaluation and how it was reached.
+      modules_manager = options[:modules_manager]
+      if observed && modules_manager && !modules_manager.observers.empty?
+        modules_manager.observe(observed, (named || options)[:context], source_of(options))
+      end
+      result
+    end
+
+    # How an evaluation was reached, from the options its call began with: a dependency
+    # another evaluation asked for, a read a bulk getter made itself, or the application.
+    def self.source_of(options)
+      if options[:__featurevisor_prerequisite]
+        "dependency"
+      elsif options[:__featurevisor_bulk]
+        "bulk"
+      else
+        "application"
       end
     end
 
@@ -139,7 +177,9 @@ module Featurevisor
     # Main evaluation function
     # @param options [Hash] Evaluation options
     # @return [Hash] Evaluation result
-    def self.evaluate(options)
+    # A flag read for a variation or a variable, flag_only, reports no failure of its own:
+    # the evaluation that read it fails, and reports once.
+    def self.evaluate(options, flag_only = false)
       type = options[:type]
       feature_key = options[:feature_key]
       variable_key = options[:variable_key]
@@ -155,7 +195,9 @@ module Featurevisor
         flag = nil
         if type != "flag"
           # needed by variation and variable evaluations
-          flag = evaluate(options.merge(type: "flag"))
+          flag = evaluate(options.merge(type: "flag"), true)
+          # A flag that failed fails this evaluation, which reports it once.
+          raise flag[:error] if flag[:reason] == Featurevisor::EvaluationReason::ERROR
 
           if flag[:enabled] == false
             evaluation = {
@@ -743,17 +785,18 @@ module Featurevisor
         diagnostics.debug("nothing matched", evaluation)
 
         evaluation
-      rescue => e
+      rescue *Modules::CAUGHT => e
         raise if e.is_a?(RequirementError)
         evaluation = {
           type: type,
+          key: feature_key,
           feature_key: feature_key,
           variable_key: variable_key,
           reason: Featurevisor::EvaluationReason::ERROR,
           error: e
         }
 
-        diagnostics.error("Error during evaluation", evaluation)
+        diagnostics.error("Error during evaluation", evaluation) unless flag_only
 
         evaluation
       end

@@ -45,10 +45,18 @@ module Featurevisor
       @package_reports = {}
       # Guards what is added to these memories. Reading one takes a lookup without it.
       @package_mutex = Mutex.new
+      # The modules whose observe_evaluation raised while this datafile was current, by id,
+      # each reported once.
+      @observer_failures = {}
       @conditions_cache = {}
       @segments_cache = {}
       @attribute_conditions_cache = {}
       @get_regex = method(:get_regex)
+    end
+
+    # Whether this is the first time a module's observer raised for this datafile.
+    def first_observer_failure?(mod)
+      @package_mutex.synchronize { @observer_failures.key?(mod.id) ? false : (@observer_failures[mod.id] = true) }
     end
 
     # get_regex as one callable, made once, for comparisons that compile patterns.

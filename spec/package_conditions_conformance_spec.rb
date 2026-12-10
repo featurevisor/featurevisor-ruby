@@ -60,7 +60,7 @@ RSpec.describe "package conditions conformance" do
     match = lambda do |conditions, key, names|
       # Readers in the order given, which a hash keeps.
       readers = names.to_h { |name| [name, read] }
-      api[:evaluate].call({ type: "schema", key: key, context: test_case[:context] || {} }) do |scope|
+      api[:read].call({ type: "schema", key: key, context: test_case[:context] || {} }) do |scope|
         scope.match_conditions(conditions, readers)
       end
     end

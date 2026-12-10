@@ -126,7 +126,7 @@ module Featurevisor
       # SDK, so a segment means in a schema what it means in a flag. The block gets the
       # context and a matcher of conditions and an input reader.
       def evaluate(schema, context)
-        @api[:evaluate].call({ type: "schema", key: schema, context: context || {} }) do |scope|
+        @api[:read].call({ type: "schema", key: schema, context: context || {} }) do |scope|
           yield scope.context, ->(conditions, reader) { scope.match_conditions(conditions, { "input" => reader }) }
         end
       end

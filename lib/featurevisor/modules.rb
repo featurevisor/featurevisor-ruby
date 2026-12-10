@@ -5,6 +5,14 @@ require "securerandom"
 module Featurevisor
   # Modules extend evaluation behavior and SDK lifecycle.
   module Modules
+    # What the SDK catches from a module's code, or a package's, in every phase: a
+    # StandardError, a ScriptError such as NotImplementedError, and a stack overflow.
+    # NoMemoryError, a signal such as Interrupt, SystemExit and a throw to an
+    # application's own catch pass through, since they stop the work rather than
+    # fail one evaluation. A throw with no catch raises UncaughtThrowError, which is
+    # caught.
+    CAUGHT = [StandardError, ScriptError, SystemStackError].freeze
+
     class FeaturevisorModule
       attr_reader :id, :name
 
@@ -16,6 +24,7 @@ module Featurevisor
         @bucket_key = options[:bucket_key]
         @bucket_value = options[:bucket_value]
         @after_evaluation = options[:after_evaluation] || options[:afterEvaluation]
+        @observe_evaluation = options[:observe_evaluation] || options[:observeEvaluation]
         @close = options[:close]
       end
 
@@ -39,6 +48,10 @@ module Featurevisor
 
       def bucket_value?
         !@bucket_value.nil?
+      end
+
+      def observe_evaluation?
+        !@observe_evaluation.nil?
       end
 
       def call_before_evaluation(options)
@@ -65,17 +78,31 @@ module Featurevisor
         @after_evaluation.call(evaluation, options)
       end
 
+      # Hands the module an evaluation the caller gets, with :source and :context. What it
+      # returns is ignored.
+      def call_observe_evaluation(evaluation, options)
+        @observe_evaluation&.call(evaluation, options)
+      end
+
       def call_close
         @close.call if @close
       end
     end
 
     class ModulesManager
-      attr_reader :modules
+      NO_OBSERVERS = [].freeze
+      private_constant :NO_OBSERVERS
+
+      # The modules, and those with observe_evaluation alone, each a list replaced whole
+      # whenever modules change, so a phase iterates the list it read when it began.
+      attr_reader :modules, :observers
 
       def initialize(options = {})
+        # Guards changes to the membership, never held while a module's code runs.
+        @membership_mutex = Mutex.new
         assign([])
         @on_change = options[:on_change]
+        @on_observer_error = options[:on_observer_error]
         @report_diagnostic = options[:report_diagnostic]
         @module_api_factory = options[:module_api_factory]
         @clear_module_diagnostic_subscriptions = options[:clear_module_diagnostic_subscriptions]
@@ -89,22 +116,14 @@ module Featurevisor
         mod = FeaturevisorModule.new(mod) if mod.is_a?(Hash)
         return nil unless mod
 
-        if mod.name && !mod.name.to_s.empty? && @modules.any? { |existing| existing.name == mod.name }
-          report(
-            {
-              level: "error",
-              code: "duplicate_module",
-              message: "Duplicate module name",
-              module_name: mod.name
-            },
-            nil
-          )
+        if named_twice?(@modules, mod)
+          report_duplicate(mod)
           return nil
         end
 
         begin
           mod.call_setup(@module_api_factory.call(mod)) if @module_api_factory
-        rescue => e
+        rescue *CAUGHT => e
           @clear_module_diagnostic_subscriptions.call(mod) if @clear_module_diagnostic_subscriptions
           report(
             {
@@ -119,8 +138,21 @@ module Featurevisor
           close_module(mod)
           return nil
         end
-        # Replace membership so an active phase keeps its starting list.
-        assign(@modules + [mod])
+        # Replace membership so an active phase keeps its starting list. Under the lock,
+        # so modules added or removed on other threads at the same time are all kept, and
+        # of two with one name added at once, only the first.
+        added = @membership_mutex.synchronize do
+          next false if named_twice?(@modules, mod)
+
+          assign(@modules + [mod])
+          true
+        end
+        unless added
+          @clear_module_diagnostic_subscriptions.call(mod) if @clear_module_diagnostic_subscriptions
+          report_duplicate(mod)
+          close_module(mod)
+          return nil
+        end
         @on_change&.call
 
         -> { remove(mod) }
@@ -128,11 +160,13 @@ module Featurevisor
 
       def remove(name_or_module)
         removed = []
-        assign(@modules.reject do |mod|
-          matches = name_or_module.equal?(mod) || mod.name == name_or_module
-          removed << mod if matches
-          matches
-        end)
+        @membership_mutex.synchronize do
+          assign(@modules.reject do |mod|
+            matches = name_or_module.equal?(mod) || mod.name == name_or_module
+            removed << mod if matches
+            matches
+          end)
+        end
         @on_change&.call unless removed.empty?
 
         removed.each do |mod|
@@ -163,15 +197,47 @@ module Featurevisor
         @bucket_value
       end
 
+      # Every module's before_evaluation in registration order, each given what the one
+      # before it returned. One that returns no options, nil or anything but a Hash, fails
+      # the evaluation as one that raises does, before the next module runs.
       def run_before_evaluation_modules(options)
         @modules.reduce(options) do |result, mod|
-          mod.call_before_evaluation(result)
+          next result unless mod.before_evaluation?
+
+          changed = mod.call_before_evaluation(result)
+          raise TypeError, "before_evaluation of #{mod.name || "a module"} returned no options" unless changed.is_a?(Hash)
+
+          changed
         end
       end
 
+      # Every module's after_evaluation in registration order. One that returns no
+      # evaluation, nil or anything but a Hash, fails the evaluation as one that raises does.
       def run_after_evaluation_modules(evaluation, options)
         @modules.reduce(evaluation) do |result, mod|
-          mod.call_after_evaluation(result, options)
+          next result unless mod.after_evaluation?
+
+          changed = mod.call_after_evaluation(result, options)
+          raise TypeError, "after_evaluation of #{mod.name || "a module"} returned no evaluation" unless changed.is_a?(Hash)
+
+          changed
+        end
+      end
+
+      # Hands an evaluation the caller gets to every module with observe_evaluation, in
+      # registration order, with its source, application, dependency or bulk, and the
+      # context after every before_evaluation. The list is read when observing begins, so
+      # a module removed during after_evaluation does not observe. An observer that raises
+      # changes nothing, and the ones after it still observe.
+      def observe(evaluation, context, source)
+        observers = @observers
+        return if observers.empty?
+
+        options = { source: source, context: context }.freeze
+        observers.each do |mod|
+          mod.call_observe_evaluation(evaluation, options)
+        rescue *CAUGHT => error
+          @on_observer_error&.call(mod, evaluation, error)
         end
       end
 
@@ -192,28 +258,46 @@ module Featurevisor
       end
 
       def close_all
-        @on_change&.call unless @modules.empty?
-        @modules.each do |mod|
+        closing = @membership_mutex.synchronize { @modules.tap { assign([]) } }
+        @on_change&.call unless closing.empty?
+        closing.each do |mod|
           @clear_module_diagnostic_subscriptions.call(mod) if @clear_module_diagnostic_subscriptions
           close_module(mod)
         end
-        assign([])
       end
 
       private
 
       # The list is replaced whole on every change, so the phases are known up front.
       def assign(modules)
-        @modules = modules
+        @modules = modules.freeze
         @before_evaluation = modules.any?(&:before_evaluation?)
         @after_evaluation = modules.any?(&:after_evaluation?)
         @bucket_key = modules.any?(&:bucket_key?)
         @bucket_value = modules.any?(&:bucket_value?)
+        observers = modules.select(&:observe_evaluation?)
+        @observers = observers.empty? ? NO_OBSERVERS : observers.freeze
+      end
+
+      def named_twice?(modules, mod)
+        mod.name && !mod.name.to_s.empty? && modules.any? { |existing| existing.name == mod.name }
+      end
+
+      def report_duplicate(mod)
+        report(
+          {
+            level: "error",
+            code: "duplicate_module",
+            message: "Duplicate module name",
+            module_name: mod.name
+          },
+          nil
+        )
       end
 
       def close_module(mod)
         mod.call_close
-      rescue => e
+      rescue *CAUGHT => e
         report(
           {
             level: "error",
