@@ -57,6 +57,13 @@ module Featurevisor
           close
           raise ArgumentError, "featurevisor-schemas needs a featurevisor gem whose modules can read datafile sections"
         end
+        # Validations answer through every module phase since the evaluation contract, which
+        # renamed the earlier evaluate to read, so a gem from before has no read.
+        unless captured[:read]
+          close
+          raise ArgumentError, "featurevisor-schemas needs a featurevisor gem whose modules answer package evaluations, " \
+                               "the release published with it or later"
+        end
         @api = captured
       end
 
@@ -121,14 +128,44 @@ module Featurevisor
         @mutex.synchronize { current_caches && ((held(@mutated, @mutated_before, node) || (@mutated[node] = {}))[id] = rules) }
       end
 
-      # Runs the block in the schema's package evaluation, so modules see it as they see a
-      # getter, and its conditions read the context they leave. Conditions read through the
-      # SDK, so a segment means in a schema what it means in a flag. The block gets the
-      # context and a matcher of conditions and an input reader.
-      def evaluate(schema, context)
+      # Runs the block in a read of the schema, as a getter runs a flag's: modules'
+      # before_evaluation sees { type: "schema", key:, context: }, and every condition reads
+      # the context they leave. Conditions read through the SDK, so a segment means in a
+      # schema what it means in a flag. The block gets the context and a matcher of
+      # conditions and an input reader. Nothing is observed, for what answers nothing on its
+      # own, such as a field's description.
+      def read(schema, context)
         @api[:read].call({ type: "schema", key: schema, context: context || {} }) do |scope|
-          yield scope.context, ->(conditions, reader) { scope.match_conditions(conditions, { "input" => reader }) }
+          yield scope.context, ->(conditions, reader) { scope.match_conditions(conditions, { input: reader }) }
         end
+      end
+
+      # Runs the block in the schema's evaluation, through every module phase, as read does
+      # and then after_evaluation and observe_evaluation, so modules see the validation. The
+      # block answers { reason:, details: }. A condition that fails, such as one reading a
+      # dependency cycle, raises out of the walk and makes the answer "error", while an error
+      # of the application's own that the block raises, such as a translator's, is raised
+      # again once modules have seen the evaluation fail.
+      def evaluate(schema, context)
+        condition_failed = false
+        thrown = nil
+        evaluation = @api[:evaluate].call({ type: "schema", key: schema, context: context || {} }) do |scope|
+          match = lambda do |conditions, reader|
+            scope.match_conditions(conditions, { input: reader })
+          rescue *Modules::CAUGHT
+            condition_failed = true
+            raise
+          end
+          begin
+            yield scope.context, match
+          rescue *Modules::CAUGHT => error
+            thrown = error unless condition_failed
+            raise
+          end
+        end
+        raise thrown if thrown
+
+        evaluation
       end
 
       # A number that changes when the instance's context or sticky values do, which a view's conditions

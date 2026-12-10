@@ -62,7 +62,9 @@ module Featurevisor
         # The field's title, so a message can say {title} is required.
         params = params.merge(title: found.title) unless found.title.nil?
         message = Messages.choose(code, params, path, found, run.sources, own)
-        run.issues << Issue.new(message, path.dup.freeze, code, params.freeze, run.schema, nil)
+        # Frozen through, keys included, since modules that see the validation share it.
+        frozen = path.all?(&:frozen?) ? path.dup : path.map { |part| part.frozen? ? part : -part }
+        run.issues << Issue.new(message, frozen.freeze, code, params.freeze, run.schema, nil)
       end
 
       # Hands each issue from an index on to the instance's translate, the last step of its wording,
