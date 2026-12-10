@@ -349,6 +349,44 @@ RSpec.describe "The evaluation contract" do
     end
   end
 
+  describe "defaults on failure" do
+    it "a failed variation or variable answers the call's default, whatever failed, in the detailed getters too" do
+      failing = {
+        name: "failing",
+        before_evaluation: lambda { |options|
+          raise "before failed" if options[:type] == "variable" && !options[:feature_key]
+
+          options
+        },
+        after_evaluation: lambda { |evaluation, _options|
+          raise "after failed" if evaluation[:type] == "variation" || evaluation[:feature_key] == "plain"
+
+          evaluation
+        }
+      }
+      f, _api, diagnostics = setup([failing])
+
+      # after_evaluation fails a feature's variation and variable, before_evaluation a global variable.
+      variation = f.evaluate_variation("plain", {}, { default_variation_value: "fallback" })
+      expect(variation[:reason]).to eq("error")
+      expect(variation[:variation_value]).to eq("fallback")
+      expect(f.get_variation("plain", {}, { default_variation_value: "fallback" })).to eq("fallback")
+      expect(f.get_variation("plain")).to be_nil
+
+      theme = f.evaluate_variable("theme", {}, { default_variable_value: "dark" })
+      expect(theme[:reason]).to eq("error")
+      expect(theme[:variable_value]).to eq("dark")
+      expect(f.get_variable("theme", {}, { default_variable_value: "dark" })).to eq("dark")
+      expect(f.get_variable("theme")).to be_nil
+
+      limit = f.evaluate_variable("plain", "limit", {}, { default_variable_value: 3 })
+      expect([limit[:reason], limit[:variable_value]]).to eq(["error", 3])
+      expect(f.get_variable("plain", "limit", {}, { default_variable_value: 3 })).to eq(3)
+      expect(f.get_variable_integer("plain", "limit", {}, { default_variable_value: 3 })).to eq(3)
+      expect(diagnostics.count("evaluation_error")).to eq(9)
+    end
+  end
+
   describe "evaluate and read" do
     it "evaluate answers through every phase, with an evaluation built from the callback's answer" do
       calls = []

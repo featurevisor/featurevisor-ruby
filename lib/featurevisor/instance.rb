@@ -400,7 +400,7 @@ module Featurevisor
       rescue => e
         raise if e.is_a?(RequirementError) && options[:__featurevisor_prerequisite]
         report_diagnostic(level: "error", code: "evaluation_error", message: "getVariation failed", originalError: e, details: { featureKey: feature_key })
-        nil
+        options[:default_variation_value]
       end
     end
 
@@ -457,7 +457,7 @@ module Featurevisor
         getter_options = variable_key_or_context.is_a?(String) ? options : context_or_options
         raise if e.is_a?(RequirementError) && getter_options[:__featurevisor_prerequisite]
         report_diagnostic(level: "error", code: "evaluation_error", message: "getVariable failed", originalError: e, details: { variableKey: variable_key_or_context || feature_or_variable_key })
-        nil
+        getter_options.is_a?(Hash) ? getter_options[:default_variable_value] : nil
       end
     end
 
@@ -756,6 +756,8 @@ module Featurevisor
         session.remember(global_variable_session_options(evaluation_options, options).merge(__featurevisor_prerequisite: true), evaluation) if options[:__featurevisor_prerequisite]
         report_diagnostic(level: "error", code: "evaluation_error", message: "Global variable evaluation failed",
                           originalError: e, details: evaluation)
+        # The call's default applies whatever failed, as for a feature's variable.
+        Evaluate.with_default(evaluation, evaluation_options)
         observed = result = evaluation
       end
       # Observed once the evaluation's session, or its frame in the session, has ended.

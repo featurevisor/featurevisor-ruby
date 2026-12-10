@@ -95,7 +95,7 @@ module Featurevisor
           # Evaluate
           evaluation = evaluate(result_options)
 
-          # Default: variation
+          # Default: variation, with_default's rule written out on the path every evaluation takes.
           if result_options.key?(:default_variation_value) &&
              evaluation[:type] == "variation" &&
              !evaluation.key?(:variation_value) &&
@@ -151,6 +151,8 @@ module Featurevisor
         session.remember(options, evaluation) if session
 
         options[:diagnostics].error("Error during evaluation", evaluation)
+        # The call's default applies whatever failed, after the diagnostic is reported.
+        with_default(evaluation, asked)
 
         observed = result = evaluation
       end
@@ -164,6 +166,23 @@ module Featurevisor
         modules_manager.observe(observed, (named || options)[:context], source_of(options))
       end
       result
+    end
+
+    # Gives a variation or a variable the call's default when it has no value of its own:
+    # one that failed, wherever it failed, or one with nothing to serve.
+    def self.with_default(evaluation, options)
+      case evaluation[:type]
+      when "variation"
+        if options.key?(:default_variation_value) &&
+           !evaluation.key?(:variation_value) && !evaluation.key?(:variation)
+          evaluation[:variation_value] = options[:default_variation_value]
+        end
+      when "variable"
+        if options.key?(:default_variable_value) && !evaluation.key?(:variable_value)
+          evaluation[:variable_value] = options[:default_variable_value]
+        end
+      end
+      evaluation
     end
 
     # How an evaluation was reached, from the options its call began with: a dependency

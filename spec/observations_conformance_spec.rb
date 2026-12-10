@@ -13,7 +13,7 @@ RSpec.describe "observations conformance" do
   # before a module is added, so a fixture that grows fails clearly.
   known = {
     beforeEvaluation: %i[context throwFor featureKey],
-    afterEvaluation: %i[type set],
+    afterEvaluation: %i[type set throwFor],
     bucketKey: %i[throws],
     observeEvaluation: %i[throws]
   }
@@ -30,7 +30,7 @@ RSpec.describe "observations conformance" do
     if (before = spec[:beforeEvaluation])
       mod[:before_evaluation] = lambda do |options|
         feature_key = options[:feature_key]
-        key = feature_key.nil? ? options[:key] : feature_key
+        key = feature_key.nil? ? (options[:key] || options[:variable_key]) : feature_key
         throw_for = before[:throwFor]
         raise "module failed" if throw_for && options[:type] == throw_for[:type] && key == throw_for[:key]
 
@@ -43,7 +43,10 @@ RSpec.describe "observations conformance" do
     end
     if (after = spec[:afterEvaluation])
       mod[:after_evaluation] = lambda do |evaluation, _options|
-        evaluation[:type] == after[:type] ? evaluation.merge(after[:set]) : evaluation
+        throw_for = after[:throwFor]
+        raise "module failed" if throw_for && evaluation[:type] == throw_for[:type] && evaluation[:key] == throw_for[:key]
+
+        after[:set] && evaluation[:type] == after[:type] ? evaluation.merge(after[:set]) : evaluation
       end
     end
     mod[:bucket_key] = ->(_options) { raise "bucket key failed" } if spec.dig(:bucketKey, :throws)
@@ -147,7 +150,13 @@ RSpec.describe "observations conformance" do
                   raise ArgumentError, "Unknown method #{method}" unless methods.key?(method)
 
                   target = call[:child] ? f.spawn(call[:child]) : f
-                  target.public_send(methods[method], *(call[:args] || []))
+                  args = call[:args] || []
+                  # A getter's options come after its keys and its context, an empty one when args give none.
+                  if call[:options]
+                    getter_options = call[:options].to_h { |name, option| [name.to_s.gsub(/([A-Z])/) { "_#{$1.downcase}" }.to_sym, option] }
+                    args = args.select { |arg| arg.is_a?(String) } + [args.find { |arg| arg.is_a?(Hash) } || {}, getter_options]
+                  end
+                  target.public_send(methods[method], *args)
                 end
         expect(value).to eq(call[:value]), "call #{index}" if call.key?(:value)
       end

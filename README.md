@@ -260,6 +260,8 @@ label = f.get_variable(
 
 A default counts as given whenever the key is present, so `''`, `0`, `false` and `nil` are all valid defaults.
 
+A failed variation or variable returns the call's default whatever failed: a module's `before_evaluation` or `after_evaluation`, the evaluation or its dependencies, a global variable's included. The detailed evaluation carries it too, with reason `error`, so `evaluate_variation`, `evaluate_variable`, the getters and observers agree. Without a default, a failed read returns `nil`. A failed flag is `false`.
+
 ## Evaluate everything at once
 
 `get_feature_evaluations` evaluates every loaded feature, or only the keys you pass:
@@ -1177,6 +1179,7 @@ Changes in 4.3.0 that an application may notice:
 - A schema validation whose condition fails, such as one reading a dependency cycle, fails the value closed with a `refineError`, where that condition only failed itself before.
 - A package evaluation's `evaluation_error`, and one from `match_conditions`, are reported from the instance, with no module name, to every diagnostic handler, the module that asked's own included. They were reported as that module's own, and skipped its handlers.
 - Merging into the context or the sticky values, and adding or removing modules, from several threads at once loses no update.
+- A failed variation or variable returns the call's default whatever failed, a module's `before_evaluation` or `after_evaluation`, the evaluation or its dependencies, a global variable's included, and the detailed evaluation carries it with reason `error`. Before, only a failure while evaluating returned the default, and the others returned `nil`.
 
 Changes in 4.2.0 that an application may notice:
 
