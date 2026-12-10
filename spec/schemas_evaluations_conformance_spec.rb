@@ -9,14 +9,19 @@ RSpec.describe "Featurevisor::Schemas evaluations conformance" do
   # A kind or a version this runner does not know runs no case, and fails the example below.
   known_fixture = fixture[:kind] == "featurevisor.schemas-evaluations" && fixture[:schemaVersion] == 1
 
-  # Issues by path and code, with the mutation where the expected issues name one, in a stable order.
-  issues_of = lambda do |issues, expected|
-    named = expected.any? { |issue| issue.key?(:mutation) }
-    issues.map do |issue|
-      item = { path: issue[:path], code: issue[:code] }
-      item[:mutation] = issue[:mutation] if named && !issue[:mutation].nil?
-      item
-    end.sort_by { |item| JSON.generate(item) }
+  # Issues by path, code and mutation, in a stable order.
+  canonical = ->(issues) { issues.map { |issue| issue.slice(:path, :code, :mutation).compact }.sort_by { |item| JSON.generate(item) } }
+
+  # Whether the issues found are the issues expected, in any order, each by its path and
+  # code, and by its mutation only when that expected issue gives one.
+  matched = lambda do |actual, expected|
+    left = actual.map { |issue| { path: issue[:path], code: issue[:code], mutation: issue[:mutation] } }
+    expected.all? do |want|
+      index = left.index do |issue|
+        issue[:path] == want[:path] && issue[:code] == want[:code] && (!want.key?(:mutation) || issue[:mutation] == want[:mutation])
+      end
+      index && left.delete_at(index)
+    end && left.empty?
   end
 
   # An observation with its schema details' issues in a stable order, since engines list them in their own.
@@ -24,7 +29,7 @@ RSpec.describe "Featurevisor::Schemas evaluations conformance" do
     value = observation[:value]
     next observation unless observation[:type] == "schema" && value.is_a?(Hash) && value[:issues]
 
-    observation.merge(value: value.merge(issues: issues_of.call(value[:issues], value[:issues])))
+    observation.merge(value: value.merge(issues: canonical.call(value[:issues])))
   end
 
   it "is a fixture this runner knows" do
@@ -65,9 +70,10 @@ RSpec.describe "Featurevisor::Schemas evaluations conformance" do
       result = Featurevisor::Schemas.create(f).validate(test_case[:schema], test_case[:value])
       issues = result.issues.map { |issue| { path: issue.path, code: issue.code, mutation: issue.mutation } }
 
-      expect(issues_of.call(issues, test_case[:issues])).to eq(issues_of.call(test_case[:issues], test_case[:issues]))
+      expect(matched.call(issues, test_case[:issues])).to be(true), "issues #{issues.inspect}"
       expect(observations.map(&sorted)).to eq(test_case[:observations].map(&sorted))
-      expect(diagnostics.sort).to eq(test_case[:diagnostics].sort)
+      # A case without diagnostics expects none.
+      expect(diagnostics.sort).to eq((test_case[:diagnostics] || []).sort)
       f.close
     end
   end
