@@ -79,11 +79,6 @@ module Featurevisor
         false
       end
 
-      # The evaluation's first failure, a module's or a condition's, or nil.
-      def failure
-        @failure
-      end
-      private :failure
     end
 
     # A package's evaluation of one of its entries, for the module API's read and,
@@ -97,18 +92,20 @@ module Featurevisor
       request ||= {}
       type = (request[:type] || request["type"]).to_s
       key = request[:key] || request["key"]
+      # The evaluation's own options, naming the entry, made once and never shared.
       dependencies = instance.send(:get_evaluation_dependencies, request[:context] || request["context"] || {})
       session = dependencies[:__featurevisor_session] ||= EvaluationSession.new
+      dependencies[:type] = type
+      dependencies[:key] = key
       unless strict
         # One session for every condition the package answers in this evaluation.
         return session.run({ type: type, __featurevisor_entry_key: key }) do
-          options = dependencies.merge(type: type, key: key)
           evaluated = begin
-            before_modules(options)
+            before_modules(dependencies)
           rescue *Modules::CAUGHT => error
             # A read goes on with the options from before the phase.
             report(instance, error, type, key, "beforeEvaluation failed")
-            options
+            dependencies
           end
           callback.call(Scope.new(instance, evaluated, type, key, false))
         end
@@ -117,26 +114,25 @@ module Featurevisor
       evaluation = nil
       context = nil
       session.run({ type: type, __featurevisor_entry_key: key }) do
-        options = dependencies.merge(type: type, key: key)
         failure = nil
         evaluated = begin
-          before_modules(options)
+          before_modules(dependencies)
         rescue *Modules::CAUGHT => error
           # None of the phase's changes apply, and the evaluation fails.
           failure = error
-          options
+          dependencies
         end
         context = evaluated[:context]
         scope = Scope.new(instance, evaluated, type, key, true, failure)
         evaluation = begin
           answered = failure ? nil : callback.call(scope)
           # A failure, a module's or a condition's, fails the answer whatever the block did with it.
-          failure = scope.send(:failure)
+          failure = scope.instance_variable_get(:@failure)
           raise failure if failure
 
           evaluation_of(answered, evaluated, type, key)
         rescue *Modules::CAUGHT => error
-          failure = scope.send(:failure) || error
+          failure = scope.instance_variable_get(:@failure) || error
           report(instance, failure, type, key, "Package evaluation failed")
           { type: type, key: key, reason: Featurevisor::EvaluationReason::ERROR, error: failure }
         end
@@ -149,24 +145,28 @@ module Featurevisor
     # The evaluation a block's answer makes, a new hash { type:, key:, reason:, details: },
     # through every module's after_evaluation.
     def self.evaluation_of(answered, options, type, key)
-      reason = answered.is_a?(Hash) ? (answered.key?(:reason) ? answered[:reason] : answered["reason"]) : nil
-      reason = reason.name if reason.is_a?(Symbol)
+      reason = answered[:reason] if answered.is_a?(Hash)
       unless reason.is_a?(String)
-        raise TypeError, "The callback of evaluate for #{type} #{key.to_s.inspect} answered no reason. " \
-                         "Answer { reason:, details: }, or use read for a result that is not an answer."
+        # An answer with text keys, or a reason as a symbol, read once the usual shape is not there.
+        reason = answered["reason"] if reason.nil? && answered.is_a?(Hash)
+        reason = reason.name if reason.is_a?(Symbol)
+        unless reason.is_a?(String)
+          raise TypeError, "The callback of evaluate for #{type} #{key.to_s.inspect} answered no reason. " \
+                           "Answer { reason:, details: }, or use read for a result that is not an answer."
+        end
       end
       # An error is raised, so it has an error, one diagnostic and no after_evaluation.
       if reason == Featurevisor::EvaluationReason::ERROR
         raise "The callback of evaluate for #{type} #{key.to_s.inspect} answered error. Raise the error instead."
       end
 
-      reason = -reason unless reason.frozen?
-      details = answered.key?(:details) ? answered[:details] : answered["details"]
+      details = answered[:details]
+      details = answered["details"] if details.nil? && !answered.key?(:details)
       evaluation = details.nil? ? { type: type, key: key, reason: reason } : { type: type, key: key, reason: reason, details: details }
       modules_manager = options[:modules_manager]
       return evaluation unless modules_manager&.after_evaluation?
 
-      modules_manager.run_after_evaluation_modules(evaluation, options.reject { |name, _| Evaluate.private_evaluation_option?(name) })
+      modules_manager.run_after_evaluation_modules(evaluation, Evaluate.public_options(options))
     end
     private_class_method :evaluation_of
 
@@ -178,10 +178,8 @@ module Featurevisor
       modules_manager = options[:modules_manager]
       return options unless modules_manager&.before_evaluation?
 
-      private_options = options.select { |name, _| Evaluate.private_evaluation_option?(name) }
-      public_options = options.reject { |name, _| Evaluate.private_evaluation_option?(name) }
-      evaluated = modules_manager.run_before_evaluation_modules(public_options)
-      evaluated = evaluated.reject { |name, _| Evaluate.private_evaluation_option?(name) }.merge(private_options)
+      evaluated = modules_manager.run_before_evaluation_modules(Evaluate.public_options(options))
+      evaluated = Evaluate.public_options(evaluated).merge!(Evaluate.private_options(options))
       { sticky: :__featurevisor_sticky_features_source,
         sticky_variables: :__featurevisor_sticky_variables_source }.each do |field, source|
         next if evaluated[field].equal?(options[field])
@@ -209,7 +207,7 @@ module Featurevisor
     def self.reader_map(readers)
       return EMPTY_READERS if readers.nil? || readers.empty?
       # Symbol keys, as a package usually gives them, need no copy.
-      return readers if readers.each_key.all?(Symbol)
+      return readers if readers.all? { |name, _| name.is_a?(Symbol) }
 
       readers.transform_keys(&:to_sym)
     end

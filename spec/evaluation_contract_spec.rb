@@ -535,6 +535,39 @@ RSpec.describe "The evaluation contract" do
     end
   end
 
+  describe "module options" do
+    it "lists every option of the SDK's own that modules never see" do
+      used = Dir[File.expand_path("../lib/featurevisor/**/*.rb", __dir__)].flat_map do |path|
+        File.read(path).scan(/\b(__featurevisor_[a-z_]+)\b/).flatten
+      end.uniq.map(&:to_sym) - %i[__featurevisor_ __featurevisor_decoded_json]
+
+      expect(used - Featurevisor::Evaluate.const_get(:PRIVATE_OPTIONS)).to eq([])
+    end
+
+    it "hands modules no option of the SDK's own, in any phase, a package's included" do
+      seen = []
+      f, api = setup([{
+                       name: "spy",
+                       before_evaluation: lambda { |options|
+                         seen << options.keys
+                         # A module that hands back an option of the SDK's own does not reach the next phase with it.
+                         options.merge(__featurevisor_session: :forged)
+                       },
+                       after_evaluation: lambda { |evaluation, options|
+                         seen << options.keys
+                         evaluation
+                       }
+                     }])
+
+      expect(f.is_enabled("checkout")).to be(true)
+      expect(f.get_variable("theme")).to eq("light")
+      api[:evaluate].call({ type: "test", key: "first" }) { |scope| { reason: "answered", details: scope.match_conditions([{ feature: "paid" }]) } }
+
+      expect(seen.flatten.grep(/\A__featurevisor/)).to eq([])
+      expect(seen.length).to be >= 10
+    end
+  end
+
   describe "threads and memory" do
     it "keeps no reference from a module to the instances it was added to" do
       shared = Featurevisor::Modules::FeaturevisorModule.new(name: "shared", observe_evaluation: ->(_evaluation, _options) {})

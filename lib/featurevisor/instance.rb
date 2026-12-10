@@ -421,13 +421,12 @@ module Featurevisor
         return evaluate_variable_without_feature(feature_or_variable_key, context, context_or_options)
       end
 
-      Featurevisor::Evaluate.evaluate_with_modules(
-        get_evaluation_dependencies(context_or_options, options).merge(
-          type: "variable",
-          feature_key: feature_or_variable_key,
-          variable_key: variable_key_or_context
-        )
-      )
+      dependencies = get_evaluation_dependencies(context_or_options, options)
+      dependencies[:type] = "variable"
+      dependencies[:feature_key] = feature_or_variable_key
+      dependencies[:variable_key] = variable_key_or_context
+      dependencies[:__featurevisor_session] ||= EvaluationSession.new
+      Featurevisor::Evaluate.evaluate_with_modules(dependencies)
     end
     private :variable_evaluation
 
@@ -608,12 +607,13 @@ module Featurevisor
 
     # A flag's or a variation's evaluation, for a getter that reads its value.
     def read_feature(type, feature_key, context, options)
-      Featurevisor::Evaluate.evaluate_with_modules(
-        get_evaluation_dependencies(context, options).merge(
-          type: type,
-          feature_key: feature_key
-        )
-      )
+      # The dependencies are made for this read alone, so it names itself in them, and a
+      # public read starts its session there.
+      dependencies = get_evaluation_dependencies(context, options)
+      dependencies[:type] = type
+      dependencies[:feature_key] = feature_key
+      dependencies[:__featurevisor_session] ||= EvaluationSession.new
+      Featurevisor::Evaluate.evaluate_with_modules(dependencies)
     end
 
     # A detailed evaluation for its caller, with key, which the SDK sets while evaluating
@@ -662,7 +662,8 @@ module Featurevisor
         result = session.run(session_options,
                              prerequisite: options[:__featurevisor_prerequisite]) do
         if @modules_manager.before_evaluation?
-          evaluation_options = @modules_manager.run_before_evaluation_modules(evaluation_options)
+          # Without any option of the SDK's own a module returned, as a getter's are.
+          evaluation_options = Evaluate.public_options(@modules_manager.run_before_evaluation_modules(evaluation_options))
         end
         named = evaluation_options
         session.update_current(evaluation_options)
@@ -736,7 +737,10 @@ module Featurevisor
         if @modules_manager.after_evaluation?
           evaluation = @modules_manager.run_after_evaluation_modules(evaluation, evaluation_options)
         end
-        report_diagnostic(level: "debug", code: evaluation[:reason], message: "Global variable evaluated", details: evaluation)
+        # Built only when something receives debug diagnostics.
+        if diagnostic_interested?("debug")
+          report_diagnostic(level: "debug", code: evaluation[:reason], message: "Global variable evaluated", details: evaluation)
+        end
         observed = evaluation
         end
       rescue *Modules::CAUGHT => e

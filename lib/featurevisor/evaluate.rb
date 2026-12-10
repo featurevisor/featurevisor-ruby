@@ -52,15 +52,20 @@ module Featurevisor
       # nothing new, so nothing is observed for it again.
       observed = nil
       begin
-        session = options[:__featurevisor_session] || EvaluationSession.new
-        options = options.merge(__featurevisor_session: session)
-        if options[:__featurevisor_prerequisite]
-          options[:sticky] = options[:__featurevisor_sticky_features_source].call if options[:__featurevisor_sticky_features_source]
-          options[:sticky_variables] = options[:__featurevisor_sticky_variables_source].call if options[:__featurevisor_sticky_variables_source]
-          options[:datafile] = options[:__featurevisor_datafile_source].call if options[:__featurevisor_datafile_source]
+        session = options[:__featurevisor_session]
+        # A getter's own options already hold its new session, and are read as they are. A
+        # dependency's are copied, since it reads its sticky values and datafile afresh.
+        if session.nil? || options[:__featurevisor_prerequisite]
+          session ||= EvaluationSession.new
+          options = options.merge(__featurevisor_session: session)
+          if options[:__featurevisor_prerequisite]
+            options[:sticky] = options[:__featurevisor_sticky_features_source].call if options[:__featurevisor_sticky_features_source]
+            options[:sticky_variables] = options[:__featurevisor_sticky_variables_source].call if options[:__featurevisor_sticky_variables_source]
+            options[:datafile] = options[:__featurevisor_datafile_source].call if options[:__featurevisor_datafile_source]
+            options[:dependency_of] = session.dependency_of
+            options[:dependency_purpose] ||= "condition"
+          end
         end
-        options[:dependency_of] = session.dependency_of if options[:__featurevisor_prerequisite]
-        options[:dependency_purpose] ||= "condition" if options[:__featurevisor_prerequisite]
         result = session.run(options, prerequisite: options[:__featurevisor_prerequisite]) do
           modules_manager = options[:modules_manager]
           # The usual read has no modules. Keep its evaluation options intact so
@@ -69,10 +74,8 @@ module Featurevisor
           if modules_manager&.before_evaluation?
             # Modules get a copy without the SDK's own options, so the options the call
             # began with stay as they were until every module has returned.
-            private_options = options.select { |key, _| private_evaluation_option?(key) }
-            public_options = options.reject { |key, _| private_evaluation_option?(key) }
-            result_options = modules_manager.run_before_evaluation_modules(public_options)
-            result_options = result_options.reject { |key, _| private_evaluation_option?(key) }.merge(private_options)
+            result_options = modules_manager.run_before_evaluation_modules(public_options(options))
+            result_options = public_options(result_options).merge!(private_options(options))
           end
           { sticky: :__featurevisor_sticky_features_source,
             sticky_variables: :__featurevisor_sticky_variables_source }.each do |field, source|
@@ -119,7 +122,7 @@ module Featurevisor
           # bucket_key hook raised, is seen by observers alone, as every failure is.
           if modules_manager&.after_evaluation? && evaluation[:reason] != Featurevisor::EvaluationReason::ERROR
             evaluation = modules_manager.run_after_evaluation_modules(
-              evaluation, result_options.reject { |key, _| private_evaluation_option?(key) }
+              evaluation, public_options(result_options)
             )
           end
 
@@ -166,7 +169,26 @@ module Featurevisor
     end
 
     PRIVATE_OPTION_PREFIX = "__featurevisor_"
-    private_constant :PRIVATE_OPTION_PREFIX
+    # Every option of the SDK's own, which modules never see. Taken out in C rather than
+    # by testing each key, and a spec holds that it lists every one the SDK uses.
+    PRIVATE_OPTIONS = %i[
+      __featurevisor_prerequisite __featurevisor_session __featurevisor_sticky_features_source
+      __featurevisor_sticky_variables_source __featurevisor_child_generation __featurevisor_project_variable
+      __featurevisor_readers __featurevisor_instance __featurevisor_entry_key __featurevisor_effective_context
+      __featurevisor_datafile_source __featurevisor_child_sticky_features __featurevisor_child_sticky_variables
+      __featurevisor_bulk __featurevisor_generation __featurevisor_no_value
+    ].freeze
+    private_constant :PRIVATE_OPTION_PREFIX, :PRIVATE_OPTIONS
+
+    # The options without the SDK's own, as a new hash, for modules.
+    def self.public_options(options)
+      options.except(*PRIVATE_OPTIONS)
+    end
+
+    # The SDK's own options alone, as a new hash.
+    def self.private_options(options)
+      options.slice(*PRIVATE_OPTIONS)
+    end
 
     # Whether an option is the SDK's own, never shown to modules. Symbols, as options
     # are written, are tested without making a string.
