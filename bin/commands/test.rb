@@ -347,7 +347,10 @@ module FeaturevisorCLI
             next unless assertion.is_a?(Hash)
 
             # A spec lint refuses fails every case with one error per refusal, building nothing for it.
-            test_result = refusal ? refused_result(result[:source], refusal) : nil
+            # Each case carries the refusals that belong to it, and a listing from before that has the spec's.
+            case_refusal = assertion.dig(:_case, :refusal)
+            case_refusal = refusal unless case_refusal.is_a?(Array) && !case_refusal.empty?
+            test_result = refusal ? refused_result(result[:source], case_refusal) : nil
             test_result ||= execute_assertion(test, type, assertion, datafiles_by_key, segments_by_key, level, set)
             test_result ||= { has_error: true, errors: "      ✘ test assertion could not be evaluated\n", duration: 0 }
             errors = error_objects(test_result[:errors], type: refusal ? nil : type, assertion: assertion)
@@ -599,7 +602,7 @@ module FeaturevisorCLI
         found = if path.empty?
                   view.render_as == "object" ? nil : view.constraints
                 elsif !path.last.is_a?(Integer)
-                  parent = path.length > 1 ? view.field(path[0...-1].join(".")) : view
+                  parent = path.length > 1 ? view.field(Featurevisor::Schemas.format_path(path[0...-1])) : view
                   parent.render_as == "object" ? parent.field_constraints[path.last.to_s] : nil
                 end
         return {} unless found

@@ -169,7 +169,10 @@ RSpec.describe FeaturevisorCLI::Commands::Test do
       command = described_class.new(options)
       refusal = [{ path: ["assertions", 0, "description"], message: 'Unknown matrix value "row.plan"' },
                  { path: [], message: "Nothing to test" }]
-      refused = { segment: "paid", assertions: [{ description: "The ${{ row.plan }} plan", _case: { id: "a" } }, { description: "Another", _case: { id: "b" } }],
+      own = [{ path: ["assertions", 1], message: "Not run, since lint refuses this spec at assertions.0.description" }]
+      refused = { segment: "paid", assertions: [{ description: "The ${{ row.plan }} plan", _case: { id: "a", refusal: [refusal.first] } },
+                                                { description: "Another", _case: { id: "b", refusal: own } },
+                                                { description: "Listed before cases carried theirs", _case: { id: "c" } }],
                   _test: { source: "tests/segments/paidMatrix.spec.yml", set: nil, entityType: "segment", refusal: refusal } }
       empty = { segment: "free", assertions: [], _test: { source: "tests/segments/free.spec.yml", set: nil, entityType: "segment", refusal: refusal } }
       other = { segment: "ghost", assertions: [{ description: "Runs as usual", context: {}, expectedToMatch: true, _case: { id: "c" } }],
@@ -180,8 +183,11 @@ RSpec.describe FeaturevisorCLI::Commands::Test do
       by_source = report[:results].to_h { |result| [result[:source], result] }
 
       cases = by_source["tests/segments/paidMatrix.spec.yml"][:cases]
-      expect(cases.map { |entry| entry[:passed] }).to eq([false, false])
-      messages = cases.first[:errors].map { |error| error[:message] }
+      expect(cases.map { |entry| entry[:passed] }).to eq([false, false, false])
+      # A case carries its own refusals, and one from a listing from before that has every one of the spec's.
+      expect(cases[0][:errors].map { |error| error[:message] }).to eq(['tests/segments/paidMatrix.spec.yml, assertions.0.description: Unknown matrix value "row.plan"'])
+      expect(cases[1][:errors].map { |error| error[:message] }).to eq(["tests/segments/paidMatrix.spec.yml, assertions.1: Not run, since lint refuses this spec at assertions.0.description"])
+      messages = cases[2][:errors].map { |error| error[:message] }
       expect(messages).to eq(['tests/segments/paidMatrix.spec.yml, assertions.0.description: Unknown matrix value "row.plan"',
                               "tests/segments/paidMatrix.spec.yml: Nothing to test"])
       expect(cases.first[:errors].map { |error| error[:type] }.uniq).to eq(["spec"])
