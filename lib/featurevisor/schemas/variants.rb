@@ -10,9 +10,9 @@ module Featurevisor
       # The field that tells the branches apart, such as method, and each branch with its constant.
       Found = Struct.new(:key, :branches)
       Branch = Struct.new(:node, :value)
-      # What a oneOf's branches led to, since a reference can lead to another schema in a later datafile,
-      # what they make of it, and each variant settled, by branch index.
-      Known = Struct.new(:nodes, :found, :settled, :names, :static)
+      # What a oneOf makes of its branches in one edition of the schemas, since they and their fields can reference
+      # any of them, and each variant settled, by branch index.
+      Known = Struct.new(:edition, :found, :settled, :names)
       ABSENT = Values::ABSENT
 
       module_function
@@ -49,21 +49,19 @@ module Featurevisor
       def known_of(node, resolver)
         return nil unless node[:oneOf].is_a?(Array)
 
+        # Read before the schemas are, so what an older one says is never kept as the newer edition's.
+        edition = resolver.edition
         entry = resolver.kept(node, :variants)
-        # Branches written in place lead to the same nodes whatever the datafile, so what was found stays.
-        return entry if entry&.static
+        return entry if entry && entry.edition == edition
 
         nodes = node[:oneOf].map { |branch| Engine.follow_node(branch, resolver) }
         # A branch that is the node itself would be a variant of itself without end, which lint refuses.
         return nil if nodes.any? { |each| each.equal?(node) }
 
-        if entry.nil? || entry.nodes.each_with_index.any? { |each, index| !each.equal?(nodes[index]) }
-          found = find(nodes, resolver)
-          # The names of every branch's fields as text, the keys of the values asked about.
-          names = found ? found.branches.flat_map { |branch| fields_of(branch.node).keys.map(&:to_s) }.to_set : nil
-          entry = resolver.keep(node, :variants, Known.new(nodes, found, {}, names, node[:oneOf].none? { |branch| branch.is_a?(Hash) && branch[:schema].is_a?(String) }))
-        end
-        entry
+        found = find(nodes, resolver)
+        # The names of every branch's fields as text, the keys of the values asked about.
+        names = found ? found.branches.flat_map { |branch| fields_of(branch.node).keys.map(&:to_s) }.to_set : nil
+        resolver.keep(node, :variants, Known.new(edition, found, {}, names))
       end
 
       # The variants a node has, or nil for one that has none.

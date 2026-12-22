@@ -357,6 +357,30 @@ RSpec.describe "Featurevisor::Schemas limits" do
     check.call(merged["after"])
   end
 
+  it "takes another kind of value for a branch once a schema inside it changes" do
+    pair = { oneOf: [
+      { type: "object", properties: { in: { schema: "inner" }, a: { type: "string" } }, required: ["in", "a"] },
+      { type: "object", properties: { in: { const: "x" }, b: { type: "string" } }, required: ["in"] }
+    ] }
+    f = instance({ outer: { hash: "o", oneOf: [pair, { type: "string" }] }, inner: { hash: "s", type: "string" } })
+    s = Featurevisor::Schemas.create(f)
+    # No constant tells the two apart yet, so the pair cannot say what it takes.
+    expect(s.validate("outer", { "in" => "p" }).issues.map(&:code)).to eq(["oneOf"])
+    f.set_datafile(datafile({ inner: { hash: "p", const: "p" } }))
+    expect(s.validate("outer", { "in" => "p" }).issues.map { |issue| [issue.code, issue.path] }).to eq([["required", ["a"]]])
+  end
+
+  it "encodes an issue of a name a request gives that is no UTF-8" do
+    name = "a\xFF".dup.force_encoding("UTF-8")
+    s = schemas_of({ m: { hash: "m", type: "object", additionalProperties: { type: "string", maxLength: 1 } } })
+    [name, name.b].each do |given|
+      issues = s.get("m").field(given).validate("long").issues
+      expect(issues.map { |issue| issue.params[:key] }).to eq(["a\uFFFF"])
+      expect { JSON.generate(issues.map(&:to_h)) }.not_to raise_error
+      expect { s.get("m").dependents(given) }.not_to raise_error
+    end
+  end
+
   describe "what the fields of a view share" do
     let(:names) { Array.new(100) { |at| "f#{at}" } }
 

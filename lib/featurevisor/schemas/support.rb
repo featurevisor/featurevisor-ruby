@@ -101,7 +101,8 @@ module Featurevisor
       # characters, and with a limit, it stops as soon as it has more steps than the limit, so a long name from a
       # request is refused early.
       def parse(path, limit = nil)
-        chars = path.to_s.chars
+        # A request's name can hold bytes that are no UTF-8, which no issue's path may.
+        chars = Values.text(path.to_s).chars
         steps = []
         key = +""
         index = 0

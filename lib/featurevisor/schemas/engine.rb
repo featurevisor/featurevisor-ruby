@@ -151,8 +151,9 @@ module Featurevisor
         end
       end
 
-      # The nodes a oneOf's branches resolved to, and the branch that takes each kind of value when no two take the same.
-      OneOfKinds = Struct.new(:nodes, :by_kind)
+      # The edition of the schemas it was worked out in, and the branch that takes each kind of value when no two take
+      # the same.
+      OneOfKinds = Struct.new(:edition, :by_kind)
 
       # The most references a validation follows inside one another, which limits how deep a value can
       # nest through them: a tree whose nodes each reference the tree's schema can be 128 levels deep. A loop
@@ -450,16 +451,13 @@ module Featurevisor
         branch_nodes = node[:oneOf]
         branches = branch_nodes.map { |branch| resolver.compile(branch) }
         cached = nil
-        # Branches written in place resolve to the same nodes whatever the datafile.
-        static = branch_nodes.none? { |branch| branch.is_a?(Hash) && branch[:schema].is_a?(String) }
-        # What the branches take, read each time the nodes they resolve to change, since a branch's reference can resolve to another schema.
+        # What the branches take, kept while no schema changes, since a branch, or what it holds, can reference any.
         kinds_now = lambda do
           current = cached
-          next current if static && current
+          edition = resolver.edition
+          next current if current && current.edition == edition
 
           nodes = branch_nodes.map { |branch| resolve_node(branch, resolver) }
-          next current if current && current.nodes.each_with_index.all? { |resolved, index| resolved.equal?(nodes[index]) }
-
           # Disjoint when every branch can say what it takes and no kind repeats across them.
           by_kind = {}
           disjoint = true
@@ -472,7 +470,7 @@ module Featurevisor
             end
             break unless disjoint
           end
-          cached = OneOfKinds.new(nodes, disjoint ? by_kind : nil)
+          cached = OneOfKinds.new(edition, disjoint ? by_kind : nil)
         end
         lambda do |value, run, at|
           # Objects told apart by a field: the one the value names judges it, with the shared fields.
@@ -549,7 +547,14 @@ module Featurevisor
       # Whether a branch can read what is beside its value, as a limit looked up by a field there does.
       def looks_beside?(branch, resolver)
         node = resolve_node(branch, resolver)
-        !node.nil? && (node[:oneOf].is_a?(Array) || !node[:mutations].nil? || !Keywords.read_keywords(node).empty?)
+        # What is beside a list is beside its items too, however many lists are in one another.
+        (MAX_REFERENCE_DEPTH + 1).times do |depth|
+          return false unless node
+          return true if node[:oneOf].is_a?(Array) || !node[:mutations].nil? || !Keywords.read_keywords(node).empty?
+
+          node = resolve_node(node[:items], resolver) if depth < MAX_REFERENCE_DEPTH
+        end
+        true
       end
 
       def number_keyword(node, key)
