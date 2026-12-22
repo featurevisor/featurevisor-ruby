@@ -48,9 +48,61 @@ module Featurevisor
         end
       end
 
-      # where is the path of the value, lookup its messages and title, and around the object the field sits in,
-      # whose fields a lookup's key can read.
-      Position = Struct.new(:path, :lookup, :around)
+      # Where validation is in a value: its path, the message path and schema messages around it with the
+      # title and an entry's own message, and around, the object the field sits in, whose fields a lookup's
+      # key can read. A value that passes reports nothing, so a place below another keeps its parent and its
+      # own key, and builds the paths the first time they are read.
+      class Position
+        attr_reader :scopes, :title, :own, :around, :level, :mlevel
+
+        # A place with its paths given, such as the root, or one an issue is reported at.
+        def initialize(path, lookup, around = nil, parent = nil, key = nil, mkey = nil)
+          @around = around
+          if parent
+            @parent = parent
+            @key = key
+            @mkey = mkey
+            @scopes = parent.scopes
+            @level = parent.level + 1
+            @mlevel = mkey.nil? ? parent.mlevel : parent.mlevel + 1
+          else
+            @path = path
+            @mpath = lookup.mpath
+            @scopes = lookup.scopes
+            @title = lookup.title
+            @own = lookup.own
+            @level = path.length
+            @mlevel = @mpath.length
+          end
+        end
+
+        # The place of a key, an index, [] or * below another. mkey is its name in a message path, or nil for
+        # a key the schema has no field for, which words its issues as its object does.
+        def self.below(parent, key, mkey, around)
+          new(nil, nil, around, parent, key, mkey)
+        end
+
+        def path
+          @path ||= @parent.path + [@key]
+        end
+
+        def mpath
+          @mpath ||= @mkey.nil? ? @parent.mpath : @parent.mpath + [@mkey]
+        end
+
+        # What it says of the messages and the title, which is itself.
+        def lookup
+          self
+        end
+
+        # The same place with other messages and another title, such as a node's own.
+        def worded(scopes, title)
+          copy = dup
+          copy.instance_variable_set(:@scopes, scopes)
+          copy.instance_variable_set(:@title, title)
+          copy
+        end
+      end
 
       # The nodes a oneOf's branches resolved to, and the branch that takes each kind of value when no two take the same.
       OneOfKinds = Struct.new(:nodes, :by_kind)
@@ -149,7 +201,7 @@ module Featurevisor
       # Where a missing field's issue sits: at the field, worded by the messages for that field, with its title.
       def missing_field(path, mpath, scopes, field, resolver)
         scopes = own_scopes(field, mpath.length, resolver, scopes.dup)
-        Position.new(path, lookup(mpath, scopes, title_of(field, resolver)), nil)
+        Position.new(path, lookup(mpath, scopes, title_of(field, resolver)))
       end
 
       # The schema a reference leads to, as this use of it has it: after the schema's own mutations come the
@@ -454,9 +506,8 @@ module Featurevisor
             repeated = repeated_at(value)
             report(run, at, "uniqueItems", { index: repeated }) if repeated
           end
-          mpath = at.lookup.mpath + ["[]"]
           value.each_with_index do |item, index|
-            position = Position.new(at.path + [index], lookup(mpath, at.lookup.scopes), at.around)
+            position = Position.below(at, index, "[]", at.around)
             if items
               items.call(item, run, position)
             elsif !item.is_a?(String)
@@ -517,11 +568,11 @@ module Featurevisor
           end
           value.each do |key, child|
             if compiled.key?(key)
-              compiled[key].call(child, run, Position.new(at.path + [key], lookup(at.lookup.mpath + [key], at.lookup.scopes), value))
+              compiled[key].call(child, run, Position.below(at, key, key, value))
             elsif additional == true
               next
             elsif compiled_additional
-              compiled_additional.call(child, run, Position.new(at.path + [key], lookup(at.lookup.mpath + ["*"], at.lookup.scopes), value))
+              compiled_additional.call(child, run, Position.below(at, key, "*", value))
             elsif properties || has_additional
               # Anything but true or a schema, false included, takes no key beyond properties. An extra key
               # has no field of its own, so the object that rejects it words its issue, without a title.
@@ -536,7 +587,7 @@ module Featurevisor
 
       # Where a key an object has no field for sits, worded by the object's messages, without a title of its own.
       def untitled(at, key)
-        Position.new(at.path + [key], lookup(at.lookup.mpath, at.lookup.scopes), nil)
+        Position.below(at, key, nil, nil)
       end
 
       def type_matches?(type, value)
@@ -616,7 +667,7 @@ module Featurevisor
         key = node[:schema]
         lambda do |value, run, at|
           following = run.following
-          level = at.path.length
+          level = at.level
           # A walk only goes deeper into the value, so the same key at the same depth is the same value.
           loops = run.depth >= MAX_REFERENCE_DEPTH
           index = following.length - 2
@@ -878,7 +929,7 @@ module Featurevisor
 
             # An issue entry's issue sits at its own path, so the mutation is one that changed issues.
             refine = issue.code == "refine"
-            rule, whole = refine ? [nil, nil] : rule_of(rules, issue.path[at.path.length..] || [], issue.code, issue.params, resolver)
+            rule, whole = refine ? [nil, nil] : rule_of(rules, issue.path[at.level..] || [], issue.code, issue.params, resolver)
             matched.reverse_each do |index|
               named = (mutations[index][:operations] || []).any? do |operation|
                 path = operation.is_a?(Hash) ? operation[:path] : nil
@@ -964,7 +1015,7 @@ module Featurevisor
           rules.call(value, run, at)
           next unless value.is_a?(Hash)
 
-          found = run.shapes[before..].map { |path| path.drop(at.path.length) }
+          found = run.shapes[before..].map { |path| path.drop(at.level) }
           reader = input_reader(value)
           entries.each_with_index do |entry, index|
             next if found.any? { |path| waits[index].any? { |wait| Paths.at_or_inside?(path, wait) } }
@@ -980,7 +1031,7 @@ module Featurevisor
             parts.each_with_index do |part, depth|
               field = child(child(resolve_node(field, resolver, held), :properties), part.to_sym)
               held = Values.child_of(held, part)
-              own_scopes(field, at.lookup.mpath.length + depth + 1, resolver, scopes)
+              own_scopes(field, at.mlevel + depth + 1, resolver, scopes)
             end
             title = parts.empty? ? at.lookup.title : title_of(field, resolver)
             target = Position.new(at.path + parts, lookup(at.lookup.mpath + parts, scopes, title,
@@ -1040,10 +1091,9 @@ module Featurevisor
         return rules if messages.nil? && title.nil?
 
         lambda do |value, run, at|
-          scopes = messages ? at.lookup.scopes + [Messages::Scope.new(messages, at.lookup.mpath.length)] : at.lookup.scopes
+          scopes = messages ? at.scopes + [Messages::Scope.new(messages, at.mlevel)] : at.scopes
           # A reference's own title wins over the title of the schema it references.
-          found = lookup(at.lookup.mpath, scopes, at.lookup.title.nil? ? title : at.lookup.title, at.lookup.own)
-          rules.call(value, run, Position.new(at.path, found, at.around))
+          rules.call(value, run, at.worded(scopes, at.title.nil? ? title : at.title))
         end
       end
     end

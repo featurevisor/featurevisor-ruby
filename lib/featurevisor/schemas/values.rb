@@ -81,13 +81,17 @@ module Featurevisor
         return value if depth > 256
 
         case value
-        when String then text(value)
+        # Text that is UTF-8 and valid, the usual case, needs no conversion.
+        when String then value.encoding == Encoding::UTF_8 && value.valid_encoding? ? value : text(value)
         when nil, Integer, Float, true, false then value
         when Symbol then value.to_s
         when Hash
+          # Only a symbol can read as the text of another key, so only keys that mix them are compared.
+          symbols = false
           value.each_with_object({}) do |(key, item), result|
-            name = text(key.to_s)
-            raise ArgumentError, "Two keys of the value are the same text, #{name.inspect}" if result.key?(name)
+            symbols ||= key.is_a?(Symbol)
+            name = key.is_a?(String) && key.encoding == Encoding::UTF_8 && key.valid_encoding? ? key : text(key.to_s)
+            raise ArgumentError, "Two keys of the value are the same text, #{name.inspect}" if symbols && result.key?(name)
 
             result[name] = plain(item, depth + 1)
           end
