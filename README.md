@@ -787,26 +787,26 @@ sign_up = s.get('signUp')
 
 A handle is stable, and reads the current datafile whenever it is used, so keep one for the life of the application.
 
-| Member                                      | What it is                                                                                                                  |
-| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `validate`, `valid?`, `parse`               | As on `s`, without the key                                                                                                  |
-| `field(path)`                               | The handle of one field, such as `field('displayName')`                                                                     |
-| `fields`                                    | An object's fields' handles, in [order](#read-annotations), each with its `name`                                            |
-| `constraints`, `field_constraints`          | HTML validation attributes, and `field_constraints` by field path on an object, [below](#read-constraints-and-choices)      |
-| `options`, `field_options`, `option(value)` | Its choices, `field_options` by field path on an object, and one choice by value                                            |
-| `render_as`                                 | What its rules say the field renders as, such as `'select'`                                                                 |
-| `annotations`                               | Its [annotations](#read-annotations)                                                                                        |
-| `starting_values(saved)`                    | The values [a form starts with](#start-a-form)                                                                              |
-| `from_form_data(data)`                      | A value read from [form data](#read-form-data)                                                                              |
-| `with_input(input)`                         | The same handle with an [input](#follow-the-values-typed-so-far)                                                            |
-| `excluded?`                                 | Whether the field [does not apply](#leave-out-what-does-not-apply) now                                                      |
-| `payload`                                   | With an input, that input [as the rules read it](#leave-out-what-does-not-apply)                                            |
-| `progress`                                  | The fields required now, and those [without a value](#show-what-is-left)                                                    |
-| `reads`                                     | The fields its rules' conditions read                                                                                       |
-| `dependents(path)`                          | The fields to [validate again](#validate-again-at-the-right-time) when one changes                                          |
+| Member                                      | What it is                                                                                                                 |
+| ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `validate`, `valid?`, `parse`               | As on `s`, without the key                                                                                                 |
+| `field(path)`                               | The handle of one field, such as `field('displayName')`                                                                    |
+| `fields`                                    | An object's fields' handles, in [order](#read-annotations), each with its `name`                                           |
+| `constraints`, `field_constraints`          | HTML validation attributes, and `field_constraints` by field path on an object, [below](#read-constraints-and-choices)     |
+| `options`, `field_options`, `option(value)` | Its choices, `field_options` by field path on an object, and one choice by value                                           |
+| `render_as`                                 | What its rules say the field renders as, such as `'select'`                                                                |
+| `annotations`                               | Its [annotations](#read-annotations)                                                                                       |
+| `starting_values(saved)`                    | The values [a form starts with](#start-a-form)                                                                             |
+| `from_form_data(data)`                      | A value read from [form data](#read-form-data)                                                                             |
+| `with_input(input)`                         | The same handle with an [input](#follow-the-values-typed-so-far)                                                           |
+| `excluded?`                                 | Whether the field [does not apply](#leave-out-what-does-not-apply) now                                                     |
+| `payload`                                   | With an input, that input [as the rules read it](#leave-out-what-does-not-apply)                                           |
+| `progress`                                  | The fields required now, and those [without a value](#show-what-is-left)                                                   |
+| `reads`                                     | The fields its rules' conditions read                                                                                      |
+| `dependents(path)`                          | The fields to [validate again](#validate-again-at-the-right-time) when one changes                                         |
 | `version`, `schema_hash`                    | Text that changes when the same value could [validate otherwise](#validate-again-at-the-right-time), and the schema's hash |
-| `subscribe { }`                             | A call when a [new datafile](#listen-for-changes) changes the schema                                                        |
-| `key`, `path`, `name`                       | The schema's key, and the field's path and own name                                                                         |
+| `subscribe { }`                             | A call when a [new datafile](#listen-for-changes) changes the schema                                                       |
+| `key`, `path`, `name`                       | The schema's key, and the field's path and own name                                                                        |
 
 `field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references, and goes into a nullable object and the [branches one field tells apart](https://featurevisor.com/docs/schemas/#tell-objects-apart). It stops at any other `oneOf`. A path the schema lacks fails closed with `schemaNotFound`.
 
@@ -1035,19 +1035,19 @@ value = sign_up.from_form_data(pairs)
 result = sign_up.validate(value)
 ```
 
-| Form data                                      | Value                                          |
-| ---------------------------------------------- | ---------------------------------------------- |
-| Names such as `address.city` or `items.0.name` | Nested hashes and arrays                       |
-| A name given several times, or `tags[]`        | An array, for an array field                   |
-| An empty string                                | Missing, or `nil` for a nullable field         |
-| An `integer` or `number` field                 | The number its text spells, or the text        |
-| A number too large to hold, such as an ID      | The text, which the field's type refuses       |
-| `on` or `true` in a `boolean` field            | `true`                                         |
-| `false`, or a box left unchecked               | `false`, as a checkbox sends nothing           |
-| A name the schema does not describe            | Left out, such as a submit button's            |
-| A required list with nothing chosen            | `[]`, as a multiple select sends nothing       |
-| A row of objects with every input empty        | `{}`, so later rows keep their indices         |
-| An index not below the number of entries       | Left out                                       |
+| Form data                                      | Value                                    |
+| ---------------------------------------------- | ---------------------------------------- |
+| Names such as `address.city` or `items.0.name` | Nested hashes and arrays                 |
+| A name given several times, or `tags[]`        | An array, for an array field             |
+| An empty string                                | Missing, or `nil` for a nullable field   |
+| An `integer` or `number` field                 | The number its text spells, or the text  |
+| A number too large to hold, such as an ID      | The text, which the field's type refuses |
+| `on` or `true` in a `boolean` field            | `true`                                   |
+| `false`, or a box left unchecked               | `false`, as a checkbox sends nothing     |
+| A name the schema does not describe            | Left out, such as a submit button's      |
+| A required list with nothing chosen            | `[]`, as a multiple select sends nothing |
+| A row of objects with every input empty        | `{}`, so later rows keep their indices   |
+| An index not below the number of entries       | Left out                                 |
 
 ```ruby
 sign_up.from_form_data(URI.decode_www_form(
