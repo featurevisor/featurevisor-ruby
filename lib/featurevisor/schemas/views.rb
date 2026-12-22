@@ -214,6 +214,81 @@ module Featurevisor
         some_node(node, resolver, ->(each) { holds_reads?(each) })
       end
 
+      # What a schema reads from outside its value: conditions to answer, and sources to read.
+      OutsideReads = Struct.new(:conditions, :sources)
+
+      # The parts of a source that read outside the value: an attribute or a variable, and a lookup's table and key.
+      def outside_sources(source, into)
+        return unless source.is_a?(Hash) && !source[:input].is_a?(String)
+
+        if source[:lookup].is_a?(Hash)
+          outside_sources(source[:lookup], into) unless source[:lookup][:table].is_a?(Hash)
+          outside_sources(source[:key], into)
+          return
+        end
+        into << source
+      end
+
+      # The leaves of conditions that read outside the value, each alone, and the sources compared with it.
+      def outside_leaves(conditions, reads)
+        tree = Engine.condition_tree(conditions)
+        return tree.each { |each| outside_leaves(each, reads) } if tree.is_a?(Array)
+
+        if tree.is_a?(String)
+          reads.conditions << tree unless tree == "*"
+          return
+        end
+        return unless tree.is_a?(Hash)
+
+        groups = %i[and or not].select { |group| tree.key?(group) }
+        groups.each { |group| outside_leaves(tree[group], reads) }
+        return unless groups.empty?
+
+        from = tree[:valueFrom]
+        if tree[:input].is_a?(String)
+          # The value's own side is the input, so only the other side reads outside.
+          outside_sources(from, reads.sources)
+        elsif from.is_a?(Hash) && from[:input].is_a?(String)
+          # Compared with a field, so what the leaf's own side reads is what can change.
+          if tree[:attribute].is_a?(String) then reads.sources << { attribute: tree[:attribute] }
+          elsif tree[:variable].is_a?(String)
+            reads.sources << (tree[:feature].nil? ? { variable: tree[:variable], path: tree[:path] } : { feature: tree[:feature], variable: tree[:variable], path: tree[:path] })
+          end
+        else
+          reads.conditions << tree
+        end
+      end
+
+      # What a schema reads from outside its value, at any depth, through references and what its mutations write:
+      # the leaves of its mutations' and issue entries' conditions, each alone, and every attribute, variable or
+      # table its keywords, defaults and entries' params read. Answering them tells whether the same value could
+      # validate otherwise, without the context itself.
+      def outside_reads_of(node, resolver)
+        reads = OutsideReads.new([], [])
+        seen = []
+        collect = lambda do |each|
+          next false if seen.any? { |held| held.equal?(each) }
+
+          seen << each
+          Keywords.read_keywords(each).each { |keyword| outside_sources(each[keyword], reads.sources) }
+          outside_sources(each[:annotations][:default], reads.sources) if Keywords.default_read?(each)
+          [each[:mutations], each[:issues]].each do |list|
+            next unless list.is_a?(Array)
+
+            list.each do |entry|
+              next unless entry.is_a?(Hash)
+
+              outside_leaves(entry[:conditions], reads)
+              entry[:params].each_value { |param| outside_sources(param, reads.sources) } if entry[:params].is_a?(Hash)
+            end
+          end
+          writes_of(each, resolver).each { |write| some_node(write.written.part, resolver, collect) if write.written.part.is_a?(Hash) }
+          false
+        end
+        some_node(node, resolver, collect)
+        reads
+      end
+
       # Whether a node's answers follow the context, at any depth and through references: through what its
       # keywords read, or through a condition of its mutations or issues that reads more than the value validated.
       def follows_context?(node, resolver)
@@ -495,6 +570,59 @@ module Featurevisor
           end
         end
         visit.call(node, "", [], nil)
+        # An optional object left with no values once read is not there, so each field inside one decides whether
+        # its own fields are asked for, at every depth.
+        holds = lambda do |field|
+          target = field.is_a?(Hash) && field[:schema].is_a?(String) ? Engine.reference_of(field, resolver) : field
+          target.is_a?(Hash) && (target[:type] == "object" || target[:properties].is_a?(Hash) || target[:oneOf].is_a?(Array))
+        end
+        child_path = ->(at, name, many) { name ? join_read(at, name) : many == "[]" ? "#{at}[]" : many ? join_read(at, many) : at }
+        own_fields = lambda do |current, seen, found = []|
+          next found unless current.is_a?(Hash)
+
+          key = current[:schema]
+          next(seen.include?(key) ? found : own_fields.call(Engine.reference_of(current, resolver), seen + [key], found)) if key.is_a?(String)
+
+          current[:properties].each_key { |name| found << name.to_s unless found.include?(name.to_s) } if current[:properties].is_a?(Hash)
+          current[:oneOf].each { |branch| own_fields.call(branch, seen, found) } if current[:oneOf].is_a?(Array)
+          found
+        end
+        inside = lambda do |current, at, seen, found|
+          next unless current.is_a?(Hash)
+
+          key = current[:schema]
+          if key.is_a?(String)
+            inside.call(Engine.reference_of(current, resolver), at, seen + [key], found) unless seen.include?(key)
+            next
+          end
+          map_children(current) do |child, name, many|
+            path = child_path.call(at, name, many)
+            found << path if (name || many) && !found.include?(path)
+            inside.call(child, path, seen, found)
+            child
+          end
+        end
+        optionals = lambda do |current, at, seen|
+          next unless current.is_a?(Hash)
+
+          key = current[:schema]
+          if key.is_a?(String)
+            optionals.call(Engine.reference_of(current, resolver), at, seen + [key]) unless seen.include?(key)
+            next
+          end
+          map_children(current) do |child, name, many|
+            path = child_path.call(at, name, many)
+            if name && holds.call(child)
+              fields = own_fields.call(child, seen).map { |field| join_read(path, field) }
+              found = []
+              inside.call(child, path, seen, found)
+              found.each { |read| fields.each { |field| add.call(read, field) } }
+            end
+            optionals.call(child, path, seen)
+            child
+          end
+        end
+        optionals.call(node, "", [])
         # Entries judge no shape themselves, so one pass over what the rest can change is enough.
         shaped = index.to_a.map { |changed, fields| [changed, fields.dup] }
         entries.each do |reads, target|
@@ -551,6 +679,16 @@ module Featurevisor
         out
       end
 
+      # Whether a value is one of a field's choices now, or the field has none. A list of choices is, while one of
+      # its items still is.
+      def choice?(field, value, resolver)
+        options = Derived.options(field, resolver)
+        return true unless options.is_a?(Array) && !options.empty?
+
+        offered = ->(item) { options.any? { |option| Values.same?(option.value, item) } }
+        value.is_a?(Array) ? value.any?(&offered) : offered.call(value)
+      end
+
       # The fields required now in a value, by dots with each row's index, with each node's matching
       # mutations applied for the value at it, inside the objects and rows the value holds, and those of them
       # without a value. A field that is absent is missing, as validation reads it.
@@ -588,17 +726,27 @@ module Featurevisor
           next unless held.is_a?(Hash)
 
           properties = Engine.named_fields(resolved[:properties], resolver)
-          Engine.required_keys(resolved, held).each_key do |name|
+          keys = Engine.required_keys(resolved, held)
+          keys.each_key do |name|
             field = properties[name]
-            next if field.is_a?(Hash) && field[:excluded] == true
+            # An object is no field to fill: its own required fields are, below.
+            next if (field.is_a?(Hash) && field[:excluded] == true) || Reading.holds_object?(field, resolver)
 
             path = join_read(at, name)
             required << path
-            missing << path unless held.key?(name)
+            given = held.fetch(name, ABSENT)
+            missing << path if given.equal?(ABSENT) || (given.is_a?(Array) && given.empty?) || !choice?(field, given, resolver)
           end
+          # In name order, which every SDK can follow whatever its maps keep. A required object nothing was
+          # entered for counts what it asks for.
           properties.keys.sort.each do |name|
             child = Values.child_of(held, name)
-            visit.call(properties[name], join_read(at, name), child, followed) unless child.equal?(ABSENT)
+            field = properties[name]
+            if !child.equal?(ABSENT)
+              visit.call(field, join_read(at, name), child, followed)
+            elsif keys.key?(name) && !(field.is_a?(Hash) && field[:excluded] == true) && Reading.holds_object?(field, resolver)
+              visit.call(field, join_read(at, name), {}, followed)
+            end
           end
         end
         visit.call(node, "", value, [])

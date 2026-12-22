@@ -44,7 +44,7 @@ RSpec.describe Featurevisor::Schemas do
     sign_up = {
       signUp: {
         hash: "s1", type: "object",
-        properties: { taxId: { type: "string" }, name: { type: "string" } },
+        properties: { taxId: { type: "string" }, name: { type: "string" } }, required: [],
         mutations: [{ key: "dutch", conditions: dutch, operations: [{ op: "appendUnique", path: ["required"], value: "taxId" }] }],
         issues: [{ key: "noAda", conditions: ["dutch", { input: "name", operator: "equals", value: "Ada" }], path: "name", message: "Pick another name" }]
       }

@@ -24,7 +24,8 @@ module SchemasSpecHelpers
   # What a handle's constraints are as the fixtures write them.
   def constraints_of(value)
     { "required" => value.required || nil, "minLength" => value.min_length, "maxLength" => value.max_length,
-      "min" => value.min, "max" => value.max, "step" => value.step, "multiple" => value.multiple || nil }.compact
+      "min" => value.min, "max" => value.max, "step" => value.step, "multiple" => value.multiple || nil,
+      "minItems" => value.min_items, "maxItems" => value.max_items }.compact
   end
 
   # A handle's members as the fixtures record them: constraints and options by field for an object, and its own otherwise.
@@ -205,6 +206,39 @@ RSpec.describe "Featurevisor::Schemas on a built datafile" do
     expect(Featurevisor::Schemas.create(f).keys).to eq(["B", "z", "é", "😀"])
   end
 
+  it "judges a view's field with the entries of the objects around it as JavaScript does" do
+    expected["viewFields"].each_with_index do |entry, index|
+      field = schemas_for(datafile).get(entry["schema"]).with_input(entry["input"]).field(entry["field"])
+      result = field.validate(entry["value"])
+      expect(canonical(JSON.parse(JSON.generate(result.issues)))).to eq(canonical(entry["issues"])), "view field #{index} #{entry["field"]}"
+    end
+  end
+
+  it "reads form data under the mutations that apply as JavaScript does" do
+    section = expected["formsUnderMutations"]
+    section["cases"].each_with_index do |entry, index|
+      f = Featurevisor.create_featurevisor(datafile: JSON.generate(section["datafile"]), log_level: "fatal")
+      handle = Featurevisor::Schemas.create(f).get(entry["schema"])
+      context = (entry["context"] || {}).transform_keys(&:to_sym)
+      expect(canonical(handle.from_form_data(entry["body"], context: context))).to eq(canonical(entry["value"])), "form under mutations #{index}"
+    end
+  end
+
+  it "words the keys of an open object as JavaScript does" do
+    section = expected["openKeys"]
+    f = Featurevisor.create_featurevisor(datafile: JSON.generate(section["datafile"]), log_level: "fatal")
+    schemas = Featurevisor::Schemas.create(f)
+    section["cases"].each_with_index do |entry, index|
+      handle = schemas.get(entry["schema"])
+      handle = handle.with_input(entry["input"]) if entry.key?("input")
+      handle = handle.field(entry["field"]) if entry.key?("field")
+      # Ruby has no public absent value, so the field's missing value is the engine's own marker.
+      missing = Featurevisor::Schemas.const_get(:Values)::ABSENT
+      result = entry.key?("value") || !entry.key?("field") ? handle.validate(entry["value"]) : handle.validate(missing)
+      expect(canonical(JSON.parse(JSON.generate(result.issues)))).to eq(canonical(entry["issues"])), "open keys #{index}"
+    end
+  end
+
   it "describes fields as JavaScript does" do
     schemas = schemas_for(datafile)
     sign_up = schemas.get("signUp")
@@ -234,7 +268,10 @@ RSpec.describe "Featurevisor::Schemas on a built datafile" do
       "bookingStreetCity" => booking_street.field("city"), "bookingStreetGuest" => booking_street.field("guests.0"),
       "subscription" => schemas.get("subscription"), "subscriptionReader" => schemas.get("subscription").field("readers[]"),
       "subscriptionNotify" => schemas.get("subscription").field("notify"), "order" => order, "dutchOrder" => dutch_order,
-      "dutchOrderKind" => dutch_order.field("documentKind")
+      "dutchOrderKind" => dutch_order.field("documentKind"),
+      "membershipBusinessBilling" => member_business.field("billing").with_input({ "country" => "nl", "city" => 5 }),
+      "membershipBilling" => schemas.get("membership").field("billing").with_input({ "city" => 5 }),
+      "orderInNl" => schemas_for(datafile, { "country" => "nl" }).get("order")
     }
     expect(handles.keys.sort).to eq(expected["members"].keys.sort)
     handles.each do |name, handle|
@@ -242,6 +279,9 @@ RSpec.describe "Featurevisor::Schemas on a built datafile" do
       found = members_of(handle)
       wanted["dependents"] = wanted["dependents"].transform_values(&:sort)
       found.each do |member, value|
+        next if canonical(value) == canonical(wanted[member])
+
+        puts "MISMATCH #{name} #{member}: got #{canonical(value)[0, 300]} wanted #{canonical(wanted[member])[0, 300]}" if ENV["MEMBERS_DEBUG"]
         expect(canonical(value)).to eq(canonical(wanted[member])), "#{name} #{member}"
       end
     end

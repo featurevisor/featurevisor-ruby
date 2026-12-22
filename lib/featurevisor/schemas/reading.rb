@@ -36,9 +36,24 @@ module Featurevisor
           end
         end
         Views.some_node(node, resolver, lambda do |each|
-          reads_differently?(each) || !Variants.variants_of(each, resolver).nil? ||
+          reads_differently?(each) || has_object_field?(each, resolver) || !Variants.variants_of(each, resolver).nil? ||
             Views.writes_of(each, resolver).any? { |write| holds.call(write.written.part) }
         end)
+      end
+
+      # Whether a field holds an object: its own, a schema's it references, one with variants or a nullable one's.
+      def self.holds_object?(field, resolver)
+        node = Engine.resolve_node(field, resolver)
+        return false unless node.is_a?(Hash)
+
+        Derived.object_node?(node) || !Variants.variants_of(node, resolver).nil? ||
+          (node = Derived.non_null_branch(node, resolver)).is_a?(Hash) && Derived.object_node?(node)
+      end
+
+      # Whether a node has a field that holds an object, which is absent when it is left with no values.
+      def self.has_object_field?(node, resolver)
+        properties = node[:properties]
+        properties.is_a?(Hash) && properties.each_value.any? { |field| holds_object?(field, resolver) }
       end
 
       # Whether a value says nothing was entered: null, NaN, or text that is empty or all white space.
@@ -153,6 +168,7 @@ module Featurevisor
         properties = Engine.named_fields(node[:properties], @resolver)
         additional = node[:additionalProperties]
         copy = nil
+        required = nil
         value.each do |key, given|
           field = properties.fetch(key, additional)
           next unless field.is_a?(Hash)
@@ -160,6 +176,11 @@ module Featurevisor
           # Whether the value is blank is asked before the field's node is resolved for what it says of blank.
           absent = field[:excluded] == true || (Reading.blank?(given) && Engine.child(Engine.resolve_node(field, @resolver), :blank) == "absent")
           found = absent ? nil : read(field, given, depth)
+          # An optional object left with no values, as a form's untouched group is, is not there.
+          if !absent && properties.key?(key) && found.is_a?(Hash) && found.empty? && Reading.holds_object?(field, @resolver)
+            required ||= Engine.required_keys(node, value)
+            absent = !required.key?(key)
+          end
           next if !absent && Values.same_read?(found, given)
 
           copy ||= value.dup

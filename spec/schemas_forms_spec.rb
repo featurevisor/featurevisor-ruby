@@ -113,12 +113,14 @@ RSpec.describe "Featurevisor::Schemas for forms" do
 
     it "leaves a number a double cannot hold as the text it was" do
       expect(handle.from_form_data([%w[age 12345678901234567890]])["age"]).to eq("12345678901234567890")
-      expect(handle.from_form_data([%w[age 1e3]])["age"]).to eq(1000)
-      expect(handle.from_form_data([%w[age 1.5]])["age"]).to eq(1.5)
+      expect(handle.from_form_data([%w[age 1e3]])["age"]).to eq("1e3")
+      expect(handle.from_form_data([%w[age 55.000]])["age"]).to eq("55.000")
+      expect(handle.from_form_data([%w[age 1.5]])["age"]).to eq("1.5")
     end
 
-    it "closes a name's index to the number of names posted" do
-      expect(handle.from_form_data([["tags[5]", "a"]])).to eq({ "newsletter" => false })
+    it "reads a list's rows in index order, numbered from 0, with no cap on an index" do
+      expect(handle.from_form_data([["tags[5]", "a"]])).to eq({ "tags" => ["a"], "newsletter" => false })
+      expect(handle.from_form_data([["tags[900000000]", "a"], ["tags[2]", "b"]])).to eq({ "tags" => %w[b a], "newsletter" => false })
       expect(handle.from_form_data([["tags[0]", "a"], ["tags[1]", "b"]])).to eq({ "tags" => %w[a b], "newsletter" => false })
     end
   end

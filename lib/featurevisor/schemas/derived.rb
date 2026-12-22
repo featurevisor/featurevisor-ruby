@@ -90,7 +90,10 @@ module Featurevisor
         when "integer", "number"
           FieldConstraints.new(required: is_required, **range_of(rules))
         else
-          FieldConstraints.new(required: is_required, multiple: rules[:type] == "array")
+          list = rules[:type] == "array"
+          FieldConstraints.new(required: is_required, multiple: list,
+                               min_items: list && Values.number?(rules[:minItems]) ? rules[:minItems] : nil,
+                               max_items: list && Values.number?(rules[:maxItems]) ? rules[:maxItems] : nil)
         end
       end
 

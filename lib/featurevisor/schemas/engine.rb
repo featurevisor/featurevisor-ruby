@@ -9,7 +9,7 @@ module Featurevisor
       # One validation: where issues go and how they are worded.
       class Run
         attr_reader :schema, :sources, :issues, :match, :read, :matches
-        attr_accessor :translate, :failed, :trial, :depth, :reading
+        attr_accessor :translate, :failed, :trial, :depth, :reading, :entries_above
         attr_writer :following
 
         # match answers conditions in the schema's package evaluation, with the context its modules leave,
@@ -30,6 +30,9 @@ module Featurevisor
           @reading = reading
           # Which mutations matched a value at a node, asked once whoever asks: reading a value and judging it.
           @matches = matches || []
+          # Reports only the issue entries of the objects above this depth, for a field of a view, which judges the
+          # entries around it on the whole input and its own below it.
+          @entries_above = nil
         end
 
         # The paths of the issues of shape found so far, which hold back the issues entries that read them.
@@ -55,7 +58,7 @@ module Featurevisor
       # key can read. A value that passes reports nothing, so a place below another keeps its parent and its
       # own key, and builds the paths the first time they are read.
       class Position
-        attr_reader :scopes, :title, :own, :around, :level, :mlevel
+        attr_reader :scopes, :title, :own, :around, :level, :mlevel, :list_title
 
         # A place with its paths given, such as the root, or one an issue is reported at.
         def initialize(path, lookup, around = nil, parent = nil, key = nil, mkey = nil)
@@ -67,6 +70,7 @@ module Featurevisor
             @scopes = parent.scopes
             @title = nil
             @own = nil
+            @list_title = nil
             @level = parent.level + 1
             @mlevel = mkey.nil? ? parent.mlevel : parent.mlevel + 1
           else
@@ -75,6 +79,7 @@ module Featurevisor
             @scopes = lookup.scopes
             @title = lookup.title
             @own = lookup.own
+            @list_title = lookup.list_title
             @level = path.length
             @mlevel = @mpath.length
           end
@@ -108,6 +113,12 @@ module Featurevisor
           @path = nil
           @mpath = nil
           @mlevel = mkey.nil? ? @parent.mlevel : @parent.mlevel + 1
+          self
+        end
+
+        # For a list's item without a title of its own, the list's, which its issues carry instead.
+        def list_titled(title)
+          @list_title = title
           self
         end
 
@@ -162,8 +173,8 @@ module Featurevisor
 
       module_function
 
-      def lookup(mpath, scopes, title = nil, own = nil)
-        Messages::Lookup.new(mpath, scopes, title, own)
+      def lookup(mpath, scopes, title = nil, own = nil, list_title = nil)
+        Messages::Lookup.new(mpath, scopes, title, own, list_title)
       end
 
       EMPTY_FIELDS = {}.freeze
@@ -201,7 +212,8 @@ module Featurevisor
         return if run.trial
 
         # The field's title, so a message can say {title} is required.
-        params = params.merge(title: found.title) unless found.title.nil?
+        title = found.title || found.list_title
+        params = params.merge(title: title) unless title.nil?
         message = Messages.choose(code, params, path, found, run.sources, own)
         # Frozen through, since modules that see the validation share it: its keys are the
         # value's own, frozen as hash keys are, or the schema's, frozen when it compiles.
@@ -620,7 +632,8 @@ module Featurevisor
           next if value.empty?
 
           # One place for every item, moved from one to the next.
-          position = Position.below(at, 0, "[]", at.around)
+          # An item without a title of its own is about the list, so it takes the list's.
+          position = Position.below(at, 0, "[]", at.around).list_titled(at.title || at.list_title)
           value.each_with_index do |item, index|
             position.move(index, "[]")
             if items
@@ -970,6 +983,8 @@ module Featurevisor
             at.push(*texts)
           end
         when "additionalProperties" then at.push("properties", path.last.to_s)
+        # The rule of a list of consts' enum issue is its oneOf, so a mutation that changes a branch is named.
+        when "enum" then at << (current.is_a?(Hash) && current[:oneOf].is_a?(Array) ? "oneOf" : code)
         else at << code
         end
         [at, true]
@@ -1035,16 +1050,62 @@ module Featurevisor
         end
       end
 
-      # Applies one mutation's operations, as the SDK does. A change past a reference stays with the reference
-      # instead, since the schema it leads to belongs to every other use too, and can change on its own.
+      # The operations the SDK knows, whose paths must reach what they change. The SDK refuses any other.
+      OPERATIONS = %w[set append appendUnique removeValue prepend before after remove].freeze
+      NOT_THERE = Object.new.freeze
+
+      # What one part of an operation's path reaches in a node's rules, or NOT_THERE.
+      def reached_by(current, part)
+        if current.is_a?(Array)
+          return part >= 0 && part < current.length ? current[part] : NOT_THERE if part.is_a?(Integer)
+
+          select = part.is_a?(Hash) ? part[:select] : nil
+          property = select.is_a?(Hash) ? select[:property] : nil
+          values = select.is_a?(Hash) ? select[:values] : nil
+          return NOT_THERE unless property.is_a?(String) && values.is_a?(Array)
+
+          # An item a selector picks, as the SDK picks it.
+          current.each { |item| return item if item.is_a?(Hash) && item.key?(property.to_sym) && values.include?(item[property.to_sym]) }
+          return NOT_THERE
+        end
+        return NOT_THERE unless current.is_a?(Hash) && part.is_a?(String) && current.key?(part.to_sym)
+
+        current[part.to_sym]
+      end
+
+      # Whether an operation's path reaches what it changes, as lint requires: every part must be there, but for
+      # a set that adds a key to an object, or an item at a list's end. The SDK applies a variable's operations
+      # that reach nothing as if they did, and a schema's mutation that does is from a datafile lint never
+      # checked, which fails closed.
+      def operation_reaches?(rules, operation)
+        path = operation[:path]
+        current = rules
+        path.each_with_index do |part, index|
+          found = reached_by(current, part)
+          if found.equal?(NOT_THERE)
+            return false unless index == path.length - 1 && operation[:op] == "set"
+
+            return current.is_a?(Array) ? part == current.length : (current.is_a?(Hash) && part.is_a?(String))
+          end
+          current = found
+        end
+        true
+      end
+
+      # Applies one mutation's operations in order, as the SDK does, each of which must reach what it changes. A
+      # change past a reference stays with the reference instead, since the schema it leads to belongs to every
+      # other use too, and can change on its own. There it must reach what it changes too.
       def apply_mutation(rules, mutation)
         operations = mutation[:operations]
-        return Featurevisor.apply_variable_operations(rules, operations) unless operations.is_a?(Array) &&
-                                                                                 operations.any? { |operation| operation.is_a?(Hash) && past_reference(rules, operation[:path]) }
+        return Featurevisor.apply_variable_operations(rules, operations) unless operations.is_a?(Array)
 
         operations.each do |operation|
           applied = operation
-          owner = past_reference(rules, operation[:path])
+          owner = operation.is_a?(Hash) ? past_reference(rules, operation[:path]) : nil
+          known = operation.is_a?(Hash) && OPERATIONS.include?(operation[:op]) && operation[:path].is_a?(Array)
+          if !owner && known && !operation_reaches?(rules, operation)
+            raise ArgumentError, "Mutation #{mutation[:key].inspect} cannot apply #{operation[:op]} at #{operation[:path].inspect}, which reaches nothing"
+          end
           if owner
             reference = value_at(rules, owner)
             change = operation.merge(path: operation[:path][owner.length..])
@@ -1156,6 +1217,13 @@ module Featurevisor
         tree[:input].nil? || (from.is_a?(Hash) && from[:input].nil?)
       end
 
+      # Whether conditions read the value validated, in an input or a valueFrom, at any depth.
+      def reads_input?(conditions)
+        found = false
+        inputs_of(conditions) { found = true }
+        found
+      end
+
       # Calls back with the input paths conditions read, in input and valueFrom, through every group.
       def inputs_of(conditions, &found)
         conditions = condition_tree(conditions)
@@ -1201,6 +1269,8 @@ module Featurevisor
           next unless value.is_a?(Hash)
 
           found = run.shapes[before..].map { |path| path.drop(at.level) }
+          next if run.entries_above && at.level >= run.entries_above
+
           reader = input_reader(value)
           entries.each_with_index do |entry, index|
             next if found.any? { |path| waits[index].any? { |wait| Paths.at_or_inside?(path, wait) } }
@@ -1255,6 +1325,19 @@ module Featurevisor
         nil
       end
 
+      # The first construct in a node's mutations' and issue entries' conditions that the SDK does not know, or nil.
+      def unsupported_conditions(node, resolver)
+        [node[:mutations], node[:issues]].each do |list|
+          next unless list.is_a?(Array)
+
+          list.each do |entry|
+            construct = entry.is_a?(Hash) ? resolver.unsupported_condition(entry[:conditions]) : nil
+            return construct if construct
+          end
+        end
+        nil
+      end
+
       # Compiles a schema node into a validator, with its messages and title in scope.
       def compile_node(node, resolver)
         return NOTHING unless node.is_a?(Hash)
@@ -1264,6 +1347,15 @@ module Featurevisor
         if keyword
           return lambda do |_value, run, at|
             resolver.unsupported_keyword(run.schema, keyword, format)
+            report(run, at, "refineError", {})
+          end
+        end
+        # Conditions holding a construct the SDK does not read would not match, so a rule that tightens what the node
+        # accepts would let through what it refuses: the node fails closed instead.
+        construct = unsupported_conditions(node, resolver)
+        if construct
+          return lambda do |_value, run, at|
+            resolver.unsupported_keyword(run.schema, "conditions", nil, construct)
             report(run, at, "refineError", {})
           end
         end

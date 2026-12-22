@@ -191,7 +191,7 @@ RSpec.describe "Featurevisor::Schemas release review" do
 
   describe "a view" do
     let(:content) do
-      { signUp: { hash: "s1", type: "object", properties: { taxId: { type: "string" } },
+      { signUp: { hash: "s1", type: "object", properties: { taxId: { type: "string" } }, required: [],
                   mutations: [{ key: "dutch", conditions: [{ attribute: "country", operator: "equals", value: "nl" }],
                                 operations: [{ op: "appendUnique", path: ["required"], value: "taxId" }] }] } }
     end

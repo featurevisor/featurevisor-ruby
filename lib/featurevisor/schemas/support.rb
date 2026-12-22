@@ -132,7 +132,7 @@ module Featurevisor
     # How issues are worded: the form's messages, then the schema's, then the application's, then the default.
     module Messages
       Scope = Struct.new(:messages, :base)
-      Lookup = Struct.new(:mpath, :scopes, :title, :own)
+      Lookup = Struct.new(:mpath, :scopes, :title, :own, :list_title)
       Sources = Struct.new(:form, :app, :info)
       SEPARATOR = "\u001f"
       PLACEHOLDER = /\{\{|\}\}|\{([^{}]*)\}/

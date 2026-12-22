@@ -4,11 +4,17 @@ module Featurevisor
   module Schemas
     # Reads what a browser posts by a schema's types: names such as address.city or items[0].name nest, a name
     # given several times fills a list field, an empty text is absent, or nil for a nullable field, numbers
-    # and booleans are read from their text, and names the schema does not describe are left out. So is a
-    # name with an index no smaller than the number of entries, and one that would leave the lists more gaps
-    # than that number, since no form sends either.
+    # and booleans are read from their text, and names the schema does not describe are left out, as is any
+    # that would reach an object's prototype. A list's rows come in index order, numbered from 0, so a form that
+    # removed a row reads the rest in order, and every row posted stays: a row whose inputs were all empty is an
+    # empty object, and an empty text named by its index in a list of values is an empty string.
     module FormData
+      # What a number field reads: a decimal with a point and an exponent, as number inputs post them.
       NUMBER = /\A[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\z/
+      # What an integer field reads: a sign and digits, so 55.000 or 1e3 stay text its type refuses.
+      INTEGER = /\A[+-]?\d+\z/
+      # Keys that lead to an object's prototype, which no name a form posts may reach.
+      UNSAFE_KEYS = %w[__proto__ prototype constructor].freeze
       MAX_SAFE_INTEGER = 9_007_199_254_740_991
       # How deep a value read from names is settled, since a name can lead through a schema that comes back to
       # itself as far as its length allows.
@@ -73,14 +79,13 @@ module Featurevisor
       def read_text(raw, type)
         if %w[integer number].include?(type)
           trimmed = Values.trim(raw)
-          return raw unless NUMBER.match?(trimmed)
+          return raw unless (type == "integer" ? INTEGER : NUMBER).match?(trimmed)
 
-          number = Float(trimmed)
-          whole = number.finite? && number == number.floor
+          number = type == "integer" ? trimmed.to_i : trimmed.to_f
           # One a number cannot hold stays the text it was, which its rules refuse, rather than another number.
-          held = type == "integer" && whole ? number.abs <= MAX_SAFE_INTEGER : number.finite?
-          return raw unless held
+          return raw if type == "integer" ? number.abs > MAX_SAFE_INTEGER : !number.to_f.finite?
 
+          whole = number.is_a?(Integer) || number == number.floor
           return whole && number.abs <= MAX_SAFE_INTEGER ? number.to_i : number
         end
         if type == "boolean"
@@ -90,87 +95,87 @@ module Featurevisor
         raw
       end
 
-      # The key a step names in the object or list it sits in.
-      def key_of(step)
-        case step.kind
-        when :index then step.index
-        when :key then step.key
-        else "*"
+      # A list as it is read: its rows by index, then those [] or a repeated name add, in the order they were
+      # posted. Its rows are numbered from 0 in that order once everything is read.
+      class Rows
+        attr_reader :by_index, :added
+
+        def initialize
+          @by_index = {}
+          @added = []
         end
       end
 
-      # The value of a key in a container the value is being built in, or ABSENT.
-      def own_value(container, key)
-        if container.is_a?(Array) then key.is_a?(Integer) && key < container.length ? container[key] : ABSENT
-        elsif container.is_a?(Hash) then container.fetch(key.to_s, ABSENT)
-        else ABSENT
-        end
+      def holder?(value)
+        value.is_a?(Rows) || value.is_a?(Hash)
       end
 
-      def put(container, key, value)
-        if container.is_a?(Array)
-          return unless key.is_a?(Integer)
-
-          # Gaps hold nothing, which a list closes unless its rows are objects.
-          container.fill(ABSENT, container.length...key) if key > container.length
-          container[key] = value
-        else
-          container[key.to_s] = value
-        end
-      end
-
-      # Sets a value at a path, making the objects and lists on the way. With keep, an existing value stays.
-      # A path that would leave more gaps in the lists on its way than room has left sets nothing, so a few
-      # names never fill millions of rows.
-      def set_at(root, steps, value, room, keep = false)
-        # The gaps the path leaves in the lists it passes and those it makes, before anything is set.
-        gaps = 0
-        at = root
-        steps.each do |step|
-          length = at.is_a?(Array) ? at.length : 0
-          gaps += step.index - length if step.kind == :index && step.index > length
-          at = step.kind == :items ? ABSENT : own_value(at, key_of(step))
-        end
-        return if gaps > room[0]
-
-        room[0] -= gaps
-        container = root
+      # Sets a value at a path, making the objects and lists on the way. With keep, an existing value stays. A
+      # path whose steps do not fit what is there, such as an index into an object, sets nothing.
+      def set_at(root, steps, value, keep = false)
+        holder = root
         steps.each_with_index do |step, index|
           last = index == steps.length - 1
           following = steps[index + 1]
-          make_child = -> { following && %i[index items].include?(following.kind) ? [] : {} }
-          if step.kind == :items
-            if last
-              container << value
-            else
-              child = make_child.call
-              container << child
-              container = child
+          child = lambda do |existing|
+            holder?(existing) ? existing : (following && %i[index items].include?(following.kind) ? Rows.new : {})
+          end
+          if holder.is_a?(Rows)
+            if step.kind == :items
+              made = last ? value : child.call(nil)
+              holder.added << made
+              return if last
+
+              holder = made
+              next
             end
+            return unless step.kind == :index
+
+            existing = holder.by_index.fetch(step.index, ABSENT)
+            if last
+              holder.by_index[step.index] = value if !keep || existing.equal?(ABSENT)
+              return
+            end
+            holder = holder.by_index[step.index] = child.call(existing)
             next
           end
-          key = key_of(step)
+          return if step.kind == :index || step.kind == :items
+
+          key = step.kind == :key ? step.key : "*"
+          existing = holder.fetch(key, ABSENT)
           if last
-            put(container, key, value) if !keep || own_value(container, key).equal?(ABSENT)
-          else
-            existing = own_value(container, key)
-            child = existing.is_a?(Hash) || existing.is_a?(Array) ? existing : make_child.call
-            put(container, key, child)
-            container = child
+            holder[key] = value if !keep || existing.equal?(ABSENT)
+            return
           end
+          made = child.call(existing)
+          holder[key] = made
+          holder = made
         end
       end
 
-      # Keeps the row an empty input sits in, so the rows after it keep their indices.
-      def keep_row(root, steps, node, resolver, room)
-        # One walk along the path, noting what each row's place holds, so the last row of objects is found in one pass.
-        rows = {}
-        Store.locate(resolver, node, steps) { |index, reached| rows[index] = reached if steps[index].kind == :index }
-        rows.keys.reverse_each do |finish|
-          next unless Derived.object_node?(Engine.resolve_node(rows[finish], resolver))
+      # A value as it was read, with each list's rows numbered from 0 in index order, then those added.
+      def finish(value)
+        case value
+        when Rows
+          rows = value.by_index.keys.sort.map { |index| finish(value.by_index[index]) }
+          rows + value.added.map { |row| finish(row) }
+        when Hash
+          value.each { |key, item| value[key] = finish(item) }
+        else value
+        end
+      end
 
-          set_at(root, steps[0..finish], {}, room, true)
-          return
+      # Keeps the row of objects an empty input sits in, so a row whose inputs were all empty is still posted.
+      def keep_row(root, steps, node, resolver)
+        (steps.length - 1).downto(0) do |finish|
+          next unless steps[finish].kind == :index
+
+          row = steps[0..finish]
+          located = Store.locate(resolver, node, row)
+          if located && Derived.object_node?(Engine.resolve_node(located.node, resolver))
+            set_at(root, row, {}, true)
+            return
+          end
         end
       end
 
@@ -192,14 +197,7 @@ module Featurevisor
         rules = resolved && Derived.non_null_branch(resolved, resolver, value)
         if value.is_a?(Array)
           items = rules && rules[:type] == "array" ? rules[:items] : nil
-          rows = Derived.object_node?(Engine.resolve_node(items, resolver))
-          list = []
-          value.each do |item|
-            next if item.equal?(ABSENT) && !rows
-
-            list << settle(items, item.equal?(ABSENT) ? {} : item, resolver, above, false, depth + 1)
-          end
-          return list
+          return value.map { |row| settle(items, row, resolver, above, false, depth + 1) }
         end
         self_node = rules && (rules[:hash] || rules)
         return value if !value.is_a?(Hash) || !rules || (absent && above?(above, self_node))
@@ -235,12 +233,14 @@ module Featurevisor
 
       # What a handle's schema reads from the names and texts of form data, in the order given.
       def read(node, data, resolver)
+        read_entries(node, entries_of(data), resolver)
+      end
+
+      def read_entries(node, entries, resolver)
         result = {}
-        entries = entries_of(data)
-        room = [entries.length]
         entries.each do |name, raw|
           steps = Paths.parse_known(name, MAX_STEPS)
-          next if steps.empty? || steps.length > MAX_STEPS || steps.any? { |step| step.kind == :index && step.index >= entries.length }
+          next if steps.empty? || steps.length > MAX_STEPS || steps.any? { |step| step.kind == :key && UNSAFE_KEYS.include?(step.key) }
 
           field = Store.locate(resolver, node, steps)
           next unless field
@@ -248,9 +248,12 @@ module Featurevisor
           if raw.empty?
             # Clearing a nullable field is how a form sets it to null.
             if Derived.takes_null?(field.node, resolver) && field_type(field.node, resolver) != "array"
-              set_at(result, steps, nil, room)
+              set_at(result, steps, nil)
+            # A list's item is a value, so an empty one keeps its place.
+            elsif steps.last.kind == :index && !Derived.object_node?(Engine.resolve_node(field.node, resolver))
+              set_at(result, steps, "")
             else
-              keep_row(result, steps, node, resolver, room)
+              keep_row(result, steps, node, resolver)
             end
             next
           end
@@ -261,9 +264,9 @@ module Featurevisor
             field = Store.locate(resolver, node, steps)
             next unless field
           end
-          set_at(result, steps, read_text(raw, field_type(field.node, resolver)), room)
+          set_at(result, steps, read_text(raw, field_type(field.node, resolver)))
         end
-        settle(node, result, resolver)
+        settle(node, finish(result), resolver)
       end
     end
   end

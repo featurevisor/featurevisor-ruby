@@ -218,15 +218,16 @@ module Featurevisor
     end
 
     # The HTML validation attributes a field's rules imply, nil where the rules set none.
-    FieldConstraints = Struct.new(:required, :min_length, :max_length, :min, :max, :step, :multiple, keyword_init: true) do
-      def initialize(required: false, min_length: nil, max_length: nil, min: nil, max: nil, step: nil, multiple: false)
+    FieldConstraints = Struct.new(:required, :min_length, :max_length, :min, :max, :step, :multiple, :min_items, :max_items, keyword_init: true) do
+      def initialize(required: false, min_length: nil, max_length: nil, min: nil, max: nil, step: nil, multiple: false, min_items: nil, max_items: nil)
         super
       end
 
-      # JavaScript's FieldConstraints: required, minLength, maxLength, min, max, step and multiple, what is unset left out.
+      # JavaScript's FieldConstraints: required, minLength, maxLength, min, max, step, multiple, minItems and maxItems,
+      # what is unset left out.
       def as_json(*)
         { "required" => (required ? true : nil), "minLength" => min_length, "maxLength" => max_length, "min" => min,
-          "max" => max, "step" => step, "multiple" => (multiple ? true : nil) }.compact
+          "max" => max, "step" => step, "multiple" => (multiple ? true : nil), "minItems" => min_items, "maxItems" => max_items }.compact
       end
 
       def to_json(*args)

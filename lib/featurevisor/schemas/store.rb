@@ -44,6 +44,9 @@ module Featurevisor
         @unlisten = f.on("datafile_set", ->(_details) { @mutex.synchronize { @sets += 1; rotate_caches } })
         @reported = {}
         @reported_sets = nil
+        # What each schema reads from outside its value, and the version each last made of it.
+        @outside = {}
+        @fingerprints = {}
         @context_changes = 0
         @context_unlisten = nil
         @listen_mutex = Mutex.new
@@ -165,6 +168,35 @@ module Featurevisor
         fact(:input, key) { |node| Reading.reads_input?(node, self) }
       end
 
+      # Whether a schema has a mutation anywhere, which a form read from posted names reads again under.
+      def holds_mutations?(key)
+        fact(:mutations, key) { |node| Views.some_node(node, self, ->(each) { Engine.mutations?(each) }) }
+      end
+
+      # Whether a schema has mutations whose conditions read the context alone, which a handle outside a view applies.
+      def context_mutates?(key)
+        fact(:context_mutates, key) do |node|
+          Views.some_node(node, self, lambda do |each|
+            each[:mutations].is_a?(Array) && each[:mutations].any? do |mutation|
+              mutation.is_a?(Hash) && mutation[:conditions] != "*" && !Engine.reads_input?(mutation[:conditions])
+            end
+          end)
+        end
+      end
+
+      # Whether a schema has issues entries at any depth, or a mutation that writes them, which a view's field judges on the whole input.
+      def holds_entries?(key)
+        fact(:entries, key) do |node|
+          Views.some_node(node, self, lambda do |each|
+            (each[:issues].is_a?(Array) && !each[:issues].empty?) ||
+              (each[:mutations].is_a?(Array) && each[:mutations].any? do |mutation|
+                mutation.is_a?(Hash) && mutation[:operations].is_a?(Array) &&
+                  mutation[:operations].any? { |operation| operation.is_a?(Hash) && operation[:path].is_a?(Array) && operation[:path].include?("issues") }
+              end)
+          end)
+        end
+      end
+
       # Whether a schema has mutations that always apply, which a handle outside a view describes it with.
       def always_changes?(key)
         fact(:always, key) { |node| Views.always_changes?(node, self) }
@@ -184,13 +216,46 @@ module Featurevisor
         fact(:context, key) { |node| Views.follows_context?(node, self) }
       end
 
-      # What changes when the schema and the context do, for what renders with the schema: the schema's
-      # version, and for a schema whose rules read the context, the count of its changes.
-      def contextual_version(key)
+      # What changes when the schema and the context do, for what renders with the schema: the schema's version,
+      # and for a schema whose rules read the context, a digest of what they read answers, in a context merged over
+      # the instance's, so a change to an attribute nothing reads changes nothing, and no context is held in clear.
+      def contextual_version(key, context = nil)
         version = version(key)
-        return version unless version.is_a?(String)
+        return version unless version.is_a?(String) && follows_context?(key)
 
-        follows_context?(key) ? "#{version} #{context_version}" : version
+        # Worked out again only once the context, a sticky value or the datafile has changed.
+        stamp = "#{context_version} #{@api[:get_revision].call} #{Values.text_of(context)}"
+        kept = @fingerprints[key]
+        return kept[2] if kept && kept[0] == version && kept[1] == stamp
+
+        node = entry(key)
+        held = @outside[key]
+        reads = held && held[0].equal?(node) ? held[1] : Views.outside_reads_of(node, self).tap { |found| @outside[key] = [node, found] }
+        absent = ->(answer) { answer.equal?(Values::ABSENT) ? "\u0000absent" : answer }
+        answers = read(key, context) do |_context, match, source|
+          answer = lambda do |work|
+            absent.call(work.call)
+          rescue StandardError
+            "error"
+          end
+          reads.conditions.map { |conditions| answer.call(-> { match.call(conditions, ->(_path) { Values::ABSENT }) }) } +
+            reads.sources.map { |each| answer.call(-> { source.call(each) }) }
+        end
+        made = "#{version} #{digest(Values.text_of(answers))}"
+        @fingerprints.clear if @fingerprints.size >= MAX_REPORTED
+        @fingerprints[key] = [version, stamp, made]
+        made
+      end
+
+      # A short digest of text, FNV-1a in base 36, so a version holds what was read without showing it.
+      def digest(text)
+        hash = 0x811c9dc5
+        text.each_codepoint do |code|
+          # JavaScript's charCodeAt reads UTF-16 units, which a character beyond the BMP is two of.
+          units = code > 0xFFFF ? [0xD800 + ((code - 0x10000) >> 10), 0xDC00 + ((code - 0x10000) & 0x3FF)] : [code]
+          units.each { |unit| hash = ((hash ^ unit) * 0x01000193) & 0xFFFFFFFF }
+        end
+        hash.to_s(36)
       end
 
       # Each pattern compiles once, whichever nodes, views and mutations carry it.
@@ -299,16 +364,27 @@ module Featurevisor
       end
 
       # A keyword or a format from a newer release, which fails the values it applies to closed, said once.
-      def unsupported_keyword(schema, keyword, format = nil)
-        return unless once?(JSON.generate(["keyword", schema, keyword, format]))
+      def unsupported_keyword(schema, keyword, format = nil, construct = nil)
+        return unless once?(JSON.generate(["keyword", schema, keyword, format, construct]))
 
         what = format.nil? ? "keyword #{JSON.generate(keyword)}" : "format #{JSON.generate(format)}"
         details = { schemaKey: schema, keyword: keyword }
         details[:format] = format unless format.nil?
-        @api[:report_diagnostic].call(level: "error", code: "schema_keyword_unsupported",
-                                      message: "Schema #{JSON.generate(schema)} uses #{what}, which this release of featurevisor-schemas does not read, " \
-                                               "so the values it applies to fail closed. Upgrade the gem, or keep the keyword out of what this application's target delivers.",
-                                      details: details)
+        details[:construct] = construct unless construct.nil?
+        message = if construct.nil?
+                    "Schema #{JSON.generate(schema)} uses #{what}, which this release of featurevisor-schemas does not read, " \
+                      "so the values it applies to fail closed. Upgrade the gem, or keep the keyword out of what this application's target delivers."
+                  else
+                    "Schema #{JSON.generate(schema)} has conditions with #{construct}, which this release of the SDK does not read, so the values " \
+                      "they apply to fail closed rather than pass a rule that would refuse them. Upgrade the SDK, or keep the conditions out of what this application's target delivers."
+                  end
+        @api[:report_diagnostic].call(level: "error", code: "schema_keyword_unsupported", message: message, details: details)
+      end
+
+      # The first construct in conditions the SDK does not know, where the SDK can say, or nil.
+      def unsupported_condition(conditions)
+        find = @api[:find_unsupported_condition]
+        find ? find.call(conditions, { readers: { input: ->(_path) {} } }) : nil
       end
 
       # A limit or a list a schema reads that has no value, or one it cannot use, said once.
@@ -457,7 +533,9 @@ module Featurevisor
             end
             if fields.key?(step.key)
               node = fields[step.key]
-              excluded ||= node.is_a?(Hash) && node[:excluded] == true
+              # A view that starts at a field has no input for what is around it, so only what is inside it can say the
+              # field does not apply, and it is judged rather than let through.
+              excluded ||= node.is_a?(Hash) && node[:excluded] == true && (!walk || index >= walk.start)
               mpath << step.key
             elsif resolved[:additionalProperties].is_a?(Hash)
               node = resolved[:additionalProperties]
