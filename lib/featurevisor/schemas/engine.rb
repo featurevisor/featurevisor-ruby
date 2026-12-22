@@ -393,15 +393,26 @@ module Featurevisor
           options = branches.map { |branch| resolve_node(branch, resolver)&.[](:const) }
           next if options.any? { |option| Values.same?(value, option) }
 
-          params = { options: options }
+          params = { options: Values.frozen_copy(options) }
           put_titles(params, branches.map { |branch| annotations_of(branch, resolver) })
           report(run, at, "enum", params)
         end
       end
 
       def compile_one_of(node, resolver)
-        return compile_const_list(node, resolver) if const_list?(node, resolver)
+        references = node[:oneOf].any? { |branch| branch.is_a?(Hash) && branch[:schema].is_a?(String) }
+        return compile_const_list(node, resolver) if !references && const_list?(node, resolver)
 
+        general = compile_one_of_branches(node, resolver)
+        return general unless references
+
+        # What a referenced schema says can change with a datafile that leaves this node as it is, so
+        # whether the branches are a list of constants is decided at each call, and not kept with the node.
+        list = compile_const_list(node, resolver)
+        ->(value, run, at) { (const_list?(node, resolver) ? list : general).call(value, run, at) }
+      end
+
+      def compile_one_of_branches(node, resolver)
         branch_nodes = node[:oneOf]
         branches = branch_nodes.map { |branch| compile_node(branch, resolver) }
         cached = nil
@@ -759,7 +770,7 @@ module Featurevisor
           constant = node[:const]
           return lambda do |value, run, at|
             if !Values.same?(value, constant)
-              report(run, at, "const", { const: constant })
+              report(run, at, "const", { const: Values.frozen_copy(constant) })
             elsif typed
               typed.call(value, run, at)
             end
@@ -770,7 +781,7 @@ module Featurevisor
           if (set && (key = enum_key(value)) != NO_KEY && set.key?(key)) || options.any? { |option| Values.same?(value, option) }
             typed&.call(value, run, at)
           else
-            params = { options: options }
+            params = { options: Values.frozen_copy(options) }
             put_titles(params, options.map { |option| option_entry(node, option) })
             report(run, at, "enum", params)
           end

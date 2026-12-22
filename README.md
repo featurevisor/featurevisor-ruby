@@ -775,6 +775,8 @@ ordered.first.field
 
 It returns a new list, and issues at one place keep the order they came in. Give it the handle `with_input` makes for the value when mutations or a choice bring some of the fields. It takes any objects that have a `path`, so a server's own findings can be placed with the rest.
 
+A `result` is not JSON itself. Its `value` is yours, so send `result.flatten` or `result.issues`, though `as_json` on a result gives JavaScript's `{ "value" }` or `{ "issues" }`, and an issue's `params` come out with string keys. An issue's `params` hold copies of the schema's own choices and constant, so changing them changes nothing in its rules.
+
 `result.flatten` groups the messages by field, in the shape of Zod's `flattenError`, and so does `flatten` on a `ValidationError`, for an error response. Issues, flattened issues, constraints, choices and progress write JSON as JavaScript's do, with `as_json` and `to_json`, so `render json: result.flatten` sends `formErrors` and `fieldErrors`, and an issue sends `message`, `path`, `code`, `params`, `schema` and `mutation` when it has one. Readers stay snake case, and `to_h` is as it was.
 
 A server often has issues of its own, such as an email a unique index refuses. Build one with `Featurevisor::Schemas::Issue.of(path, code, message)`, where the path is a list or text such as `address.city`, then merge, order and flatten the lot:
@@ -798,6 +800,40 @@ sign_up = s.get('signUp')
 ```
 
 A handle is stable, and reads the current datafile whenever it is used, so keep one for the life of the application.
+
+The examples below use one schema, `signUp`, which a project writes once in `schemas/signUp.yml`. A business account must give a tax ID, and a personal one need not:
+
+```yaml
+type: object
+
+properties:
+  email:
+    type: string
+
+  displayName:
+    type: string
+    minLength: 2
+
+  accountType:
+    type: string
+    enum: [personal, business]
+
+  taxId:
+    type: string
+
+required: [email, displayName, accountType]
+
+mutations:
+  - key: business
+    conditions:
+      - input: accountType
+        operator: equals
+        value: business
+    operations:
+      - op: appendUnique
+        path: [required]
+        value: taxId
+```
 
 | Member                                      | What it is                                                                                                                 |
 | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
@@ -1112,7 +1148,7 @@ A schema that fails values closed says why with an `error` [diagnostic](#diagnos
 
 - `schema_pattern_unsupported`, for a pattern that does not compile.
 - `schema_mutation_error`, with `refineError`, for a mutation whose operations cannot be applied.
-- `schema_reference_depth`, with `refineError`. Validation follows at most 128 references inside one another, which limits how deep a value can nest through them: a tree whose nodes each reference the tree's schema can be 128 levels deep, and the node at the 129th fails closed. The message reads `Schema "tree" fails the value closed, since the value is nested more than 128 references deep.`
+- `schema_reference_depth`, with `refineError`. Validation follows at most 128 references inside one another, which limits how deep a value can nest through them: a tree whose nodes each reference the tree's schema can be 128 levels deep, and the node at the 129th fails closed. The message reads `Schema "tree" fails the value closed, since its references nest more than 128 deep in the value, or come back to it at the same value.`
 - `schema_keyword_unsupported`, with `refineError`, for a rule or a `format` this release does not read, which a newer package wrote into the schema. Upgrade the gem, or keep it out of what the target delivers.
 - `schema_read_missing` and `schema_read_invalid`, with `refineError`, for a limit [read from elsewhere](https://featurevisor.com/docs/schemas/mutations/#read-limits-from-elsewhere) that has no value, or one it cannot use, such as text for a `maximum`. `ifMissing` says what to do instead.
 - `schema_read_skipped`, at `debug` and every time, when `ifMissing: skip` let a value pass without its limit.

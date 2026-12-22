@@ -248,11 +248,32 @@ module Featurevisor
           copy
         when :index
           list = values.is_a?(Array) ? values.dup : []
+          # An index from a request names no row beyond a small way past the end, so nothing is placed there.
+          return values if step.index > list.length + MAX_GAP
           held = place(list.fetch(step.index, ABSENT), rest, value)
           list[step.index] = held.equal?(ABSENT) ? nil : held
           list
         else values
         end
+      end
+
+      # The rows a path may name past the end of a list, since a form adds rows one at a time.
+      MAX_GAP = 1024
+
+      # Whether a path names a row too far past the end of a list in values to be placed, which is then validated alone.
+      def beyond?(values, steps)
+        steps.each do |step|
+          case step.kind
+          when :key then values = Values.child_of(values, step.key)
+          when :index
+            length = values.is_a?(Array) ? values.length : 0
+            return true if step.index > length + MAX_GAP
+
+            values = values.is_a?(Array) ? values.fetch(step.index, ABSENT) : ABSENT
+          else return false
+          end
+        end
+        false
       end
 
       # A field path joined as reads_of writes them: dots between keys, and [] after a list.

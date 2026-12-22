@@ -256,6 +256,17 @@ module Featurevisor
         first.eql?(second) || (first.is_a?(Float) && second.is_a?(Float) && first.nan? && second.nan?)
       end
 
+      # A copy frozen through, that shares nothing with what it copies, for an issue's params to hold the schema's own
+      # choices and constant without a change to them reaching the rules.
+      def frozen_copy(value)
+        case value
+        when Hash then value.each_with_object({}) { |(key, item), result| result[key] = frozen_copy(item) }.freeze
+        when Array then value.map { |item| frozen_copy(item) }.freeze
+        when String then -value
+        else value
+        end
+      end
+
       # A copy that shares nothing with the datafile, for a form to change, with text keys.
       def copy(value)
         case value

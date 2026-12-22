@@ -38,9 +38,12 @@ module Featurevisor
         @kept_before = {}.compare_by_identity
         # What a schema's rules say of it, worked out once per datafile, by what it is and the schema's key.
         @facts = {}
-        @unlisten = f.on("datafile_set", ->(_details) { @mutex.synchronize { rotate_caches } })
+        # How many datafiles have been set, which what is reported is kept by, never the revision alone, since a
+        # datafile set again with the same revision, as fixtures do, is another datafile.
+        @sets = 0
+        @unlisten = f.on("datafile_set", ->(_details) { @mutex.synchronize { @sets += 1; rotate_caches } })
         @reported = {}
-        @reported_revision = nil
+        @reported_sets = nil
         @context_changes = 0
         @context_unlisten = nil
         @listen_mutex = Mutex.new
@@ -260,11 +263,10 @@ module Featurevisor
       # Whether this is the first report of the id in the current datafile. What was reported is
       # forgotten when the datafile's revision changes.
       def once?(id)
-        revision = @api[:get_revision].call
         @mutex.synchronize do
           # Keys a request names can be anything, so what is remembered is bounded, and told again past it.
-          if revision != @reported_revision || @reported.size >= MAX_REPORTED
-            @reported_revision = revision
+          if @sets != @reported_sets || @reported.size >= MAX_REPORTED
+            @reported_sets = @sets
             @reported.clear
           end
           @reported.key?(id) ? false : (@reported[id] = true)

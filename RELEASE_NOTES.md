@@ -21,6 +21,8 @@
 - A handle's `searchable?` is now `can_search?`, as `canSearch` is in JavaScript.
 - A key the datafile does not have leaves nothing behind in what a Schemas instance keeps.
 - Validation is 15 to 50 percent faster, and views and form data 17 to 30 percent. A package evaluation makes its options and dependency session only when a condition, a read or a module asks, a node with a type is compiled to the validator of that type alone, one place moves through an object's fields and a list's items, what an object requires is worked out once, an enum of plain values is a lookup, text length is counted only when its bytes cannot settle it, a value that is plain already is read as given, and a validation asks once which mutations match a value.
+- A form name is read in time that grows with its length, whatever its characters, and stops at more than 256 steps. A path that names a row far past the end of a view's list places nothing and validates on its own. An issue's `params` hold copies of the schema's choices and constant, a result has `as_json`, and an issue's `params` come out with string keys.
+- A view labels what it shares before its read starts, so a context set during a read is never taken for older. Diagnostics are reported again for a datafile set with the same revision, and a `oneOf` of references decides whether its branches are constants at each call.
 - Schema specs in `featurevisor test` read `stickyFeatures` and `stickyVariables`, and compare `expectedConstraints`.
 
 ## 4.3.0

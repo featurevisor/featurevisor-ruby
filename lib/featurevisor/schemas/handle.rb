@@ -195,10 +195,12 @@ module Featurevisor
           root = store.resolve(@key)
           next NO_PROGRESS unless root
 
+          # What a view shares is labelled before the read starts, so a context set during it is never taken for older.
+          shared = @view ? shared_of(@view) : nil
           store.read(@key, @view&.context) do |_context, match, _read|
             matching = Views.adjuster(match, store)
-            adjust = @view ? Views.adjust_once(matching, shared_of(@view).adjusted) : matching
-            walk = @view ? Store::Walk.new(values_of(@view, root.first, adjust), @view.start, adjust, false) : nil
+            adjust = @view ? Views.adjust_once(matching, shared.adjusted) : matching
+            walk = @view ? Store::Walk.new(values_of(@view, root.first, adjust, shared), @view.start, adjust, false) : nil
             field = Store.locate(store, root.first, @steps, nil, walk)
             next NO_PROGRESS unless field
 
@@ -550,7 +552,7 @@ module Featurevisor
 
         node = field.node
         # A path that names one place in a view has been read there. Any other is read alone.
-        placed = @view && inside.all? { |step| %i[key index].include?(step.kind) }
+        placed = @view && inside.all? { |step| %i[key index].include?(step.kind) } && !Views.beyond?(@view.values, inside)
         read = reading.nil? ? value : (placed ? field.value : read_alone(node, value, reading))
         Located.new(store.compile(node), node, Engine.lookup(field.mpath, field.scopes), field.required, field.dependent_on,
                     field.around, field.excluded, read, root_view? ? values : read)
@@ -697,10 +699,9 @@ module Featurevisor
       end
 
       # A view's values as its rules read them, read once for all its handles.
-      def values_of(view, root, adjust)
+      def values_of(view, root, adjust, shared = shared_of(view))
         return view.values unless store.reads_input?(@key)
 
-        shared = shared_of(view)
         shared.read ||= [read_view(root, view.values, Reading.new(adjust, store))]
         shared.read.first
       end
@@ -726,9 +727,11 @@ module Featurevisor
           return reads ? store.read(@key, nil) { |_context, _match, read| described.call(read) } : described.call(nil)
         end
         # A view's mutations match in the schema's evaluation, with the view's context.
+        # What the view shares is labelled before the read starts, so a context set during it is never taken for older.
+        shared = shared_of(view)
         store.read(@key, view.context) do |_context, match, read|
-          adjust = Views.adjust_once(Views.adjuster(match, store), shared_of(view).adjusted)
-          field = Store.locate(store, root.first, @steps, nil, Store::Walk.new(values_of(view, root.first, adjust), view.start, adjust, false))
+          adjust = Views.adjust_once(Views.adjuster(match, store), shared.adjusted)
+          field = Store.locate(store, root.first, @steps, nil, Store::Walk.new(values_of(view, root.first, adjust, shared), view.start, adjust, false))
           next nil unless field
 
           Described.new(Views.resolve_tree(field.node, field.value, adjust, store, reads ? read : nil, field.around, open || field.open),

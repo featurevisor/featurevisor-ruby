@@ -37,14 +37,18 @@ module Featurevisor
         !key.empty? && key != "*" && !INDEX.match?(key) && !key.match?(/[.\[\]]/)
       end
 
-      # A number after a dot or in brackets is an index, so items.0 and items[0] are the same.
-      def parse(path)
+      # A number after a dot or in brackets is an index, so items.0 and items[0] are the same. Read once, in time
+      # that grows with the length of the path whatever its characters, and with a limit, it stops as soon as it
+      # has more steps than the limit, so a long name from a request is refused early.
+      def parse(path, limit = nil)
+        chars = path.to_s.chars
         steps = []
         key = +""
         index = 0
-        path = path.to_s
-        while index < path.length
-          character = path[index]
+        length = chars.length
+        closes = true
+        while index < length
+          character = chars[index]
           if character == "."
             steps << step(key) unless key.empty?
             key = +""
@@ -52,15 +56,21 @@ module Featurevisor
           elsif character == "["
             steps << step(key) unless key.empty?
             key = +""
-            finish = path.index("]", index)
-            inside = finish ? path[(index + 1)...finish] : path[(index + 1)..]
+            finish = nil
+            if closes
+              scan = index + 1
+              scan += 1 while scan < length && chars[scan] != "]"
+              scan < length ? finish = scan : closes = false
+            end
+            inside = chars[(index + 1)...(finish || length)].join
             # One quote goes at each end, of either kind, as JavaScript's /^["']|["']$/g takes them.
             steps << (inside.empty? ? ITEMS : step(inside, inside.sub(/\A["']/, "").sub(/["']\z/, "")))
-            index = finish ? finish + 1 : path.length
+            index = finish ? finish + 1 : length
           else
             key << character
             index += 1
           end
+          return steps if limit && steps.length > limit
         end
         steps << step(key) unless key.empty?
         steps
@@ -72,11 +82,14 @@ module Featurevisor
 
       # parse for names a request repeats, such as the names of a form: kept up to a bound, and never changed.
       # Read without a lock, as a hit is one lookup, and what a thread stores is whole before it is stored.
-      def parse_known(path)
+      def parse_known(path, limit = nil)
         found = @parsed[path]
         return found if found
 
-        steps = parse(path).freeze
+        steps = parse(path, limit).freeze
+        # A long name is read and not kept, since what is kept is bounded by count and not by size.
+        return steps if path.to_s.length > 256
+
         @parsed = {} if @parsed.size >= PARSED_LIMIT
         @parsed[-path.to_s] = steps
       end

@@ -63,7 +63,7 @@ module Featurevisor
 
       # The issue as JavaScript's SchemaIssue has it, the mutation left out when there is none.
       def as_json(*)
-        json = { "message" => message, "path" => path, "code" => code, "params" => params, "schema" => schema }
+        json = { "message" => message, "path" => path, "code" => code, "params" => Values.copy(params), "schema" => schema }
         json["mutation"] = mutation unless mutation.nil?
         json
       end
@@ -126,6 +126,15 @@ module Featurevisor
       # The issues by field, for showing them next to inputs or in an error response.
       def flatten
         FLATTEN.call(issues)
+      end
+
+      # JavaScript's result: { "value" } when it passes, and { "issues" } when it does not.
+      def as_json(*)
+        valid? ? { "value" => value } : { "issues" => issues.map(&:as_json) }
+      end
+
+      def to_json(*args)
+        as_json.to_json(*args)
       end
     end
 
