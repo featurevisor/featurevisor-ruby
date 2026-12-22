@@ -596,6 +596,11 @@ module Featurevisor
 
     private
 
+    # The modules a package's evaluation runs, for deciding what it must make before a module can ask for it.
+    def package_modules_manager
+      @modules_manager
+    end
+
     BULK = { __featurevisor_bulk: true }.freeze
     private_constant :BULK
 

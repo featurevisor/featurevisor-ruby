@@ -66,13 +66,28 @@ module Featurevisor
         steps
       end
 
+      PARSED_LIMIT = 1024
+      @parsed = {}
+      private_constant :PARSED_LIMIT
+
+      # parse for names a request repeats, such as the names of a form: kept up to a bound, and never changed.
+      # Read without a lock, as a hit is one lookup, and what a thread stores is whole before it is stored.
+      def parse_known(path)
+        found = @parsed[path]
+        return found if found
+
+        steps = parse(path).freeze
+        @parsed = {} if @parsed.size >= PARSED_LIMIT
+        @parsed[-path.to_s] = steps
+      end
+
       def format_steps(steps)
         format_path(steps.map(&:part)).gsub(".[]", "[]")
       end
 
       # The keys and indexes of a path joined with dots.
       def format_path(path)
-        path.map(&:to_s).join(".")
+        path.join(".")
       end
 
       # A field's message path: keys, [] for items and * for an open object's values.
@@ -234,7 +249,7 @@ module Featurevisor
 
         at = subject(path)
         case code
-        when "type" then "#{at} must be #{TYPE_NAMES.fetch(params[:type].to_s) { format_param(params[:type]) }} (got #{param(params, :received)})."
+        when "type" then "#{at} must be #{TYPE_NAMES[params[:type].to_s] || format_param(params[:type])} (got #{param(params, :received)})."
         when "const" then "#{at} must equal #{Values.stringify(params[:const])}."
         when "enum" then choices(params) ? "#{at} must be one of #{choices(params)}." : "#{at} is not one of its choices."
         when "minimum" then "#{at} must be at least #{param(params, :minimum)} (got #{param(params, :value)})."

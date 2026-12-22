@@ -149,12 +149,13 @@ module Featurevisor
     class MessageInfo
       def initialize(make)
         @make = make
-        @mutex = Mutex.new
+        @context = nil
       end
 
-      # The instance's context, with any given to the validation merged over it, merged only when read.
+      # The instance's context, with any given to the validation merged over it, merged only when read. Two
+      # threads that read it at once both make it, and the context they make is the same.
       def context
-        @mutex.synchronize { @context ||= @make.call }
+        @context || (@context = @make.call)
       end
     end
 

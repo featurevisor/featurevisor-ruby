@@ -102,6 +102,48 @@ module Featurevisor
         end
       end
 
+      UTF8 = Encoding::UTF_8
+      private_constant :UTF8
+
+      # Whether a value is plain already: hashes with text keys, arrays, valid UTF-8 text and numbers, nothing nested
+      # deeper than plain reads. Such a value is read as it is, and needs no copy.
+      def plain?(value, depth = 0)
+        case value
+        when Hash
+          return false if depth > 64 || !value.instance_of?(Hash) || value.compare_by_identity?
+
+          value.each do |key, item|
+            return false unless key.instance_of?(String) && (key.ascii_only? || (key.encoding.equal?(UTF8) && key.valid_encoding?))
+
+            case item
+            when String then return false unless item.ascii_only? || (item.encoding.equal?(UTF8) && item.valid_encoding?)
+            when Integer, Float, nil, true, false then next
+            else return false unless plain?(item, depth + 1)
+            end
+          end
+          true
+        when Array
+          return false if depth > 64 || !value.instance_of?(Array)
+
+          value.each do |item|
+            case item
+            when String then return false unless item.ascii_only? || (item.encoding.equal?(UTF8) && item.valid_encoding?)
+            when Integer, Float, nil, true, false then next
+            else return false unless plain?(item, depth + 1)
+            end
+          end
+          true
+        when String then value.encoding.equal?(UTF8) && value.valid_encoding?
+        when nil, Integer, Float, true, false then true
+        else false
+        end
+      end
+
+      # The value as validating reads it: the value itself when it is plain, and else its plain copy.
+      def read_as_given(value)
+        plain?(value) ? value : plain(value)
+      end
+
       # A number as JavaScript writes it: 2 for 2.0, 0.0001, 1e+21. The digits are the shortest that read
       # back as the same double, which Float#to_s gives, placed as JavaScript places them.
       def number_text(value)

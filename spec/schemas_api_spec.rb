@@ -72,4 +72,26 @@ RSpec.describe "Featurevisor::Schemas API" do
     expect(s.get("signUp").can_search?).to be(false)
     expect(s.get("signUp")).not_to respond_to(:searchable?)
   end
+
+  it "makes no evaluation options for a schema whose rules read nothing, and does when a module asks" do
+    expect(f).not_to receive(:get_evaluation_dependencies)
+    expect(s.validate("address", { "city" => "Amsterdam" }).value).to be_a(Hash)
+  end
+
+  it "gives a module that changes the options before an evaluation the options it changes" do
+    seen = []
+    watched = Featurevisor.create_featurevisor(datafile: JSON.generate(expected["datafile"]), log_level: "fatal",
+                                               modules: [{ name: "watch", before_evaluation: ->(options) { seen << options[:type]; options } }])
+    Featurevisor::Schemas.create(watched).validate("signUp", {})
+    expect(seen).to eq(["schema"])
+  end
+
+  it "reads a value as given when it is plain, and as a copy when it is not" do
+    given = { "displayName" => "Ada", "accountType" => "personal" }.freeze
+    expect(s.validate("signUp", given).value).to equal(given)
+    symbols = { displayName: "Ada", accountType: "personal" }
+    result = s.validate("signUp", symbols)
+    expect(result.valid?).to be(true)
+    expect(symbols).to eq(displayName: "Ada", accountType: "personal")
+  end
 end

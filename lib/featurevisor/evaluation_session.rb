@@ -68,6 +68,16 @@ module Featurevisor
       end
     end
 
+    # Starts the session's root, as run does around a block, for an evaluation that makes its session only when
+    # a condition or a read asks for it. finish ends it.
+    def begin_root(options)
+      @root = @root_current = identity_of(options)
+    end
+
+    def finish
+      clear
+    end
+
     def run(options, prerequisite: false)
       # A root needs its original and redirected identities, but no dependency
       # stack, memo or snapshot until a handoff is actually reached.

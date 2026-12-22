@@ -20,6 +20,7 @@
 - `Featurevisor::Schemas::IssueCode` and `Featurevisor::Schemas::RenderAs` hold the codes and render names as constants. The strings on the wire are the same.
 - A handle's `searchable?` is now `can_search?`, as `canSearch` is in JavaScript.
 - A key the datafile does not have leaves nothing behind in what a Schemas instance keeps.
+- Validation is 15 to 50 percent faster, and views and form data 17 to 30 percent. A package evaluation makes its options and dependency session only when a condition, a read or a module asks, a node with a type is compiled to the validator of that type alone, one place moves through an object's fields and a list's items, what an object requires is worked out once, an enum of plain values is a lookup, text length is counted only when its bytes cannot settle it, a value that is plain already is read as given, and a validation asks once which mutations match a value.
 - Schema specs in `featurevisor test` read `stickyFeatures` and `stickyVariables`, and compare `expectedConstraints`.
 
 ## 4.3.0

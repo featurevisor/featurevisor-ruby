@@ -20,13 +20,21 @@ module Featurevisor
       module_function
 
       # The keywords of a node that read their value, since no keyword that can be one holds a map otherwise.
+      NONE = [].freeze
+
+      # Most nodes read nothing, which allocates nothing.
       def read_keywords(node)
-        READ_KEYWORDS.select { |keyword| node[keyword].is_a?(Hash) }
+        found = nil
+        READ_KEYWORDS.each { |keyword| (found ||= []) << keyword if node[keyword].is_a?(Hash) }
+        found || NONE
       end
 
       # Whether an annotation's default is a read: a map that names one, on a field that is no object.
       def default_read?(node)
-        value = node[:annotations].is_a?(Hash) ? node[:annotations][:default] : nil
+        annotations = node[:annotations]
+        return false unless annotations.is_a?(Hash)
+
+        value = annotations[:default]
         value.is_a?(Hash) && node[:type] != "object" && value.keys.all? { |key| SOURCE_KEYS.include?(key) } &&
           %i[attribute variable lookup].any? { |key| value.key?(key) }
       end

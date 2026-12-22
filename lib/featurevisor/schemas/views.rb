@@ -29,12 +29,12 @@ module Featurevisor
       # evaluation. A node whose mutations cannot be applied stays as it is, since a view describes a form and
       # validating reports the failure. In a validation, fail_closed, a condition that fails is raised
       # instead, so the walk stops: the value fails closed, and nothing words issues the caller never gets.
-      def adjuster(match, resolver, fail_closed = false)
+      def adjuster(match, resolver, fail_closed = false, memo = nil)
         lambda do |node, value|
           next node unless Engine.mutations?(node)
 
           begin
-            matched = Engine.matching_mutations(node, value, match)
+            matched = Engine.matching_mutations(node, value, match, memo)
           rescue *Modules::CAUGHT
             raise if fail_closed
 
@@ -72,15 +72,50 @@ module Featurevisor
         end)
       end
 
-      # A copy of a node with each child mapped: a property with its key, the items and an open object's
-      # values with [] and *, and a oneOf branch with none.
+      # A node with each child mapped: a property with its key, the items and an open object's values with []
+      # and *, and a oneOf branch with none. A node whose children all map to themselves is the node itself,
+      # so only what changes is copied.
       def map_children(node)
-        copy = node.dup
-        copy[:properties] = node[:properties].to_h { |key, child| [key, yield(child, key.to_s, nil)] } if node[:properties].is_a?(Hash)
-        copy[:items] = yield(node[:items], nil, "[]") if node[:items].is_a?(Hash)
-        copy[:additionalProperties] = yield(node[:additionalProperties], nil, "*") if node[:additionalProperties].is_a?(Hash)
-        copy[:oneOf] = node[:oneOf].map { |branch| yield(branch, nil, nil) } if node[:oneOf].is_a?(Array)
-        copy
+        copy = nil
+        if node[:properties].is_a?(Hash)
+          changed = false
+          mapped = node[:properties].to_h do |key, child|
+            found = yield(child, key.to_s, nil)
+            changed ||= !found.equal?(child)
+            [key, found]
+          end
+          if changed
+            copy = node.dup
+            copy[:properties] = mapped
+          end
+        end
+        if node[:items].is_a?(Hash)
+          found = yield(node[:items], nil, "[]")
+          unless found.equal?(node[:items])
+            copy ||= node.dup
+            copy[:items] = found
+          end
+        end
+        if node[:additionalProperties].is_a?(Hash)
+          found = yield(node[:additionalProperties], nil, "*")
+          unless found.equal?(node[:additionalProperties])
+            copy ||= node.dup
+            copy[:additionalProperties] = found
+          end
+        end
+        if node[:oneOf].is_a?(Array)
+          changed = false
+          branches = node[:oneOf].map do |branch|
+            found = yield(branch, nil, nil)
+            changed ||= !found.equal?(branch)
+            found
+          end
+          if changed
+            copy ||= node.dup
+            copy[:oneOf] = branches
+          end
+        end
+        copy || node
       end
 
       # The keys of the schemas a node references, one through another and through a nullable one's branch,
@@ -166,12 +201,14 @@ module Featurevisor
           seen << key
           return true if some_node(Engine.reference_of(node, resolver), resolver, test, seen)
         end
-        found = false
-        map_children(node) do |child, _name, _many|
-          found ||= some_node(child, resolver, test, seen)
-          child
+        # A walk that only looks goes through the children without copying any.
+        if node[:properties].is_a?(Hash)
+          node[:properties].each_value { |child| return true if some_node(child, resolver, test, seen) }
         end
-        found
+        return true if node[:items].is_a?(Hash) && some_node(node[:items], resolver, test, seen)
+        return true if node[:additionalProperties].is_a?(Hash) && some_node(node[:additionalProperties], resolver, test, seen)
+
+        node[:oneOf].is_a?(Array) && node[:oneOf].any? { |branch| some_node(branch, resolver, test, seen) }
       end
 
       # Whether a node's own keywords or default are read, or can be once one of its mutations matches.

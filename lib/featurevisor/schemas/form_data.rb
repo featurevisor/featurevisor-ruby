@@ -217,7 +217,7 @@ module Featurevisor
         entries = entries_of(data)
         room = [entries.length]
         entries.each do |name, raw|
-          steps = Paths.parse(name)
+          steps = Paths.parse_known(name)
           next if steps.empty? || steps.length > MAX_STEPS || steps.any? { |step| step.kind == :index && step.index >= entries.length }
 
           field = Store.locate(resolver, node, steps)

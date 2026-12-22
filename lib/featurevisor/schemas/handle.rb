@@ -20,16 +20,20 @@ module Featurevisor
         end
 
         # What every handle of the view shares, made again once the datafile or the context has changed.
-        def shared(entry, version)
+        def shared(entry, changes, revision)
+          # Read without the lock, as what a handle keeps is: a hit costs a comparison.
+          held = @shared
+          return held if held && held.entry.equal?(entry) && held.version == changes && held.revision == revision
+
           @mutex.synchronize do
-            @shared = Shared.new(entry, version, {}.compare_by_identity, nil) unless @shared && @shared.entry.equal?(entry) && @shared.version == version
+            @shared = Shared.new(entry, changes, {}.compare_by_identity, nil, revision) unless @shared && @shared.entry.equal?(entry) && @shared.version == changes && @shared.revision == revision
             @shared
           end
         end
       end
 
       # The values of a view as the rules read them, once a handle has asked, and the matches of mutations kept per node and value.
-      Shared = Struct.new(:entry, :version, :adjusted, :read)
+      Shared = Struct.new(:entry, :version, :adjusted, :read, :revision)
       # Where a field sits, and how its value is read there: its validator, node, message lookup, whether the
       # object around it requires it and which key brings it, the object around it, whether it or one it sits
       # in is excluded, the value as the rules read it, and the whole input as they read it.
@@ -48,22 +52,28 @@ module Featurevisor
       # How many field handles a handle keeps for the paths asked of it.
       MAX_FIELD_HANDLES = 1024
       ABSENT = Values::ABSENT
+      MISS = Object.new.freeze
       ROOT = Engine.lookup([], []).freeze
-      private_constant :NO_ISSUES, :NO_MATCH, :NO_READ, :NO_PROGRESS, :ROOT, :MAX_STARTING_ROUNDS, :MAX_FIELD_HANDLES, :View, :Shared, :Located, :Described
+      private_constant :NO_ISSUES, :NO_MATCH, :NO_READ, :NO_PROGRESS, :MISS, :ROOT, :MAX_STARTING_ROUNDS, :MAX_FIELD_HANDLES, :View, :Shared, :Located, :Described
 
       # The schema's key, such as "signUp".
       attr_reader :key
-      # The field's path in its schema, such as "address.city" or "items[].name", or empty for the schema.
-      attr_reader :path
+      # The field's path in its schema, such as "address.city" or "items[].name", or empty for the schema, made
+      # when first read, since a view's field handles are made again for every new input.
+      def path
+        @path ||= Paths.format_steps(@steps)
+      end
 
-      def initialize(schemas, key, options = nil, steps = [], view = nil)
+      # form is the messages by field the handle this one comes from has made, which every field handle shares.
+      def initialize(schemas, key, options = nil, steps = [], view = nil, form = nil)
         @schemas = schemas
         @store = schemas.send(:store)
         @key = key
         @options = options || {}
-        @form = Messages.form_messages(@options[:messages])
+        @form = form || Messages.form_messages(@options[:messages])
         @steps = steps
-        @path = Paths.format_steps(steps)
+        @path = nil
+        @checks = nil
         @view = view
         @mutex = Mutex.new
         @handles = {}
@@ -82,7 +92,7 @@ module Featurevisor
       # code run in order, after the rules. The result's value is the value as the rules read it, which is
       # the value given when they read it as it is, and the value given when it has issues.
       def validate(value, context: nil)
-        input = Values.plain(value)
+        input = Values.read_as_given(value)
         # The rules run in the schema's evaluation, and checks in code after it.
         run, located, read = answered(context, input)
         checks = located ? self.checks : []
@@ -141,7 +151,7 @@ module Featurevisor
       def with_input(input, context: nil)
         # A view made from a view keeps its context, under what this one is given.
         merged = @view&.context ? @view.context.merge(context || {}) : context
-        Handle.new(@schemas, @key, @options, @steps, View.new(Values.plain(input), merged, @steps.length))
+        Handle.new(@schemas, @key, @options, @steps, View.new(Values.plain(input), merged, @steps.length), @form)
       end
 
       # The fields, relative to this handle, that its mutations' and issues' conditions read.
@@ -217,7 +227,7 @@ module Featurevisor
         # Nothing says which of a record's keys are the schema's before a datafile has it.
         return {} unless store.entry(@key)
 
-        above = @path.empty? ? [@key] : []
+        above = path.empty? ? [@key] : []
         saved = ABSENT if saved.nil?
         start = ->(values) { with_input(values, context: context).start(saved, above) }
         values = start.call(saved)
@@ -336,7 +346,7 @@ module Featurevisor
       end
 
       def inspect
-        "#<Featurevisor::Schemas::Handle #{@key}#{@path.empty? ? "" : " at #{@path}"}>"
+        "#<Featurevisor::Schemas::Handle #{@key}#{path.empty? ? "" : " at #{path}"}>"
       end
 
       protected
@@ -408,14 +418,17 @@ module Featurevisor
       # one given to the call merged over it.
       def evaluated(given)
         store.read(@key, context_for(given)) do |context, match, read|
-          yield new_run(context, match, read)
+          yield new_run(context, match, read, true)
         end
       end
 
-      def new_run(context, match, read)
-        info = MessageInfo.new(-> { context })
-        reading = store.reads_input?(@key) ? Reading.new(Views.adjuster(match, store, true), store) : nil
-        Engine::Run.new(@key, Messages::Sources.new(@form, @schemas.send(:messages), info), @schemas.send(:translate), match, read, reading: reading)
+      # context is the context a message function reads, or with lazy a function that gives it, made only if one does.
+      def new_run(context, match, read, lazy = false)
+        info = MessageInfo.new(lazy ? context : -> { context })
+        matches = []
+        reading = store.reads_input?(@key) ? Reading.new(Views.adjuster(match, store, true, matches), store) : nil
+        Engine::Run.new(@key, Messages::Sources.new(@form, @schemas.send(:messages), info), @schemas.send(:translate), match, read,
+                        reading: reading, matches: matches)
       end
 
       # Validates a value against the schema's rules in the schema's evaluation as an answer, so modules see
@@ -430,12 +443,12 @@ module Featurevisor
         context = context_for(given)
         evaluation = store.evaluate(@key, context) do |current, match, source|
           root = store.resolve(@key)
-          run = new_run(current, match, source)
+          run = new_run(current, match, source, true)
           located = apply_rules(value, run, root)
           read = run.reading.settled(located.node, located.value) if located && run.reading
           validation_answer(run, root)
         end
-        run ||= new_run(context || {}, NO_MATCH, NO_READ)
+        run ||= new_run(-> { context || {} }, NO_MATCH, NO_READ, true)
         reason = evaluation[:reason]
         if reason == "valid"
           run.issues.clear unless run.issues.empty?
@@ -493,7 +506,7 @@ module Featurevisor
 
       # The context a source's function gets, read as a validation reads it.
       def source_context(given)
-        store.read(@key, context_for(given)) { |context, _match, _read| context }
+        store.read(@key, context_for(given)) { |context, _match, _read| context.call }
       end
 
       # A value read outside a view: as a field, which can be absent, or as a schema's own value or a list's item.
@@ -526,12 +539,12 @@ module Featurevisor
         reading = run.reading
         # A schema's own value, outside a view and with nothing that always applies, is the node itself.
         if @steps.empty? && @view.nil? && reading.nil? && !store.always_changes?(@key)
-          return Located.new(store.compile(root.first), root.first, ROOT, false, nil, nil, false, value, value)
+          return Located.new(root.last, root.first, ROOT, false, nil, nil, false, value, value)
         end
 
         inside = @view ? @steps[@view.start..] : []
         values = @view && read_view(root.first, Views.place(@view.values, inside, value), reading)
-        walk = @view ? Store::Walk.new(values, @view.start, Views.adjuster(run.match, store, true), false) : plain_walk
+        walk = @view ? Store::Walk.new(values, @view.start, Views.adjuster(run.match, store, true, run.matches), false) : plain_walk
         field = Store.locate(store, root.first, @steps, nil, walk)
         return nil unless field
 
@@ -549,7 +562,7 @@ module Featurevisor
           # A field the schema lacks is not a schema the datafile lacks.
           store.report_missing(@key) unless store.entry(@key)
           params = { schema: @key }
-          params[:field] = @path unless @steps.empty?
+          params[:field] = path unless @steps.empty?
           Engine.report(run, Engine::Position.new([], Engine.lookup([], [])), "schemaNotFound", params)
         elsif located.excluded
           # Whatever it holds, what does not apply is not judged.
@@ -583,6 +596,12 @@ module Featurevisor
 
       # The checks in code this handle runs, its sources' lookups first, then its refinements, its own or a field's share.
       def checks
+        @checks ||= make_checks.freeze
+      end
+
+      def make_checks
+        return [] if (@options[:option_sources] || []).empty? && (@options[:refine] || []).empty?
+
         result = []
         add = lambda do |key, message, kind, path, reads, callable|
           owner_steps = Paths.parse(path)
@@ -661,7 +680,7 @@ module Featurevisor
         @mutex.synchronize do
           # A long lived handle can be asked for any row a request names, so what it keeps is bounded.
           @handles.clear if @handles.size >= MAX_FIELD_HANDLES && !@handles.key?(id)
-          @handles[id] ||= Handle.new(@schemas, @key, @options, @steps + yield, @view)
+          @handles[id] ||= Handle.new(@schemas, @key, @options, @steps + yield, @view, @form)
         end
       end
 
@@ -674,7 +693,7 @@ module Featurevisor
 
       # What a view's handles share, made again once the datafile or the context has changed.
       def shared_of(view)
-        view.shared(store.entry(@key), "#{store.context_version} #{store.api[:get_revision].call}")
+        view.shared(store.entry(@key), store.context_version, store.api[:get_revision].call)
       end
 
       # A view's values as its rules read them, read once for all its handles.
@@ -728,20 +747,26 @@ module Featurevisor
         revision = store.api[:get_revision].call
         reads = store.reads_values?(@key)
         context = @view || reads ? store.context_version : nil
-        memo = @mutex.synchronize do
-          unless @memo && @memo[:entry].equal?(entry) && @memo[:revision] == revision && @memo[:context] == context
-            @memo = { entry: entry, revision: revision, context: context, made: {} }
+        # What is kept is read without the lock, as the SDK reads what it keeps: a hit costs a few lookups.
+        memo = @memo
+        unless memo && memo[:entry].equal?(entry) && memo[:revision] == revision && memo[:context] == context
+          memo = @mutex.synchronize do
+            unless @memo && @memo[:entry].equal?(entry) && @memo[:revision] == revision && @memo[:context] == context
+              @memo = { entry: entry, revision: revision, context: context, made: {} }
+            end
+            @memo
           end
-          @memo
         end
-        cached = @mutex.synchronize { memo[:made].key?(kind) ? [memo[:made][kind]] : nil }
-        return cached.first if cached
+        cached = memo[:made].fetch(kind, MISS)
+        return cached unless cached.equal?(MISS)
 
         described = nil
         if describes
-          known = @mutex.synchronize { memo.key?(:described) ? [memo[:described]] : nil }
-          described = known ? known.first : describe(@view, reads)
-          @mutex.synchronize { memo[:described] = described unless memo.key?(:described) }
+          described = memo.fetch(:described, MISS)
+          if described.equal?(MISS)
+            described = describe(@view, reads)
+            @mutex.synchronize { memo[:described] = described unless memo.key?(:described) }
+          end
         end
         made = yield(described&.node, described ? described.required : false, described)
         @mutex.synchronize { memo[:made][kind] = made }

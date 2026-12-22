@@ -8,13 +8,13 @@ module Featurevisor
     module Engine
       # One validation: where issues go and how they are worded.
       class Run
-        attr_reader :schema, :sources, :issues, :match, :read
+        attr_reader :schema, :sources, :issues, :match, :read, :matches
         attr_accessor :translate, :failed, :trial, :depth, :reading
         attr_writer :following
 
         # match answers conditions in the schema's package evaluation, with the context its modules leave,
         # and read what a keyword or an entry's param names, in the same evaluation.
-        def initialize(schema, sources, translate, match, read = nil, trial: false, depth: 0, reading: nil)
+        def initialize(schema, sources, translate, match, read = nil, trial: false, depth: 0, reading: nil, matches: nil)
           @schema = schema
           @sources = sources
           @translate = translate
@@ -28,6 +28,8 @@ module Featurevisor
           @depth = depth
           # How the value is read, for a schema that does not read every value as given.
           @reading = reading
+          # Which mutations matched a value at a node, asked once whoever asks: reading a value and judging it.
+          @matches = matches || []
         end
 
         # The paths of the issues of shape found so far, which hold back the issues entries that read them.
@@ -42,7 +44,7 @@ module Featurevisor
 
         # A run that only notes whether a branch fails, without wording anything.
         def trial_run
-          trial = Run.new(schema, sources, translate, match, read, trial: true, depth: depth, reading: reading)
+          trial = Run.new(schema, sources, translate, match, read, trial: true, depth: depth, reading: reading, matches: @matches)
           trial.following = @following
           trial
         end
@@ -63,6 +65,8 @@ module Featurevisor
             @key = key
             @mkey = mkey
             @scopes = parent.scopes
+            @title = nil
+            @own = nil
             @level = parent.level + 1
             @mlevel = mkey.nil? ? parent.mlevel : parent.mlevel + 1
           else
@@ -95,11 +99,28 @@ module Featurevisor
           self
         end
 
+        # The same place, moved to the next key of the object or the next index of the list it walks, so a walk
+        # makes one place for all of them. Nothing keeps a place after the walk below it returns: an issue takes
+        # its path and its words as it is reported.
+        def move(key, mkey)
+          @key = key
+          @mkey = mkey
+          @path = nil
+          @mpath = nil
+          @mlevel = mkey.nil? ? @parent.mlevel : @parent.mlevel + 1
+          self
+        end
+
+        # Another set of messages and another title for the place, which its node puts back when it is done.
+        def word(scopes, title)
+          @scopes = scopes
+          @title = title
+        end
+
         # The same place with other messages and another title, such as a node's own.
         def worded(scopes, title)
           copy = dup
-          copy.instance_variable_set(:@scopes, scopes)
-          copy.instance_variable_set(:@title, title)
+          copy.word(scopes, title)
           copy
         end
       end
@@ -133,6 +154,7 @@ module Featurevisor
                       minLength maxLength pattern items minItems maxItems uniqueItems properties required
                       dependentRequired additionalProperties excluded blank trim messages annotations mutations
                       issues hash].push(OVERRIDES, INLINED).freeze
+      KNOWN = KNOWN_KEYS.to_h { |key| [key, true] }.freeze
       # The keywords that hold a list, so anything else in one is from a newer release, such as a read.
       LIST_KEYWORDS = %i[required oneOf mutations issues].freeze
       # The values each keyword that says how a field is read can hold.
@@ -302,6 +324,9 @@ module Featurevisor
       # fields with those of the variant the value says it is. Without a value, the shared fields alone.
       def resolve_node(node, resolver, value = ABSENT)
         resolved = follow_node(node, resolver)
+        # Only a node with a oneOf can have variants.
+        return resolved unless resolved.is_a?(Hash) && resolved[:oneOf].is_a?(Array)
+
         # A variant can have variants of its own, though never more than a value can nest.
         MAX_REFERENCE_DEPTH.times do
           variant = resolved && Variants.variant_for(resolved, value, resolver)
@@ -317,9 +342,10 @@ module Featurevisor
         # The references followed, kept only for a node that is one.
         seen = nil
         current = node
+        # A node is a hash from JSON, and most hold no reference, so the common case asks nothing more.
         while current.is_a?(Hash)
           key = current[:schema]
-          return current unless key.is_a?(String)
+          return current if key.nil? || !key.is_a?(String)
           return nil if seen&.include?(key)
 
           (seen ||= []) << key
@@ -471,6 +497,42 @@ module Featurevisor
         end
       end
 
+      # A node of type string, which checks the kind once and then runs only the keywords it has: a string
+      # with none of its own runs nothing after the kind check. Text length is counted in code points only when
+      # the bytes cannot settle it, since a length lies between a quarter of the bytes, rounded up, and all of them.
+      def typed_string(node, resolver)
+        min_length = number_keyword(node, :minLength)
+        max_length = number_keyword(node, :maxLength)
+        format = node[:format]
+        source = node[:pattern].is_a?(String) ? node[:pattern] : nil
+        pattern = source && Patterns.compile(source)
+        wrong = lambda do |value, run, at|
+          report(run, at, "type", { type: "string", received: Values.kind_of(value) })
+        end
+        if min_length.nil? && max_length.nil? && format.nil? && source.nil?
+          return ->(value, run, at) { wrong.call(value, run, at) unless value.is_a?(String) }
+        end
+
+        lambda do |value, run, at|
+          next wrong.call(value, run, at) unless value.is_a?(String)
+
+          report(run, at, "format", { format: format }) if format && !Formats.matches?(format, value)
+          if min_length || max_length
+            bytes = value.bytesize
+            unless (max_length.nil? || bytes <= max_length) && (min_length.nil? || (bytes + 3) / 4 >= min_length)
+              length = value.length
+              report(run, at, "minLength", { minLength: min_length, length: length }) if min_length && length < min_length
+              report(run, at, "maxLength", { maxLength: max_length, length: length }) if max_length && length > max_length
+            end
+          end
+          if source
+            # A pattern Ruby cannot compile fails closed, since no value can be shown to match it.
+            resolver.unsupported_pattern(source) if pattern.nil?
+            report(run, at, "pattern", { pattern: source }) if pattern.nil? || !Patterns.match?(pattern, value)
+          end
+        end
+      end
+
       # The keywords a number's rules hold, each only when it is a number, in the order of numbers' names.
       def numbers_of(node)
         %i[minimum maximum exclusiveMinimum exclusiveMaximum multipleOf].map { |name| number_keyword(node, name) }
@@ -493,12 +555,50 @@ module Featurevisor
         end
       end
 
-      def compile_array(node, resolver)
+      # A node of type integer or number, which checks the kind once, and runs nothing after it without bounds.
+      def typed_number(node)
+        integer = node[:type] == "integer"
+        minimum, maximum, above, below, multiple = numbers_of(node)
+        minimum_f = minimum&.to_f
+        maximum_f = maximum&.to_f
+        above_f = above&.to_f
+        below_f = below&.to_f
+        multiple_f = multiple&.to_f
+        bare = minimum.nil? && maximum.nil? && above.nil? && below.nil? && multiple.nil?
+        plain = above.nil? && below.nil? && multiple.nil?
+        type = node[:type]
+        lambda do |value, run, at|
+          number = nil
+          if value.is_a?(Integer)
+            converted = value.to_f
+            number = converted if converted.finite?
+          elsif value.is_a?(Float)
+            number = value if value.finite? && (!integer || value == value.floor)
+          end
+          next report(run, at, "type", { type: type, received: Values.kind_of(value) }) if number.nil?
+          next if bare
+
+          report(run, at, "minimum", { minimum: minimum, value: value }) if minimum && number < minimum_f
+          report(run, at, "maximum", { maximum: maximum, value: value }) if maximum && number > maximum_f
+          next if plain
+
+          report(run, at, "exclusiveMinimum", { exclusiveMinimum: above, value: value }) if above && number <= above_f
+          report(run, at, "exclusiveMaximum", { exclusiveMaximum: below, value: value }) if below && number >= below_f
+          report(run, at, "multipleOf", { multipleOf: multiple, value: value }) if multiple && !(number % multiple_f).zero?
+        end
+      end
+
+      # An array's rules. checked adds the kind check, for a node whose type is array, so it is made once.
+      def compile_array(node, resolver, checked = false)
         counts = ->(rules) { [number_keyword(rules, :minItems), number_keyword(rules, :maxItems)] }
         own_counts = counts.call(node)
         items = node.key?(:items) ? compile_node(node[:items], resolver) : nil
         unique = node[:uniqueItems] == true
-        lambda do |value, run, at, rules|
+        lambda do |value, run, at, rules = nil|
+          if checked && !value.is_a?(Array)
+            next report(run, at, "type", { type: node[:type], received: Values.kind_of(value) })
+          end
+
           min_items, max_items = rules ? counts.call(rules) : own_counts
           report(run, at, "minItems", { minItems: min_items, count: value.length }) if min_items && value.length < min_items
           report(run, at, "maxItems", { maxItems: max_items, count: value.length }) if max_items && value.length > max_items
@@ -506,8 +606,12 @@ module Featurevisor
             repeated = repeated_at(value)
             report(run, at, "uniqueItems", { index: repeated }) if repeated
           end
+          next if value.empty?
+
+          # One place for every item, moved from one to the next.
+          position = Position.below(at, 0, "[]", at.around)
           value.each_with_index do |item, index|
-            position = Position.below(at, index, "[]", at.around)
+            position.move(index, "[]")
             if items
               items.call(item, run, position)
             elsif !item.is_a?(String)
@@ -541,16 +645,24 @@ module Featurevisor
         depended.nil? ? { key: key } : { key: key, dependentOn: depended }
       end
 
-      def compile_object(node, resolver)
+      # An object's rules. checked adds the kind check, for a node whose type is object, so it is made once.
+      def compile_object(node, resolver, checked = false)
         properties = node[:properties].is_a?(Hash) ? node[:properties] : nil
         # Fields by their names as strings, the keys of the values validated.
         fields = (properties || {}).to_h { |key, property| [key.to_s, property] }
         compiled = fields.transform_values { |property| compile_node(property, resolver) }
-        # Without dependentRequired, what an object requires is the same for every value.
-        required = node[:dependentRequired].is_a?(Hash) ? nil : required_keys(node, {}).keys.map { |key| -key }
+        # Without dependentRequired, what an object requires is the same for every value, less what does not apply.
+        required = if node[:dependentRequired].is_a?(Hash)
+                     nil
+                   else
+                     required_keys(node, {}).keys.map { |key| -key }
+                                            .reject { |key| fields[key].is_a?(Hash) && fields[key][:excluded] == true }.freeze
+                   end
         has_additional = node.key?(:additionalProperties)
         additional = node[:additionalProperties]
         compiled_additional = additional.is_a?(Hash) ? compile_node(additional, resolver) : nil
+        # Anything but true or a schema, false included, takes no key beyond properties.
+        closed = additional != true && compiled_additional.nil? && (properties || has_additional)
         missing_key = lambda do |run, at, key, trigger|
           field = fields[key]
           # What does not apply is never asked for.
@@ -559,23 +671,33 @@ module Featurevisor
           missing = missing_field(at.path + [key], at.lookup.mpath + [key], at.lookup.scopes, field, resolver)
           report(run, missing, "required", missing_params(key, trigger))
         end
-        lambda do |value, run, at|
+        lambda do |value, run, at, _rules = nil|
+          if checked && !value.is_a?(Hash)
+            next report(run, at, "type", { type: node[:type], received: Values.kind_of(value) })
+          end
+
           # Each key required lists must be there, whatever properties holds.
           if required
             required.each { |key| missing_key.call(run, at, key, nil) unless value.key?(key) }
           else
             required_keys(node, value).each { |key, trigger| missing_key.call(run, at, key, trigger) unless value.key?(key) }
           end
+          next if value.empty?
+
+          # One place for every field, moved from one to the next.
+          position = nil
           value.each do |key, child|
-            if compiled.key?(key)
-              compiled[key].call(child, run, Position.below(at, key, key, value))
+            validate = compiled[key]
+            if validate
+              position ||= Position.below(at, key, key, value)
+              validate.call(child, run, position.move(key, key))
             elsif additional == true
               next
             elsif compiled_additional
-              compiled_additional.call(child, run, Position.below(at, key, "*", value))
-            elsif properties || has_additional
-              # Anything but true or a schema, false included, takes no key beyond properties. An extra key
-              # has no field of its own, so the object that rejects it words its issue, without a title.
+              position ||= Position.below(at, key, "*", value)
+              compiled_additional.call(child, run, position.move(key, "*"))
+            elsif closed
+              # An extra key has no field of its own, so the object that rejects it words its issue, without a title.
               report(run, untitled(at, key), "additionalProperties", { key: key })
             elsif !Values.primitive?(child)
               # Without properties or additionalProperties, an object is flat.
@@ -602,11 +724,35 @@ module Featurevisor
         end
       end
 
+      NO_KEY = Object.new.freeze
+
+      # What stands for a plain value, a string, a finite number, a boolean or null, in a set of choices, where
+      # numbers are doubles as they are everywhere in the package, or NO_KEY for any other value.
+      def enum_key(value)
+        case value
+        when String, nil, true, false then value
+        when Integer, Float
+          number = value.to_f
+          number.finite? ? (number.zero? ? 0.0 : number) : NO_KEY
+        else NO_KEY
+        end
+      end
+
+      # The choices of an enum as a set, when every one is a plain value, or nil.
+      def enum_set(options)
+        keys = options.map { |option| enum_key(option) }
+        return nil if keys.any? { |key| key.equal?(NO_KEY) }
+
+        keys.to_h { |key| [key, true] }.freeze
+      end
+
       def compile_rules(node, resolver)
         return compile_reference(node, resolver) if node[:schema].is_a?(String)
         return compile_one_of(node, resolver) if node[:oneOf].is_a?(Array)
 
-        own = of_type = compile_typed(node, resolver)
+        names = Keywords.read_keywords(node)
+        # Keywords that read can change what a node's type takes, so such a node keeps the general rules.
+        own = of_type = names.empty? ? compile_typed(node, resolver) : compile_typed_by_value(node, resolver)
         # A listed date, timestamp or version must still be one, so its typed rules run after the value matches.
         typed = node.key?(:format) ? own : nil
         if node.key?(:const)
@@ -619,8 +765,9 @@ module Featurevisor
             end
           end
         end
-        listed = lambda do |options, value, run, at|
-          if options.any? { |option| Values.same?(value, option) }
+        listed = lambda do |options, value, run, at, set = nil|
+          # Plain choices are a lookup, and the deep comparison words the issue when it finds nothing.
+          if (set && (key = enum_key(value)) != NO_KEY && set.key?(key)) || options.any? { |option| Values.same?(value, option) }
             typed&.call(value, run, at)
           else
             params = { options: options }
@@ -628,7 +775,6 @@ module Featurevisor
             report(run, at, "enum", params)
           end
         end
-        names = Keywords.read_keywords(node)
         unless names.empty?
           return lambda do |value, run, at|
             # An SDK whose evaluations read nothing for a package cannot say what a source holds,
@@ -658,7 +804,8 @@ module Featurevisor
         end
         if node[:enum].is_a?(Array)
           options = node[:enum]
-          return ->(value, run, at) { listed.call(options, value, run, at) }
+          set = enum_set(options)
+          return ->(value, run, at) { listed.call(options, value, run, at, set) }
         end
         own
       end
@@ -693,8 +840,23 @@ module Featurevisor
         end
       end
 
-      # A node's rules by its type: the type itself, then the keywords that type takes.
+      # A node's rules by its type, for a node whose keywords read nothing: a node with a known type is
+      # compiled to the validator of that type alone, which checks the kind once and runs only that type's keywords.
       def compile_typed(node, resolver)
+        case node[:type]
+        when "string" then typed_string(node, resolver)
+        when "integer", "number" then typed_number(node)
+        when "array" then compile_array(node, resolver, true)
+        when "object" then compile_object(node, resolver, true)
+        when "boolean"
+          ->(value, run, at) { report(run, at, "type", { type: "boolean", received: Values.kind_of(value) }) unless value == true || value == false }
+        else compile_typed_by_value(node, resolver)
+        end
+      end
+
+      # A node's rules by its type, for rules a node's keywords can change: the type itself, then the keywords
+      # that type takes, which are those of the value's own kind when the node has no type.
+      def compile_typed_by_value(node, resolver)
         type = node[:type].is_a?(String) ? node[:type] : nil
         # A type this port does not know, a value that is not text among them, fails every value.
         unknown = node.key?(:type) && !TYPES.include?(type)
@@ -827,12 +989,24 @@ module Featurevisor
       end
 
       # Which of a node's mutations match the value at it, as an id such as "0,2,".
-      def matching_mutations(node, value, match)
+      MAX_MATCHES = 32
+
+      # With a memo, a short list the validation keeps of node, value and id, it asks once for a node and a value.
+      def matching_mutations(node, value, match, memo = nil)
+        if memo
+          memo.each { |held| return held[2] if held[1].equal?(value) && held[0].equal?(node) }
+        end
         # input reads the value at this node, so a mutation in address reads the address's own fields.
         reader = input_reader(value)
-        node[:mutations].each_with_index.map do |mutation, index|
-          match.call(mutation.is_a?(Hash) ? mutation[:conditions] : nil, reader) ? "#{index}," : ""
-        end.join
+        id = +""
+        node[:mutations].each_with_index do |mutation, index|
+          id << "#{index}," if match.call(mutation.is_a?(Hash) ? mutation[:conditions] : nil, reader)
+        end
+        if memo
+          memo.shift if memo.length >= MAX_MATCHES
+          memo << [node, value, id]
+        end
+        id
       end
 
       # The indexes of the mutations an id such as "0,2," names, in order.
@@ -898,7 +1072,7 @@ module Featurevisor
         variants = {}
         mutex = Mutex.new
         lambda do |value, run, at|
-          id = matching_mutations(node, value, run.match)
+          id = matching_mutations(node, value, run.match, run.matches)
           variant = mutex.synchronize { variants[id] }
           unless variant
             matched = matched_of(id)
@@ -1062,7 +1236,7 @@ module Featurevisor
       # What a node holds that this release cannot read, a key or a format, as [keyword, format], or nil.
       # Keys under annotations and messages are not keywords, so a newer annotation never fails a schema.
       def unsupported_in(node)
-        node.each_key { |key| return [key.to_s, nil] unless KNOWN_KEYS.include?(key) }
+        node.each_key { |key| return [key.to_s, nil] unless KNOWN.key?(key) }
         read = unknown_shape(node) || Keywords.unsupported_read(node)
         return [read, nil] if read
         return ["format", node[:format].to_s] if node.key?(:format) && !Formats::NAMES.include?(node[:format])
@@ -1090,10 +1264,25 @@ module Featurevisor
         title = own_title(node[:annotations])
         return rules if messages.nil? && title.nil?
 
+        # The scopes of the last place met, kept for the next one at the same depth with the same scopes above it.
+        last = nil
         lambda do |value, run, at|
-          scopes = messages ? at.scopes + [Messages::Scope.new(messages, at.mlevel)] : at.scopes
-          # A reference's own title wins over the title of the schema it references.
-          rules.call(value, run, at.worded(scopes, at.title.nil? ? title : at.title))
+          above = at.scopes
+          before = at.title
+          scopes = above
+          if messages
+            held = last
+            if held && held[0].equal?(above) && held[1] == at.mlevel
+              scopes = held[2]
+            else
+              scopes = above + [Messages::Scope.new(messages, at.mlevel)]
+              last = [above, at.mlevel, scopes].freeze
+            end
+          end
+          # A reference's own title wins over the title of the schema it references. The place is put back after.
+          at.word(scopes, before.nil? ? title : before)
+          rules.call(value, run, at)
+          at.word(above, before)
         end
       end
     end

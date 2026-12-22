@@ -51,9 +51,9 @@ module Featurevisor
         @resolver = resolver
         # A value that nests through references is read once for each schema it meets, however many rounds
         # the nodes around it take.
-        @known = {}.compare_by_identity
+        @known = nil
         # By the oneOf and the value, the branch that took it and how that branch read it.
-        @taken = {}.compare_by_identity
+        @taken = nil
         @differs = false
         @settling = false
       end
@@ -61,6 +61,10 @@ module Featurevisor
       # The value as a node's rules see it, sharing what it leaves unchanged.
       def read(node, value, depth = 0)
         return value if value.nil? || value.equal?(ABSENT)
+        # Text, a number or a boolean under a node with no reference, no oneOf and no mutations reads as given, or trimmed.
+        if !value.is_a?(Hash) && !value.is_a?(Array) && node.is_a?(Hash) && !node.key?(:schema) && !node.key?(:oneOf) && !node.key?(:mutations)
+          return node[:trim] == true && value.is_a?(String) ? Values.trim(value) : value
+        end
         # It was read before it was judged, so the mutations that match it now are those that did.
         return under(@adjust.call(node, value), value, depth) if @settling
 
@@ -111,13 +115,13 @@ module Featurevisor
       def settled(node, value)
         return value unless @differs
 
-        @known = {}.compare_by_identity
+        @known = nil
         @settling = true
         begin
           read(node, value)
         ensure
           @settling = false
-          @known = {}.compare_by_identity
+          @known = nil
         end
       end
 
@@ -125,7 +129,7 @@ module Featurevisor
 
       # Where the branch that took a value is noted: a list or an object by itself, and text by what it says.
       def taken_by(node, value)
-        both = (@taken[node] ||= [{}.compare_by_identity, {}])
+        both = ((@taken ||= {}.compare_by_identity)[node] ||= [{}.compare_by_identity, {}])
         value.is_a?(Hash) || value.is_a?(Array) ? both.first : both.last
       end
 
@@ -140,7 +144,7 @@ module Featurevisor
         return value if target.nil? || depth >= Engine::MAX_REFERENCE_DEPTH
         return read(target, value, depth + 1) unless value.is_a?(Hash) || value.is_a?(Array)
 
-        by_node = (@known[value] ||= {}.compare_by_identity)
+        by_node = ((@known ||= {}.compare_by_identity)[value] ||= {}.compare_by_identity)
         by_node[target] = read(target, value, depth + 1) unless by_node.key?(target)
         by_node[target]
       end
@@ -150,10 +154,11 @@ module Featurevisor
         additional = node[:additionalProperties]
         copy = nil
         value.each do |key, given|
-          field = properties.key?(key) ? properties[key] : additional
+          field = properties.fetch(key, additional)
           next unless field.is_a?(Hash)
 
-          absent = excluded?(field) || (Reading.blank?(given) && Engine.child(Engine.resolve_node(field, @resolver), :blank) == "absent")
+          # Whether the value is blank is asked before the field's node is resolved for what it says of blank.
+          absent = field[:excluded] == true || (Reading.blank?(given) && Engine.child(Engine.resolve_node(field, @resolver), :blank) == "absent")
           found = absent ? nil : read(field, given, depth)
           next if !absent && Values.same_read?(found, given)
 

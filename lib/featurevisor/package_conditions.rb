@@ -44,16 +44,44 @@ module Featurevisor
     # module's before_evaluation, as a getter's conditions see it, and conditions
     # answered with it in the evaluation's one dependency session.
     class Scope
-      attr_reader :context
-
-      def initialize(instance, dependencies, type, key, strict, failure = nil)
+      # An evaluation with no module that changes its options makes them, and its dependency session, the first
+      # time a condition, a read or the context asks, given the request's own context.
+      def initialize(instance, dependencies, type, key, strict, failure = nil, requested = nil)
         @instance = instance
         @dependencies = dependencies
-        @context = dependencies[:context]
+        @requested = requested
         @type = type
         @key = key
         @strict = strict
         @failure = failure
+        @session = nil
+      end
+
+      # The evaluation's options and its one dependency session, made when first needed.
+      def dependencies
+        @dependencies ||= begin
+          made = @instance.send(:get_evaluation_dependencies, @requested || {})
+          session = made[:__featurevisor_session] ||= EvaluationSession.new
+          made[:type] = @type
+          made[:key] = @key
+          session.begin_root({ type: @type, __featurevisor_entry_key: @key })
+          @session = session
+          made
+        end
+      end
+
+      # Ends the session this scope made, once the evaluation is over.
+      def finish
+        @session&.finish
+        @session = nil
+      end
+
+      def failure
+        @failure
+      end
+
+      def context
+        dependencies[:context]
       end
 
       # Answers conditions as the module API's match_conditions does, with readers
@@ -69,7 +97,7 @@ module Featurevisor
       def match_conditions(conditions, readers = {})
         raise @failure if @failure
 
-        PackageConditions.send(:answer, conditions, @dependencies, PackageConditions.send(:reader_map, readers), @type, @key)
+        PackageConditions.send(:answer, conditions, dependencies, PackageConditions.send(:reader_map, readers), @type, @key)
       rescue *Modules::CAUGHT => error
         if @strict
           @failure ||= error
@@ -90,7 +118,7 @@ module Featurevisor
         raise @failure if @failure
         return Conditions.missing_value unless source.is_a?(Hash)
 
-        UnifiedConditions.send(:read, UnifiedConditions.send(:symbol_keys, source), @dependencies)
+        UnifiedConditions.send(:read, UnifiedConditions.send(:symbol_keys, source), dependencies)
       rescue *Modules::CAUGHT => error
         if @strict
           @failure ||= error
@@ -112,6 +140,18 @@ module Featurevisor
       request ||= {}
       type = (request[:type] || request["type"]).to_s
       key = request[:key] || request["key"]
+      manager = instance.send(:package_modules_manager)
+      # No module changes the options before the evaluation, so nothing is made that nothing asks for.
+      unless manager.membership.before_evaluation
+        return evaluate_lazily(instance, request, manager, type, key, &callback) if strict
+
+        scope = Scope.new(instance, nil, type, key, false, nil, request[:context] || request["context"])
+        begin
+          return callback.call(scope)
+        ensure
+          scope.finish
+        end
+      end
       # The evaluation's own options, naming the entry, made once and never shared.
       dependencies = instance.send(:get_evaluation_dependencies, request[:context] || request["context"] || {})
       session = dependencies[:__featurevisor_session] ||= EvaluationSession.new
@@ -163,6 +203,34 @@ module Featurevisor
       evaluation
     end
 
+    # evaluate for an instance whose modules leave the options as they are before an evaluation: the options
+    # and the dependency session are made the first time a condition, a read or a module after the evaluation
+    # asks for them, so an evaluation that asks for none makes none.
+    def self.evaluate_lazily(instance, request, manager, type, key, &callback)
+      scope = Scope.new(instance, nil, type, key, true, nil, request[:context] || request["context"])
+      begin
+        answered = callback.call(scope)
+        # A failure, a condition's, fails the answer whatever the block did with it.
+        failure = scope.failure
+        raise failure if failure
+
+        evaluation = evaluation_of(answered, scope, manager, type, key)
+      rescue *Modules::CAUGHT => error
+        failure = scope.failure || error
+        report(instance, failure, type, key, "Package evaluation failed")
+        evaluation = { type: type, key: key, reason: Featurevisor::EvaluationReason::ERROR, error: failure }
+      end
+      # Observed as a getter's is, once the evaluation's session has ended.
+      observers = manager.membership.observers
+      context = observers.empty? ? nil : scope.context
+      scope.finish
+      manager.observe(evaluation, context, "application") unless observers.empty?
+      evaluation
+    ensure
+      scope&.finish
+    end
+    private_class_method :evaluate_lazily
+
     # The evaluation a block's answer makes, a new hash { type:, key:, reason:, details: },
     # through every module's after_evaluation, which the instance's own modules run.
     def self.evaluation_of(answered, options, modules_manager, type, key)
@@ -187,6 +255,7 @@ module Featurevisor
       membership = modules_manager.membership
       return evaluation unless membership.after_evaluation
 
+      options = options.dependencies if options.is_a?(Scope)
       modules_manager.run_after_evaluation_modules(evaluation, Evaluate.public_options(options), membership)
     end
     private_class_method :evaluation_of

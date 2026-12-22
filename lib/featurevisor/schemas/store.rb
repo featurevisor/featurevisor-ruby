@@ -203,13 +203,13 @@ module Featurevisor
       # own, such as a field's description.
       def read(schema, context)
         @api[:read].call({ type: "schema", key: schema, context: context || {} }) do |scope|
-          yield scope.context, ->(conditions, reader) { scope.match_conditions(conditions, { input: reader }) }, ->(source) { scope.read(source) }
+          yield -> { scope.context }, ->(conditions, reader) { scope.match_conditions(conditions, { input: reader }) }, ->(source) { scope.read(source) }
         end
       end
 
       # Runs the block in the schema's evaluation, through every module phase, as read does
       # and then after_evaluation and observe_evaluation, so modules see the validation. The
-      # block answers { reason:, details: }. A condition that fails, such as one reading a
+      # block gets a function that reads the context, and answers { reason:, details: }. A condition that fails, such as one reading a
       # dependency cycle, raises out of the walk and makes the answer "error", while an error
       # of the application's own that the block raises, such as a translator's, is raised
       # again once modules have seen the evaluation fail.
@@ -230,7 +230,7 @@ module Featurevisor
             raise
           end
           begin
-            yield scope.context, match, read
+            yield -> { scope.context }, match, read
           rescue *Modules::CAUGHT => error
             thrown = error unless condition_failed
             raise
@@ -245,13 +245,16 @@ module Featurevisor
       # read. It listens from the first call on, so an instance without a view never makes the SDK work out what changed.
       def context_version
         # Registered under a mutex of its own, so no lock of the instance is taken while this one is held.
-        @listen_mutex.synchronize do
-          if @context_unlisten.nil? && !@closed
-            bump = ->(_details) { @mutex.synchronize { @context_changes += 1 } }
-            @context_unlisten = %w[context_set sticky_features_set sticky_variables_set].map { |event| @f.on(event, bump) }
+        if @context_unlisten.nil? && !@closed
+          @listen_mutex.synchronize do
+            if @context_unlisten.nil? && !@closed
+              bump = ->(_details) { @mutex.synchronize { @context_changes += 1 } }
+              @context_unlisten = %w[context_set sticky_features_set sticky_variables_set].map { |event| @f.on(event, bump) }
+            end
           end
         end
-        @mutex.synchronize { @context_changes }
+        # A number is read whole, so it needs no lock.
+        @context_changes
       end
 
       # Whether this is the first report of the id in the current datafile. What was reported is
@@ -396,15 +399,18 @@ module Featurevisor
         open = walk.nil? || walk.open
         mpath = (start ? start.mpath : []).dup
         scopes = (start ? start.scopes : []).dup
+        # The schemas referenced and the nodes passed at one step, emptied and used again at the next.
+        seen = []
+        passed = []
         steps.each_with_index do |step, index|
           in_view = walk && index >= walk.start
           adjust = in_view ? walk.adjust : nil
           required = false
           dependent_on = nil
           # The node's messages, then those of each schema it references, at the same depth.
-          seen = []
+          seen.clear
           # A nullable branch can lead back to the node it is in, which no path goes through.
-          passed = []
+          passed.clear
           resolved = adjust ? adjust.call(node, value) : node
           loop do
             # Variants of variants are new objects each time, so the count stops them too.
