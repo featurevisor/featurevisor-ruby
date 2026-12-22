@@ -53,6 +53,10 @@ module Featurevisor
       # What a handle describes: its node, in a view resolved, and where its field stands.
       Described = Struct.new(:node, :required, :excluded, :value, :read_only)
       Check = Struct.new(:key, :message, :kind, :steps, :reads, :callable, :path)
+      # The paths of a check in code or an option source: the field it is on and what it reads, and that field as
+      # reads_of writes it, with its steps. heads holds the key each of its paths starts with, or is nil where one
+      # starts otherwise.
+      CheckPaths = Struct.new(:steps, :reads, :target, :heads)
       # Shared by every valid answer, which has no issues to list.
       NO_ISSUES = [].freeze
       NO_DEPENDENTS = [].freeze
@@ -69,7 +73,7 @@ module Featurevisor
       ABSENT = Values::ABSENT
       MISS = Object.new.freeze
       ROOT = Engine.lookup([], []).freeze
-      private_constant :NO_ISSUES, :NO_DEPENDENTS, :NO_MATCH, :NO_READ, :NO_PROGRESS, :MISS, :ROOT, :MAX_STARTING_ROUNDS, :MAX_FIELD_HANDLES, :MAX_DEPENDENT_LISTS, :View, :Shared, :Located, :Described, :Whole, :Judged
+      private_constant :NO_ISSUES, :NO_DEPENDENTS, :NO_MATCH, :NO_READ, :NO_PROGRESS, :MISS, :ROOT, :MAX_STARTING_ROUNDS, :MAX_FIELD_HANDLES, :MAX_DEPENDENT_LISTS, :CheckPaths, :View, :Shared, :Located, :Described, :Whole, :Judged
 
       # The schema's key, such as "signUp".
       attr_reader :key
@@ -89,6 +93,7 @@ module Featurevisor
         @steps = steps
         @path = nil
         @checks = nil
+        @check_paths = nil
         @view = view
         @mutex = Mutex.new
         @handles = {}
@@ -212,7 +217,8 @@ module Featurevisor
         derive(:reads, [], false) do
           own = Views.reads_of(written, store)
           # On the schema's handle, what its checks in code and option sources say they read joins them.
-          extra = check_reads.map(&:first).uniq.reject { |read| own.include?(read) }
+          checked = check_paths.flat_map { |check| check.reads.map { |read| Views.canonical_read(read) } }
+          extra = checked.uniq.reject { |read| own.include?(read) }
           (own + extra).freeze
         end
       end
@@ -232,43 +238,20 @@ module Featurevisor
 
       # The fields, relative to this handle, whose rules read the field at path, so a form validates them
       # again when it changes: where a mutation's or an issue entry's conditions read it, the fields that
-      # mutation changes and the field that entry reports at, matching now or not. A row's path, such as
+      # mutation changes and the field that entry reports at, matching now or not. A field told of what is
+      # inside it, such as a list whose items may not repeat, is one of what is inside. A row's path, such as
       # items.2.room, gives that row's fields, items.2.price, and a key of an open object that key's.
       def dependents(path)
         # No form holds a field so deep, so a path a request makes up costs nothing.
         own = Paths.parse(path)
         return NO_DEPENDENTS if own.length > Paths::MAX_STEPS
 
-        index = derive(:dependents, nil, false) { Views.dependents_of(written, store) }
+        known = derive(:dependents, nil, false) { Views.dependents_of(written, store) }
         general = Store.with_open_keys(own, written, store)
         read = Views.canonical_read(general)
-        found = (index&.[](read) || []).map { |dependent| Views.place_dependent(dependent, read, own) }
-        # What a check in code or an option source reads makes its field one to validate again. A check reads every
-        # row its reads name, so its field stays every row's, and one that reads its own field across rows, such as a
-        # unique email, makes the other rows' fields dependents.
-        reads = check_reads
-        checked = reads.select { |reading, target| reading == read && (target != read || target.include?("[]")) }.map(&:last)
-        # A change inside what a rule reads changes what it reads, so what reads around this field is a dependent
-        # too, the nearest first and never the whole value. Only the prefixes are looked up, not the whole index.
-        around = []
-        (own.length - 1).downto(1) do |length|
-          key = Views.canonical_read(general[0, length])
-          (index&.[](key) || []).each { |dependent| around << Views.place_dependent(dependent, key, own) }
-          reads.each { |reading, target| around << target if reading == key && (target != key || target.include?("[]")) }
-        end
-        # A change here changes everything inside it, so what reads a field inside is a dependent too.
-        canonical = Paths.parse(read)
-        within = lambda do |inner|
-          inner.length > read.length && inner.start_with?(read) && [".", "["].include?(inner[read.length]) &&
-            Paths.starts_with?(Paths.parse(inner), canonical)
-        end
-        inside = []
-        index&.each { |key, dependents| dependents.each { |dependent| inside << Views.place_dependent(dependent, key, own) } if within.call(key) }
-        reads.each { |reading, target| inside << target if within.call(reading) && (target != reading || target.include?("[]")) }
-        # Validating this field covers the dependents at or inside it, so they are left out. A dependent that names
-        # other rows, such as a unique email across rows, stays.
-        outside = ->(dependent) { !Paths.starts_with?(Paths.parse(dependent), own) }
-        list = (found + checked + around.select(&outside) + inside.select(&outside)).uniq
+        found = known ? named(known, known.index, own, general, read) : {}
+        list = found.keys
+        add_checked(list, known, found, own, general, read)
         # The same frozen list while it says the same, so it works as a memoized field's prop.
         @dependents_lists ||= {}
         @dependents_lists.clear if @dependents_lists.size >= MAX_DEPENDENT_LISTS
@@ -853,14 +836,106 @@ module Featurevisor
         end
       end
 
-      # What the checks of the schema's handle read, each beside the field it checks, as canonical paths.
-      def check_reads
+      # The fields one of the two maps names for a change at own, each with its steps: what reads that field,
+      # what reads around it and what reads inside it. read is general, the path as reads_of writes it.
+      def named(known, index, own, general, read)
+        found = {}
+        take = lambda do |key, itself|
+          key_steps = known.steps[key]
+          index[key].each do |dependent|
+            placed = Views.place_dependent(known.steps[dependent], key_steps, own)
+            # The fields at or inside this one are covered by validating it.
+            next if !itself && Paths.starts_with?(placed, own)
+
+            text = Paths.format_steps(placed)
+            found[text] = placed unless text == itself
+          end
+        end
+        take.call(read, Paths.format_steps(own)) if index.key?(read)
+        # A change inside what a rule reads changes what it reads, so what reads around this field is a dependent
+        # too, the nearest first and never the whole value. Only the prefixes are looked up, not the whole index.
+        (own.length - 1).downto(1) do |length|
+          key = Views.canonical_read(general[0, length])
+          take.call(key, nil) if index.key?(key)
+        end
+        # A change here changes everything inside it, so what reads a field inside is a dependent too.
+        canonical = general.map { |step| step.kind == :index ? Paths::ITEMS : step }
+        index.each_key do |key|
+          take.call(key, nil) if Views.inside?(key, read) && Paths.starts_with?(known.steps[key], canonical)
+        end
+        found
+      end
+
+      # Adds to list what a check in code or an option source reads, which makes its field one to validate again,
+      # named as the check names it. One that reads its own field across rows or keys, such as a unique email,
+      # makes the fields of the others dependents. A check can name any one row or key, which a schema's rules
+      # cannot, so its paths are compared by step.
+      def add_checked(list, known, found, own, general, read)
+        checks = check_paths
+        return if checks.empty?
+
+        changed = found.values
+        reached = known ? named(known, known.reaching, own, general, read).values : []
+        # A check also waits while a field it reads, or its own, is malformed, so what changes the rules there
+        # changes its answer.
+        waits_for = lambda do |steps|
+          changed.any? { |field| field.length >= steps.length && meets?(steps, field) } ||
+            reached.any? { |field| meets?(steps, field) }
+        end
+        # Asked for every row or key at once, the field of the others is the field itself.
+        others = own.any? { |step| step.kind == :items || step.kind == :values } ? read : nil
+        seen = list.to_h { |target| [target, true] }
+        heads = heads_of([own, *changed, *reached])
+        checks.each do |check|
+          # Paths that start with other keys never meet, so most checks of a large form are passed over at once.
+          next if heads && check.heads && check.heads.none? { |head| heads.key?(head) }
+
+          target = check.target
+          next if seen.key?(target) || !(target == others || !Paths.starts_with?(check.steps, own))
+          next unless check.reads.any? { |at| meets?(at, own) || waits_for.call(at) } ||
+                      (check.steps.length < own.length && meets?(check.steps, own)) ||
+                      waits_for.call(check.steps)
+
+          seen[target] = true
+          list << target
+        end
+      end
+
+      # The keys paths start with, as a set, or nil where one is empty or starts with anything else.
+      def heads_of(paths)
+        heads = {}
+        paths.each do |steps|
+          head = steps.first
+          return nil unless head && head.kind == :key
+
+          heads[head.key] = true
+        end
+        heads
+      end
+
+      # Whether steps lead to, around or inside what others do, where [] is every index and * every key.
+      # A loop, since each call compares every check.
+      def meets?(steps, others)
+        length = steps.length < others.length ? steps.length : others.length
+        at = 0
+        while at < length
+          return false unless covers?(steps[at], others[at]) || covers?(others[at], steps[at])
+
+          at += 1
+        end
+        true
+      end
+
+      # The paths of the checks of the schema's handle, for its reads and dependents, parsed once. An option
+      # source that only searches reads fields too.
+      def check_paths
         return [] unless @steps.empty?
 
-        checks.flat_map do |check|
-          target = Views.canonical_read(check.steps)
-          check.reads.map { |read| [Views.canonical_read(read), target] }
-        end
+        @check_paths ||= [*@options[:option_sources], *@options[:refine]].map do |owner|
+          steps = Paths.parse(owner.path)
+          reads = (owner.reads || []).map { |read| Paths.parse(read) }
+          CheckPaths.new(steps, reads, Paths.format_steps(steps), heads_of([steps, *reads])&.keys)
+        end.freeze
       end
 
       # The checks in code this handle runs, its sources' lookups first, then its refinements, its own or a field's share.

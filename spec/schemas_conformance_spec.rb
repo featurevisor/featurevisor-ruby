@@ -109,6 +109,33 @@ RSpec.describe "Featurevisor::Schemas on a built datafile" do
     end
   end
 
+  it "tells the same diagnostics as JavaScript does" do
+    section = expected["diagnostics"]
+    expect(section["cases"]).not_to be_empty
+    section["cases"].each do |entry|
+      told = []
+      hear = lambda do |diagnostic|
+        told << canonical(diagnostic.slice(:level, :code, :details)) if diagnostic[:code].to_s.start_with?("schema_")
+      end
+      f = Featurevisor.create_featurevisor(datafile: JSON.generate(section["first"]), context: section["context"].transform_keys(&:to_sym),
+                                           log_level: "debug", on_diagnostic: hear)
+      schemas = Featurevisor::Schemas.create(f)
+      issues = nil
+      validate = lambda do
+        told.clear
+        issues = schemas.validate(entry["schema"], entry["value"]).issues
+        told.sort
+      end
+      recorded = ->(list) { list.map { |each| canonical(each) }.sort }
+      where = entry["schema"]
+      expect(validate.call).to eq(recorded.call(entry["first"])), "#{where} first"
+      expect(issues.map { |issue| portable(issue, message: true) }.sort).to eq(recorded.call(entry["issues"])), "#{where} issues"
+      expect(validate.call).to eq(recorded.call(entry["again"])), "#{where} again"
+      f.set_datafile(JSON.generate(section["second"]))
+      expect(validate.call).to eq(recorded.call(entry["renewed"])), "#{where} renewed"
+    end
+  end
+
   it "names the handle of a field path as JavaScript does" do
     expected["paths"].each do |entry|
       field = schemas_for(datafile).get(entry["schema"]).field(entry["field"])
@@ -216,8 +243,10 @@ RSpec.describe "Featurevisor::Schemas on a built datafile" do
                                               message: check["message"], check: told.call(check["key"], check["answer"]))
       end
       sources = entry["optionSources"].map do |source|
+        # One that says nothing of finding only searches.
+        answers = source.key?("finds") ? { lookup: told.call(source["key"], source["finds"] ? "found" : nil) } : { search: ->(_query, _info) { [] } }
         Featurevisor::Schemas::OptionSource.new(key: source["key"], path: source["path"], reads: source.fetch("reads", []),
-                                                message: source["message"], lookup: told.call(source["key"], source["finds"] ? "found" : nil))
+                                                message: source["message"], **answers)
       end
       handle = Featurevisor::Schemas.create(f).get(entry["schema"], refine: refine, option_sources: sources)
       one = entry.key?("input") ? handle.with_input(entry["input"]) : handle
@@ -226,6 +255,7 @@ RSpec.describe "Featurevisor::Schemas on a built datafile" do
       where = "check #{index} #{entry["schema"]} #{JSON.generate(entry["value"])}"
       expect(result.issues.map { |issue| canonical(issue.as_json) }).to eq(entry["issues"].map { |issue| canonical(issue) }), "#{where} issues"
       expect(asked.map { |each| canonical(each) }.sort).to eq(entry["asked"].map { |each| canonical(each) }.sort), "#{where} asked"
+      expect(handle.reads.sort).to eq(entry["reads"].sort), "#{where} reads"
       entry["dependents"].each { |path, dependents| expect(handle.dependents(path)).to eq(dependents), "#{where} dependents of #{path}" }
     end
   end

@@ -8,9 +8,12 @@ module Featurevisor
       ABSENT = Values::ABSENT
       # The part of a node that a mutation's operation writes: the field it writes into, relative to the
       # mutation's node, the object that field sits in, what the field's node holds where nothing matches, the
-      # path left inside it, the node as the operation writes it, and the schemas its path goes past.
-      Written = Struct.new(:at, :owner, :before, :rest, :part, :past)
+      # path left inside it, the node as the operation writes it, whether the field is one branch's of the
+      # object's oneOf, so choosing another takes it away, and the schemas its path goes past.
+      Written = Struct.new(:at, :owner, :before, :rest, :part, :in_branch, :past)
       Write = Struct.new(:mutation, :operation, :written)
+      # The operations that write one item into a list, where the others write what their path names.
+      ADDS_ITEM = %w[append prepend appendUnique].freeze
       # The keywords that list an object's fields, so a change to one changes those fields rather than the object.
       LISTS_FIELDS = %w[required dependentRequired].freeze
 
@@ -418,6 +421,8 @@ module Featurevisor
         owner = nil
         before = node
         index = 0
+        entered = false
+        in_branch = false
         past = []
         while index < path.length
           following = path[index + 1]
@@ -435,25 +440,30 @@ module Featurevisor
             owner = at
             at = join_key(at, following)
             before = Engine.child(Engine.child(before, :properties), following.to_sym)
+            in_branch = entered
+            entered = false
             index += 2
           elsif path[index] == "items"
             at = "#{at}[]"
             before = Engine.child(before, :items)
+            in_branch = entered = false
             index += 1
-          elsif path[index] == "oneOf" && following.is_a?(Integer)
-            # A branch's fields sit where the node's do.
+          elsif path[index] == "oneOf" && following.is_a?(Integer) && index + 2 < path.length
+            # A branch's fields sit where the node's do. A whole branch is a change to the list.
             branches = Engine.child(before, :oneOf)
             before = branches.is_a?(Array) ? branches[following] : nil
+            entered = true
             index += 2
           else break
           end
         end
         rest = path[index..]
         part = operation[:value]
+        part = [part] if ADDS_ITEM.include?(operation[:op])
         rest.reverse_each do |key|
           part = key.is_a?(String) ? { key.to_sym => part } : [part]
         end
-        Written.new(at, owner, before, rest, part, past)
+        Written.new(at, owner, before, rest, part, in_branch, past)
       end
 
       # Every operation of a node's mutations, with its mutation and what it writes.
@@ -474,221 +484,6 @@ module Featurevisor
       # The object around the field an operation writes into, whose fields a lookup there reads.
       def owner_of(at, written, owner)
         written.owner.nil? ? owner : join_read(at, written.owner)
-      end
-
-      # The names a value lists, a string, strings, or the lists of a map, for a change to what is required.
-      def names_in(value, into)
-        case value
-        when String then into << value unless into.include?(value)
-        when Array then value.each { |item| names_in(item, into) }
-        when Hash then value.each_value { |item| names_in(item, into) }
-        end
-      end
-
-      # The fields, relative to a node, that one of its mutation's operations changes: the field it writes
-      # into, or for a change to what that object requires, every field it names. One that sets or removes a
-      # whole list changes every field the list can hold too, whether the node, another mutation or a schema
-      # it reaches into put it there. A change to messages changes no rule.
-      def changed_fields(operation, written, listed, resolver)
-        keyword = written.rest.first
-        if LISTS_FIELDS.include?(keyword)
-          names = []
-          names_in(operation[:value], names)
-          if %w[set remove].include?(operation[:op])
-            names_in(Engine.child(written.before, keyword.to_sym), names)
-            listed.call(written.at, keyword).each { |other| names_in(other, names) }
-            # A change to one use of a schema comes after the schema's own, so it undoes those too.
-            written.past.each do |passed|
-              writes_of(passed[:node], resolver).each do |write|
-                names_in(write.operation[:value], names) if join_read(passed[:at], write.written.at) == written.at && write.written.rest.first == keyword
-              end
-            end
-          end
-          return names.map { |name| join_key(written.at, name) }
-        end
-        written.at.empty? ? [] : [written.at]
-      end
-
-      # Which fields, relative to a node, to validate again when another changes: for each field the
-      # conditions of a mutation or an issue entry read, at any depth and through references, the fields that
-      # mutation changes and the field that entry reports at, whether its conditions match now or not, as
-      # reads_of writes paths. An entry's params read too, since its message words what they read. An entry
-      # also waits while a field it reads is malformed, so what can change that field's rules changes the
-      # entry's answer, and any rule reads an excluded field as absent.
-      def dependents_of(node, resolver)
-        index = {}
-        entries = []
-        # The fields whose exclusion a field decides, by that field.
-        hides = []
-        # The places whose required a mutation writes, and those it writes whole, which can change what an
-        # object always requires.
-        rewritten = {}
-        # Each list of targets is a hash, an ordered set, since a large group reads each of its fields from every other.
-        add = lambda do |read, target|
-          next if target.empty? || target == read
-
-          (index[read] ||= {})[target] = true
-        end
-        visit = lambda do |current, at, seen, owner|
-          next unless current.is_a?(Hash)
-
-          if owner
-            Keywords.read_keywords(current).each { |keyword| Keywords.inputs_of_source(current[keyword]) { |path| add.call(join_dots(owner, path), at) } }
-          end
-          writes = writes_of(current, resolver)
-          listed = lambda do |field, keyword|
-            writes.select { |write| write.written.at == field && write.written.rest.first == keyword }.map { |write| write.operation[:value] }
-          end
-          writes.each do |write|
-            fields = changed_fields(write.operation, write.written, listed, resolver)
-            # A field written whole is excluded, or not, as what is written says.
-            excludes = write.written.rest.empty? || (write.written.part.is_a?(Hash) && write.written.part.key?(:excluded))
-            rewritten[join_read(at, write.written.at)] = true if write.written.rest.empty? || write.written.rest.first == "required"
-            Engine.inputs_of(write.mutation[:conditions]) do |path|
-              fields.each do |field|
-                add.call(join_dots(at, path), join_read(at, field))
-                hides << [join_dots(at, path), join_read(at, field)] if excludes
-              end
-            end
-            # What it writes reads once the mutation matches, as what the node holds does.
-            visit.call(write.written.part, join_read(at, write.written.at), seen, owner_of(at, write.written, owner))
-          end
-          if current[:issues].is_a?(Array)
-            current[:issues].each do |entry|
-              next unless entry.is_a?(Hash)
-
-              target = entry[:path].is_a?(String) ? join_dots(at, entry[:path]) : at
-              reads = []
-              Engine.inputs_of(entry[:conditions]) { |path| reads << join_dots(at, path) }
-              entry[:params].each_value { |param| Keywords.inputs_of_source(param) { |path| reads << join_dots(at, path) } } if entry[:params].is_a?(Hash)
-              entries << [reads, target]
-            end
-          end
-          # Choosing another variant takes away the fields of the one before.
-          variants = Variants.variants_of(current, resolver)
-          if variants
-            by = join_key(at, variants.key)
-            variants.branches.each do |branch|
-              branch.node[:properties].each_key do |name|
-                add.call(by, join_key(at, name))
-                hides << [by, join_key(at, name)] if name.to_s != variants.key
-              end
-            end
-          end
-          if current[:dependentRequired].is_a?(Hash)
-            current[:dependentRequired].each do |trigger, brings|
-              names = []
-              names_in(brings, names)
-              names.each { |name| add.call(join_key(at, trigger), join_key(at, name)) }
-            end
-          end
-          key = current[:schema]
-          visit.call(Engine.reference_of(current, resolver), at, seen + [key], owner) if key.is_a?(String) && !seen.include?(key)
-          map_children(current) do |child, name, many|
-            visit.call(child, name ? join_key(at, name) : many == "[]" ? "#{at}[]" : many ? join_read(at, many) : at, seen, name || many == "*" ? at : owner)
-            child
-          end
-        end
-        visit.call(node, "", [], nil)
-        # An optional object left with no values once read is not there, so each field inside one decides whether
-        # its own fields are asked for, at every depth.
-        holds = lambda do |field|
-          target = field.is_a?(Hash) && field[:schema].is_a?(String) ? Engine.reference_of(field, resolver) : field
-          target.is_a?(Hash) && (target[:type] == "object" || target[:properties].is_a?(Hash) || target[:oneOf].is_a?(Array))
-        end
-        child_path = ->(at, name, many) { name ? join_key(at, name) : many == "[]" ? "#{at}[]" : many ? join_read(at, many) : at }
-        own_fields = lambda do |current, seen, found = {}|
-          next found unless current.is_a?(Hash)
-
-          key = current[:schema]
-          next(seen.include?(key) ? found : own_fields.call(Engine.reference_of(current, resolver), seen + [key], found)) if key.is_a?(String)
-
-          current[:properties].each_key { |name| found[name.to_s] = true } if current[:properties].is_a?(Hash)
-          # An open object can require a key it does not list.
-          current[:required].each { |name| found[name] = true if name.is_a?(String) } if current[:required].is_a?(Array)
-          current[:oneOf].each { |branch| own_fields.call(branch, seen, found) } if current[:oneOf].is_a?(Array)
-          found
-        end
-        inside = lambda do |current, at, seen, found|
-          next unless current.is_a?(Hash)
-
-          key = current[:schema]
-          if key.is_a?(String)
-            inside.call(Engine.reference_of(current, resolver), at, seen + [key], found) unless seen.include?(key)
-            next
-          end
-          map_children(current) do |child, name, many|
-            path = child_path.call(at, name, many)
-            found[path] = true if name || many
-            inside.call(child, path, seen, found)
-            child
-          end
-        end
-        optionals = lambda do |current, at, seen|
-          next unless current.is_a?(Hash)
-
-          key = current[:schema]
-          if key.is_a?(String)
-            optionals.call(Engine.reference_of(current, resolver), at, seen + [key]) unless seen.include?(key)
-            next
-          end
-          map_children(current) do |child, name, many|
-            path = child_path.call(at, name, many)
-            # An object the parent always requires is there whatever its fields hold, so they decide nothing about
-            # it, unless a mutation can change what the parent requires.
-            always = current[:required].is_a?(Array) && current[:required].include?(name.to_s) && !rewritten.key?(at) &&
-                     !Derived.takes_null?(child, resolver)
-            if name && !always && holds.call(child)
-              fields = own_fields.call(child, seen).keys.map { |field| join_key(path, field) }
-              found = {}
-              inside.call(child, path, seen, found)
-              found.each_key { |read| fields.each { |field| add.call(read, field) } }
-            end
-            optionals.call(child, path, seen)
-            child
-          end
-        end
-        optionals.call(node, "", [])
-        # Entries judge no shape themselves, so one pass over what the rest can change is enough.
-        shaped = index.map { |changed, fields| [changed, fields.keys] }
-        entries.each do |reads, target|
-          reads.each { |read| add.call(read, target) }
-          shaped.each { |changed, fields| add.call(changed, target) if fields.any? { |field| reads.include?(field) } }
-        end
-        # Rules read an excluded field as absent, so what decides that decides what they answer too, through
-        # as many fields as exclude one another in turn.
-        size = -> { index.each_value.sum(&:length) }
-        before = -1
-        until hides.empty? || before == size.call
-          before = size.call
-          hides.each do |by, field|
-            index.to_a.each do |read, fields|
-              next unless read == field || read.start_with?("#{field}.") || read.start_with?("#{field}[]")
-
-              fields.keys.each { |target| add.call(by, target) }
-            end
-          end
-        end
-        index.transform_values!(&:keys)
-      end
-
-      # A path as reads_of writes it, with [] for every index.
-      def canonical_read(steps)
-        Paths.format_steps(steps.map { |step| step.kind == :index ? Paths::ITEMS : step })
-      end
-
-      # A dependent's path for a form library, by the row and the key of the field that changed where the two
-      # share a list or an open object, so a row's dependents are that row's: items[].price for items.2.room is
-      # items.2.price, and labels.*.note for labels.nl.text is labels.nl.note. What they do not share keeps []
-      # and *. read is what the change was found by, as reads_of writes it.
-      def place_dependent(dependent, read, changed)
-        read_steps = Paths.parse(read)
-        shared = true
-        placed = Paths.parse(dependent).each_with_index.map do |step, at|
-          shared &&= at < changed.length && step == read_steps[at]
-          shared ? changed[at] : step
-        end
-        Paths.format_steps(placed)
       end
 
       # Whether a value is one of a field's choices now, or the field has none. A list of choices is, while one of
