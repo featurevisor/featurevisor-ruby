@@ -786,6 +786,8 @@ Validation reports every issue it finds, so a form can mark every field at once.
 | `refineError`                          | A check in code raises, a limit has no value, or the schema itself cannot be applied | `refine`, for a check in code                                                                                    |
 | `schemaNotFound`                       | The datafile has no such schema or field                                             | `schema`, and `field`                                                                                            |
 
+A list's item without a title of its own takes the nearest list's in its issue's `params[:title]` and default message, and a row's own fields keep their own, or none.
+
 Params keys are JavaScript's, since issues write the same JSON, and they are symbols in Ruby, such as `params[:minLength]`. An issue's `params` hold copies of the schema's own choices and constant, so changing them changes nothing in its rules.
 
 A `required` issue's path is the missing key's, and an `additionalProperties` issue's is the extra key's, so a form shows both beside the field they are about. Where several keys bring a `required` one, the first by name, in order of code points, is named.
@@ -892,7 +894,7 @@ sign_up.field('displayName').constraints.attributes
 - `min_length` and `max_length`, from the same rules on a string
 - `min` and `max`, from a number's limits, so an `integer` with `exclusiveMinimum: 0` has `min` of 1
 - `step`, for an `integer`: its `multipleOf`, or 1. A `number` has none, and a number input without one takes whole steps, so write `step="any"` before the attributes
-- `multiple`, for an array, such as a multiple select
+- `multiple`, for an array, such as a multiple select, with its `min_items` and `max_items` where it has them, so a form can stop adding rows at the limit and count them
 
 An input left empty fails only some fields. A nullable field reads it as `nil`, an unchecked box as `false` and an array with nothing chosen as `[]`, so those leave `required` out. `pattern` is left out too, since browsers compile patterns their own way, and validation still checks it.
 
@@ -962,6 +964,7 @@ sign_up.starting_values({ 'id' => 7, 'displayName' => 'Ada', 'accountType' => ni
 - A field saved as `nil` starts empty, never from its default, so nobody's cleared answer comes back. A record saved as `nil` is no record, and starts from the defaults.
 - A default follows the [mutations](https://featurevisor.com/docs/schemas/mutations/) that match, in the context and for the values the form starts with. Pass `context:` for another context.
 - `sign_up.field('invites[]').starting_values` is what a new row of a list starts with.
+- An object the object around it does not require, and nothing was saved for, is left out even where defaults inside it would fill it, so an optional group starts only from a saved record. The object's own handle starts with its defaults.
 
 It checks nothing and changes nothing you give it, though the values you saved come back as they are. What it returns for defaults has string keys and shares nothing with the datafile. Before the datafile has arrived it gives `{}`.
 
@@ -979,7 +982,9 @@ sign_up.field('taxId').constraints.required                    # false
 sign_up.with_input(values).field('taxId').constraints.required # true
 ```
 
-Every member follows the input, at every depth: `constraints`, `options`, `render_as`, `annotations`, `fields` and `field`. Make one where you render rather than keeping one. A view follows the instance's context too, so after `f.set_context({ plan: 'paid' })` its `constraints` give the display name a `max_length` of 80, from the `longerNames` mutation. `reads` lists the fields that the conditions of a handle's mutations and issues read, so a form can render again only when one of them changes. For `signUp`, that is `['accountType', 'country', 'confirmEmail', 'email', 'displayName', 'invites[].admin']`.
+Every member follows the input, at every depth: `constraints`, `options`, `render_as`, `annotations`, `fields` and `field`. `with_input` on a field's handle from a view keeps the view's whole input and puts the new value at that field, so the mutations of the objects around it still read the rest. A field's handle from a view validates its value in that place, with the `issues` entries of the objects above it that are about the field or lie inside it, judged on the whole input and reported at a path that starts at the field. Outside a view a field has no input to judge those entries on.
+
+A handle outside a view describes the schema with the mutations whose conditions read no input, answered with the instance's context, so a rollout's or a country's rules show without an input. A mutation whose conditions read the input applies only in a view. Make one where you render rather than keeping one. A view follows the instance's context too, so after `f.set_context({ plan: 'paid' })` its `constraints` give the display name a `max_length` of 80, from the `longerNames` mutation. `reads` lists the fields that the conditions of a handle's mutations and issues read, so a form can render again only when one of them changes. For `signUp`, that is `['accountType', 'country', 'confirmEmail', 'email', 'displayName', 'invites[].admin']`.
 
 ### Leave out what does not apply
 
@@ -1000,7 +1005,7 @@ view.payload
 # { 'email' => 'user-1@example.com', 'displayName' => 'Ada', 'accountType' => 'personal' }
 ```
 
-`payload` also leaves out what is empty and trims what the schema trims, and the fields of a variant the input has not chosen. It validates nothing, so it suits a draft. It is `nil` outside a view, and it is the cached value, so copy it before changing it.
+`payload` also leaves out what is empty and trims what the schema trims, and the fields of a variant the input has not chosen. An optional object that holds no value once read is not there, so a group nobody filled in asks for none of its fields, and a value that is `false` or `0` is a value. A list's rows and an open object's values are never absent. It validates nothing, so it suits a draft. It is `nil` outside a view, and it is the cached value, so copy it before changing it.
 
 To send or store a value, use what `validate` or `parse` returns, which leaves out the same and passed every rule, as [Send what was checked](https://featurevisor.com/docs/schemas/#send-what-was-checked) explains. Nothing checks an excluded field, and a request can hold anything in one, so never store the body itself.
 
@@ -1018,7 +1023,7 @@ progress.required # ['email', 'confirmEmail', 'displayName', 'country', 'account
 progress.missing  # ['email', 'confirmEmail', 'country', 'taxId']
 ```
 
-Within an object, the fields come in the order `required` lists them, then those `dependentRequired` brings, then what the fields hold, by field name in order of code points, and rows by index.
+`progress` counts the fields that take a value, never an object: a required object's own required fields count instead, whether it holds a value yet or not. A field is missing when it has no value, when it is a list with nothing in it, or when its value is no longer one of its choices. Within an object, the fields come in the order `required` lists them, then those `dependentRequired` brings, then what the fields hold, by field name in order of code points, and rows by index.
 
 ### Validate again at the right time
 
@@ -1030,7 +1035,7 @@ sign_up.dependents('email')          # ['confirmEmail', 'displayName']
 sign_up.dependents('invites.2.admin') # ['invites.2.name']
 ```
 
-The rules can change while a form is open too. `version` changes when the same value could validate otherwise: with a datafile that changes the schema, and with the context or the sticky values its rules read, such as a limit your application fetched late. Validate again when it does:
+The rules can change while a form is open too. `version` changes when the same value could validate otherwise: with a datafile that changes the schema, and with what its rules read from the context or the sticky values, such as a limit your application fetched late. It is the schema's hash and a digest of what those reads answer, so a context change that changes none of them, such as a locale nothing reads, keeps it, and it holds no attribute's value in clear. Validate again when it does:
 
 ```ruby
 order = s.get('order')
@@ -1064,6 +1069,8 @@ leaderboard_sign_up = s.get('signUp', messages: {
   }
 })
 ```
+
+A key an open object requires, which `properties` does not list, is worded by its own key in `messages`, and its value's rules by `'*'`, alike when the whole value is validated and when a field's handle validates the key, and a form's messages win over the schema's.
 
 A key that holds a map is a field's path, as `field` reads one, so `'address.city' => { required: 'Which city?' }` words the same field as `address: { city: { required: 'Which city?' } }`, and an item is `[]` at any index. A key that holds a message is an issue code.
 
@@ -1112,6 +1119,10 @@ result = sign_up.validate(value)
 - `input` is the whole value on the schema's handle, and the field's own value on a field's handle, such as `sign_up.field('displayName')`. A field's handle from [`with_input`](#follow-the-values-typed-so-far) is the exception: its checks get the whole input, with the field's value in its place.
 - It runs after the schema's rules, and only when nothing at or inside its path has an issue already, so a name that is too short never reaches your database.
 - Without a `path`, the check gets the whole value, and runs only when the value has no issue at all. `reads` names other fields whose issues hold it back too, such as `items` for a check of an order's total.
+- A check passes with `true` and fails with `false` or a hash with `params`, which join its issue's and fill its message, never over `refine` or `title`: `{ params: { suggestion: 'ada2' } }` fills `{suggestion}`.
+- The checks that reach one place run in order, an option source's lookups first and then the refinements, and stop at the first that fails, so a typo one finds is never sent to the service the next asks.
+- A field only a mutation adds has its title in a check's issue too.
+- On the schema's handle, what its checks and option sources name in `reads` joins `reads`, and each such read lists the check's field among its `dependents`.
 - Its issue has `code` `refine` and `params[:refine]` `'nameAvailable'`, with the field's title. A check that raises gives `refineError`, and validation fails closed, with a [`schema_check_error`](#schema-diagnostics) diagnostic that carries the error.
 - Checks run in order, synchronously, since Rails, Sinatra and Hanami all validate on the request thread. There is no waiting handle, so no check can leave a call unanswered.
 
@@ -1158,19 +1169,21 @@ result = sign_up.validate(value)
 
 A raw body is decoded as a browser's `URLSearchParams` does: a plus is a space, a bad escape stays as written, bytes that are not UTF-8 read as U+FFFD, and an empty pair names no field.
 
-| Form data                                      | Value                                    |
-| ---------------------------------------------- | ---------------------------------------- |
-| Names such as `address.city` or `items.0.name` | Nested hashes and arrays                 |
-| A name given several times, or `tags[]`        | An array, for an array field             |
-| An empty string                                | Missing, or `nil` for a nullable field   |
-| An `integer` or `number` field                 | The number its text spells, or the text  |
-| A number too large to hold, such as an ID      | The text, which the field's type refuses |
-| `on` or `true` in a `boolean` field            | `true`                                   |
-| `false`, or a box left unchecked               | `false`, as a checkbox sends nothing     |
-| A name the schema does not describe            | Left out, such as a submit button's      |
-| A required list with nothing chosen            | `[]`, as a multiple select sends nothing |
-| A row of objects with every input empty        | `{}`, so later rows keep their indices   |
-| An index not below the number of entries       | Left out                                 |
+| Form data                                                    | Value                                     |
+| ------------------------------------------------------------ | ----------------------------------------- |
+| Names such as `address.city` or `items.0.name`               | Nested hashes and arrays                  |
+| A name given several times, or `tags[]`                      | An array, for an array field              |
+| An empty string                                              | Missing, or `nil` for a nullable field    |
+| An `integer` field                                           | The integer its digits spell, or the text |
+| A `number` field                                             | The decimal its text spells, or the text  |
+| A number too large to hold, such as an ID                    | The text, which the field's type refuses  |
+| An empty item named by its index                             | An empty string, keeping its place        |
+| `on` or `true` in a `boolean` field                          | `true`                                    |
+| `false`, or a box left unchecked                             | `false`, as a checkbox sends nothing      |
+| A name the schema does not describe                          | Left out, such as a submit button's       |
+| A required list with nothing chosen                          | `[]`, as a multiple select sends nothing  |
+| A row of objects with every input empty                      | `{}`, so later rows keep their indices    |
+| A name with a `__proto__`, `prototype` or `constructor` step | Left out                                  |
 
 ```ruby
 sign_up.from_form_data(
@@ -1182,7 +1195,11 @@ sign_up.from_form_data(
 # }
 ```
 
-Unchecked boxes and empty required lists read this way at every depth, even inside an object no input names. An optional object no input names is filled in only when that is all it requires, so an optional address that needs a city stays absent rather than failing. Text a field cannot take, such as `yes` for a boolean, stays text, and validation reports its `type`. An index must be below the number of entries the form data holds. A form of three entries that names `invites.5000.email` reads no such row, so one field cannot build a list of thousands.
+Unchecked boxes and empty required lists read this way at every depth, even inside an object no input names. An optional object no input names is filled in only when that is all it requires, so an optional address that needs a city stays absent rather than failing. Text a field cannot take, such as `yes` for a boolean, stays text, and validation reports its `type`. A list's rows come in index order and are numbered from 0, so a form that removed a row reads the rest in order, and a far index is one row, since every row posted stays and rows are never more than the names posted. Rows that `[]` or a name given again add come after them, in the order posted.
+
+An `integer` reads a sign and digits with white space around them aside, so `55.000` or `1e3` stay text its type refuses. A `number` reads a decimal, with a point and an exponent as number inputs post them. A key that holds a dot is quoted in brackets, `labels["member.joined"]`, as `field` takes it.
+
+Where the schema has mutations, `from_form_data` reads again under a view of what it read, until two readings agree and at most ten times, so the fields a mutation brings, such as a variant it appends, are read. Pass `context:` for the conditions that read it, as `sign_up.from_form_data(body, context: { accountType: 'business' })`.
 
 Rack and Rails parse names with brackets, such as `items[][name]`, into nested hashes before your code sees them. That is no input for `from_form_data`, which reads the names as posted. Read the posted body, as `request.raw_post` above, or pass a controller's `params` straight to `validate` when its keys are already the schema's.
 
@@ -1230,21 +1247,25 @@ Schema patterns are JavaScript regular expressions with the `u` flag, and they m
 
 A schema that cannot be applied fails the values it covers rather than letting them through, with the issue [Read the issues](#read-the-issues) lists for it, and says why in a diagnostic.
 
+A mutation's operations apply in order, and each must reach what it changes: every part of its path is there once the operations before it have applied, but for a `set` that adds a key to an object or an item at a list's end, and a path past a reference must reach into that use of the schema. An operation that reaches nothing, such as a `set` under a field that is not there, an `append` to a list that is not there or a `remove` past a list's end, cannot be applied, and the value fails closed at the node with `refineError` and one `schema_mutation_error`, where a view keeps the node as it is. Lint refuses such a mutation, so only a datafile lint never checked holds one.
+
+A node whose mutations' or issue entries' conditions hold a construct the SDK does not read, such as an operator or a key from a newer release, fails closed too, with `refineError` and `schema_keyword_unsupported`, since such conditions would not match and a rule that tightens what the node accepts would let through what it refuses. The SDK's module API answers which construct, through `find_unsupported_condition(conditions, readers)`.
+
 #### Schema diagnostics
 
 A schemas instance reports through the same [diagnostics](#diagnostics), so a schema that fails values closed shows up where flags' errors do:
 
-| Code                         | Reported when                                                                                                                                                           |
-| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `schema_not_found`           | A key the datafile does not have is validated, at `warn`                                                                                                                |
-| `schema_pattern_unsupported` | A pattern does not compile                                                                                                                                              |
-| `schema_mutation_error`      | A mutation cannot be applied, with the error in `original_error`                                                                                                        |
-| `schema_reference_depth`     | A value nests a schema's references to itself more than 128 deep                                                                                                        |
-| `schema_check_error`         | A [check in code](#check-in-code) or a lookup fails, with its error                                                                                                     |
-| `schema_read_missing`        | A [limit read from elsewhere](https://featurevisor.com/docs/schemas/mutations/#read-limits-from-elsewhere) has no value, and no `ifMissing`                             |
-| `schema_read_invalid`        | A limit reads a value it cannot use, such as text for a `maximum`                                                                                                       |
-| `schema_keyword_unsupported` | The schema has a rule or a `format` this release of the package does not know, which a newer package wrote. Upgrade the gem, or keep it out of what the target delivers |
-| `schema_read_skipped`        | `ifMissing: skip` let a value pass without its limit, at `debug`                                                                                                        |
+| Code                         | Reported when                                                                                                                                                                                                                                                                                                                              |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `schema_not_found`           | A key the datafile does not have is validated, at `warn`                                                                                                                                                                                                                                                                                   |
+| `schema_pattern_unsupported` | A pattern does not compile                                                                                                                                                                                                                                                                                                                 |
+| `schema_mutation_error`      | A mutation cannot be applied, because an operation is refused or its path reaches nothing, with the error in `original_error`                                                                                                                                                                                                              |
+| `schema_reference_depth`     | A value nests a schema's references to itself more than 128 deep                                                                                                                                                                                                                                                                           |
+| `schema_check_error`         | A [check in code](#check-in-code) or a lookup fails, with its error                                                                                                                                                                                                                                                                        |
+| `schema_read_missing`        | A [limit read from elsewhere](https://featurevisor.com/docs/schemas/mutations/#read-limits-from-elsewhere) has no value, and no `ifMissing`                                                                                                                                                                                                |
+| `schema_read_invalid`        | A limit reads a value it cannot use, such as text for a `maximum`                                                                                                                                                                                                                                                                          |
+| `schema_keyword_unsupported` | The schema has a rule or a `format` this release of the package does not know, which a newer package wrote, or conditions with a construct the SDK does not read, such as an operator from a newer release, under `keyword: 'conditions'` with the `construct` in its details. Upgrade the gem, or keep it out of what the target delivers |
+| `schema_read_skipped`        | `ifMissing: skip` let a value pass without its limit, at `debug`                                                                                                                                                                                                                                                                           |
 
 Each but the last fails the value closed, with the issue [Read the issues](#read-the-issues) lists for it. They are reported once until the next datafile, for each schema and what went wrong in it. `schema_read_skipped` is reported every time, so telemetry can count what passed without its limit. The `schema_check_error` `details` hold `schemaKey`, `check`, the check's key, and `path`, the check's path as written or an empty string. The `schema_reference_depth` message reads `Schema "tree" fails the value closed, since its references nest more than 128 deep in the value, or come back to it at the same value.`
 
@@ -1358,7 +1379,7 @@ See [Testing](https://featurevisor.com/docs/testing/) for authoring specs and [C
 Useful test options:
 
 - `--key-pattern=<pattern>` and `--assertion-pattern=<pattern>` filter tests.
-- `--entity-type=scenario` selects scenarios, and `--entity-type=schema` schema specs, which validate their values with the `featurevisor-schemas` gem as the JavaScript CLI does. Without that gem, each schema spec case fails asking for it. `--set=<set>` selects one project set. Omitting `--set` runs all sets.
+- `--entity-type=scenario` selects scenarios, and `--entity-type=schema` schema specs, which validate their values with the `featurevisor-schemas` gem as the JavaScript CLI does. Without that gem, each schema spec case fails asking for it. A schema spec's `expectedConstraints` may name `minItems` and `maxItems` of a list field, and `expectedExcluded` lists the paths of the fields the view of the spec's value leaves out, in any order, with `[]` expecting none. `--set=<set>` selects one project set. Omitting `--set` runs all sets.
 - `--case=<id>` reruns one expanded case. Copy the opaque ID or rerun command from a failure report.
 - `--json --pretty` produces an indented JSON report.
 - `--coverage` reports observed rule and override selections. `--uncovered` lists features and global variables without associated specs.
