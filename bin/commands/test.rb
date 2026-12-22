@@ -323,7 +323,13 @@ module FeaturevisorCLI
           elsif type == :scenario && assertions.empty?
             assertions = [{ description: "malformed scenario spec", __missing_assertions: true }]
           end
-          if !invalid_discriminator && %i[feature variable scenario schema].include?(type) && !@options.targets.empty?
+          refusal = test.dig(:_test, :refusal)
+          refusal = nil unless refusal.is_a?(Array) && !refusal.empty?
+          if refusal && assertions.empty?
+            # A spec without an expanded assertion fails as one case.
+            assertions = [{ description: "refused test spec" }]
+          end
+          if !refusal && !invalid_discriminator && %i[feature variable scenario schema].include?(type) && !@options.targets.empty?
             assertions = assertions.select { |assertion| assertion[:target].nil? || @options.targets.include?(assertion[:target]) }
             next if assertions.empty?
           end
@@ -339,9 +345,12 @@ module FeaturevisorCLI
 
           assertions.each do |assertion|
             next unless assertion.is_a?(Hash)
-            test_result = execute_assertion(test, type, assertion, datafiles_by_key, segments_by_key, level, set)
+
+            # A spec lint refuses fails every case with one error per refusal, building nothing for it.
+            test_result = refusal ? refused_result(result[:source], refusal) : nil
+            test_result ||= execute_assertion(test, type, assertion, datafiles_by_key, segments_by_key, level, set)
             test_result ||= { has_error: true, errors: "      ✘ test assertion could not be evaluated\n", duration: 0 }
-            errors = error_objects(test_result[:errors], type: type, assertion: assertion)
+            errors = error_objects(test_result[:errors], type: refusal ? nil : type, assertion: assertion)
             case_result = {
               id: assertion.dig(:_case, :id),
               description: assertion[:description],
@@ -362,6 +371,17 @@ module FeaturevisorCLI
 
         finalize_report!(report)
         report
+      end
+
+      # The result of a case of a spec lint refuses: an error for each thing lint said, worded with the spec's
+      # source and the path in the spec, which is left out when it is empty.
+      def refused_result(source, refusal)
+        errors = refusal.map do |entry|
+          path = entry[:path].is_a?(Array) ? entry[:path] : []
+          where = path.empty? ? source.to_s : "#{source}, #{path.join(".")}"
+          { type: "spec", message: "#{where}: #{entry[:message]}", path: path, details: { code: "invalid_test_spec" } }
+        end
+        { has_error: true, errors: errors, duration: 0 }
       end
 
       def execute_assertion(test, type, assertion, datafiles_by_key, segments_by_key, level, set)

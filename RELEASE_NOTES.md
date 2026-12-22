@@ -39,6 +39,7 @@
 - Checks fail with `false` or a hash with `params` that join the issue's and fill its message, and checks on one place run in order, lookups first, and stop at the first that fails. A check's issue on a field only a mutation adds has that field's title. What checks and option sources name in `reads` joins `reads` and `dependents`.
 - `version` is the schema's hash and a digest of what its rules read in the handle's context, never the context in clear. An `enum` issue of a list of consts names the mutation that changed one of its branches.
 - Schema specs in `featurevisor test` also read `expectedExcluded`, and `expectedConstraints` may name `minItems` and `maxItems`.
+- `featurevisor test` fails every case of a spec lint refuses, listed with `_test.refusal`, with one error per refusal worded with the spec's source and the path in it, builds nothing for it, runs the other specs and fails the run.
 - Schema specs in `featurevisor test` read `stickyFeatures` and `stickyVariables`, and compare `expectedConstraints`.
 
 ## 4.3.0

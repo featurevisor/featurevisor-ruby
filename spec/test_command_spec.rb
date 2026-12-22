@@ -164,6 +164,39 @@ RSpec.describe FeaturevisorCLI::Commands::Test do
     end
   end
 
+  describe "specs lint refuses" do
+    it "fails every case of a refused spec with an error for each refusal, builds nothing for it and runs the rest" do
+      command = described_class.new(options)
+      refusal = [{ path: ["assertions", 0, "description"], message: 'Unknown matrix value "row.plan"' },
+                 { path: [], message: "Nothing to test" }]
+      refused = { segment: "paid", assertions: [{ description: "The ${{ row.plan }} plan", _case: { id: "a" } }, { description: "Another", _case: { id: "b" } }],
+                  _test: { source: "tests/segments/paidMatrix.spec.yml", set: nil, entityType: "segment", refusal: refusal } }
+      empty = { segment: "free", assertions: [], _test: { source: "tests/segments/free.spec.yml", set: nil, entityType: "segment", refusal: refusal } }
+      other = { segment: "ghost", assertions: [{ description: "Runs as usual", context: {}, expectedToMatch: true, _case: { id: "c" } }],
+                _test: { source: "tests/segments/ghost.spec.yml", set: nil, entityType: "segment" } }
+      expect(command).not_to receive(:execute_assertion).with(refused, any_args)
+      expect(command).not_to receive(:create_tester_instance)
+      report = command.send(:run_tests, [refused, empty, other], {}, {}, "error", nil, nil)
+      by_source = report[:results].to_h { |result| [result[:source], result] }
+
+      cases = by_source["tests/segments/paidMatrix.spec.yml"][:cases]
+      expect(cases.map { |entry| entry[:passed] }).to eq([false, false])
+      messages = cases.first[:errors].map { |error| error[:message] }
+      expect(messages).to eq(['tests/segments/paidMatrix.spec.yml, assertions.0.description: Unknown matrix value "row.plan"',
+                              "tests/segments/paidMatrix.spec.yml: Nothing to test"])
+      expect(cases.first[:errors].map { |error| error[:type] }.uniq).to eq(["spec"])
+      expect(cases.first[:errors].first[:details][:code]).to eq("invalid_test_spec")
+      # A spec without an expanded assertion fails as one case.
+      expect(by_source["tests/segments/free.spec.yml"][:cases].length).to eq(1)
+      expect(by_source["tests/segments/free.spec.yml"][:passed]).to be(false)
+      # The other spec runs as usual, and the run fails.
+      ran = by_source["tests/segments/ghost.spec.yml"][:cases].first
+      expect(ran[:passed]).to be(false)
+      expect(ran[:errors].map { |error| error[:details].is_a?(Hash) ? error[:details][:code] : nil }).not_to include("invalid_test_spec")
+      expect(report[:passed]).to be(false)
+    end
+  end
+
   describe "schema assertions" do
     let(:datafile) do
       { schemaVersion: "4", revision: "1", segments: {}, features: {}, variables: { longestName: { type: "integer", defaultValue: 5 } },
