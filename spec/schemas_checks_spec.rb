@@ -3,8 +3,8 @@
 require "json"
 require "featurevisor-schemas"
 
-# What round 1 of the tutorial loop changed in JavaScript, the parts a fixture does not pin.
-RSpec.describe "Featurevisor::Schemas round one" do
+# What the shared fixtures cannot hold of checks in code, versions and what fails closed.
+RSpec.describe "Featurevisor::Schemas checks" do
   def datafile(schemas, segments = {})
     JSON.generate(schemaVersion: "4", revision: "1", segments: segments, features: {}, variables: {}, schemas: schemas)
   end

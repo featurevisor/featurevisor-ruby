@@ -3,8 +3,8 @@
 require "json"
 require "featurevisor-schemas"
 
-# What round 2 of the tutorial loop changed in JavaScript, the parts a fixture does not pin.
-RSpec.describe "Featurevisor::Schemas round two" do
+# What the shared fixtures cannot hold of a handle: when its checks run, dependents, subscribers and paths.
+RSpec.describe "Featurevisor::Schemas handle" do
   def datafile(schemas, segments = {})
     JSON.generate(schemaVersion: "4", revision: "1", segments: segments, features: {}, variables: {}, schemas: schemas)
   end
