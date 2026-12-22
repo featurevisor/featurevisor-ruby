@@ -168,12 +168,21 @@ module Featurevisor
         settled_at(node, entry, index, resolver)
       end
 
+      # The variants no value has chosen, whose additionalProperties says only that nobody can tell an extra key yet,
+      # not that any key is a field.
+      UNCHOSEN = ObjectSpace::WeakMap.new
+
+      def unchosen?(node)
+        UNCHOSEN.key?(node)
+      end
+
       def settled_at(node, entry, index, resolver)
         settled = entry.settled[index]
         return settled if settled
 
         # Two threads may settle one variant, and the first to store it wins, so every caller gets the same object.
         made = settle(node, entry.found, index, resolver)
+        UNCHOSEN[made] = true if index == -1
         entry.settled[index] ||= made
       end
 

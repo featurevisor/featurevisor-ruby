@@ -21,8 +21,13 @@ module Featurevisor
       MAX_REPORTED = 1024
       # The items of an array without items, which are strings, as one object, so its validator is kept.
       STRING_ITEMS = { type: "string" }.freeze
+      # The value of an open object that allows any value, additionalProperties: true, which no rule judges.
+      ANY_VALUE = {}.freeze
 
       attr_reader :f, :api
+      # How many datafiles have been set, which what a handle keeps is labelled by, never the revision alone, since a
+      # datafile set again with the same revision, as tests often do, is another datafile.
+      attr_reader :sets
 
       def initialize(f)
         unless f.respond_to?(:add_module)
@@ -120,7 +125,7 @@ module Featurevisor
       # that changes a schema holds a new node, so it compiles again, a view's nodes compile once since
       # they are the same object for the same mutations, and references resolve when a value is validated.
       def compile(node)
-        return Engine::NOTHING unless node.is_a?(Hash)
+        return Engine::NOTHING unless node.is_a?(Hash) && !node.equal?(ANY_VALUE)
 
         kept(node, :compiled) { Engine.compile_node(node, self) }
       end
@@ -168,9 +173,11 @@ module Featurevisor
         fact(:input, key) { |node| Reading.reads_input?(node, self) }
       end
 
-      # Whether a schema has a mutation anywhere, which a form read from posted names reads again under.
-      def holds_mutations?(key)
-        fact(:mutations, key) { |node| Views.some_node(node, self, ->(each) { Engine.mutations?(each) }) }
+      # Whether a schema has mutations or variants, so its form data is read again under what it read.
+      def reads_form_again?(key)
+        fact(:form_again, key) do |node|
+          Views.some_node(node, self, ->(each) { Engine.mutations?(each) || !Variants.variants_of(each, self).nil? })
+        end
       end
 
       # Whether a schema has mutations whose conditions read the context alone, which a handle outside a view applies.
@@ -224,7 +231,7 @@ module Featurevisor
         return version unless version.is_a?(String) && follows_context?(key)
 
         # Worked out again only once the context, a sticky value or the datafile has changed.
-        stamp = "#{context_version} #{@api[:get_revision].call} #{Values.text_of(context)}"
+        stamp = "#{context_version} #{@sets} #{Values.text_of(context)}"
         kept = @fingerprints[key]
         return kept[2] if kept && kept[0] == version && kept[1] == stamp
 
@@ -317,7 +324,7 @@ module Featurevisor
           @listen_mutex.synchronize do
             if @context_unlisten.nil? && !@closed
               bump = ->(_details) { @mutex.synchronize { @context_changes += 1 } }
-              @context_unlisten = %w[context_set sticky_features_set sticky_variables_set].map { |event| @f.on(event, bump) }
+              @context_unlisten = %w[context_set sticky_features_set sticky_variables_set datafile_set].map { |event| @f.on(event, bump) }
             end
           end
         end
@@ -452,10 +459,17 @@ module Featurevisor
       # Where a field is: its node, the message path and messages around it, its value in a view, whether the
       # object it sits in requires it and the key beside it that brings it along through dependentRequired, the
       # object around it, whether it or one it sits in is excluded, and whether the path names no one value.
-      Location = Struct.new(:node, :mpath, :scopes, :value, :required, :dependent_on, :around, :excluded, :open)
+      Location = Struct.new(:node, :mpath, :scopes, :value, :required, :dependent_on, :around, :excluded, :open, :read_only)
       # How a view walks: its values, from which step they apply, what applies a node's matching mutations,
       # and whether it has no values and only applies the mutations that always do.
       Walk = Struct.new(:value, :start, :adjust, :open)
+
+      # Whether an object allows values for keys it does not list: a schema for them, or any value, unless it is a
+      # variant no value has chosen.
+      def self.open_values?(node)
+        additional = node[:additionalProperties]
+        additional.is_a?(Hash) || (additional == true && !Variants.unchosen?(node))
+      end
 
       # Whether an object lists a field.
       def self.field?(node, key)
@@ -474,6 +488,8 @@ module Featurevisor
         dependent_on = nil
         around = nil
         excluded = false
+        # Whether an object the field sits in is read only, which makes the field read only too.
+        read_only = false
         open = walk.nil? || walk.open
         mpath = (start ? start.mpath : []).dup
         scopes = (start ? start.scopes : []).dup
@@ -521,6 +537,9 @@ module Featurevisor
             resolved = adjust ? adjust.call(target, value) : target
           end
 
+          # An object that is read only makes every field inside it read only, as excluded reaches them.
+          read_only ||= Engine.annotations_of(node, resolver)&.[](:readOnly) == true ||
+                        (resolved[:annotations].is_a?(Hash) && resolved[:annotations][:readOnly] == true)
           case step.kind
           when :key
             fields = Engine.named_fields(resolved[:properties], resolver)
@@ -537,8 +556,9 @@ module Featurevisor
               # field does not apply, and it is judged rather than let through.
               excluded ||= node.is_a?(Hash) && node[:excluded] == true && (!walk || index >= walk.start)
               mpath << step.key
-            elsif resolved[:additionalProperties].is_a?(Hash)
-              node = resolved[:additionalProperties]
+            elsif open_values?(resolved)
+              # An open object that allows any value has a value no rule judges.
+              node = resolved[:additionalProperties].is_a?(Hash) ? resolved[:additionalProperties] : ANY_VALUE
               mpath << "*"
             else
               return nil
@@ -548,9 +568,9 @@ module Featurevisor
               value = Values.child_of(value, step.key)
             end
           when :values
-            return nil unless resolved[:additionalProperties].is_a?(Hash)
+            return nil unless open_values?(resolved)
 
-            node = resolved[:additionalProperties]
+            node = resolved[:additionalProperties].is_a?(Hash) ? resolved[:additionalProperties] : ANY_VALUE
             mpath << "*"
             # * names no one value.
             open = true
@@ -569,7 +589,7 @@ module Featurevisor
           end
           yield index, node if block_given?
         end
-        Location.new(node, mpath, scopes, value, required, dependent_on, around, excluded, open)
+        Location.new(node, mpath, scopes, value, required, dependent_on, around, excluded, open, read_only)
       end
     end
   end

@@ -239,6 +239,62 @@ RSpec.describe "Featurevisor::Schemas on a built datafile" do
     end
   end
 
+  it "reads and describes by the value as JavaScript does" do
+    section = expected["byValue"]
+    f = Featurevisor.create_featurevisor(datafile: JSON.generate(section["datafile"]), log_level: "fatal")
+    schemas = Featurevisor::Schemas.create(f)
+    section["forms"].each_with_index do |entry, index|
+      handle = schemas.get(entry["schema"])
+      handle = handle.with_input(entry["input"]) if entry.key?("input")
+      read = handle.from_form_data(entry["body"])
+      expect(canonical(read)).to eq(canonical(entry["value"])), "by value form #{index} #{entry["body"]}"
+      result = schemas.get(entry["schema"]).validate(read)
+      expect(canonical(JSON.parse(JSON.generate(result.issues)))).to eq(canonical(entry["issues"])), "by value form #{index} issues"
+    end
+    section["fields"].each_with_index do |entry, index|
+      context = (entry["context"] || {}).transform_keys(&:to_sym)
+      instance = Featurevisor::Schemas.create(Featurevisor.create_featurevisor(datafile: JSON.generate(section["datafile"]), context: context, log_level: "fatal"))
+      handle = instance.get(entry["schema"])
+      handle = handle.with_input(entry["input"]) if entry.key?("input")
+      handle = handle.field(entry["field"]) unless entry["field"].empty?
+      where = "by value field #{index} #{entry["schema"]} #{entry["field"].inspect}"
+      found = members_of(handle)
+      expect(found["path"]).to eq(entry["path"]), "#{where} path"
+      expect(found["renderAs"]).to eq(entry["renderAs"]), "#{where} renderAs"
+      expect(canonical(found["constraints"])).to eq(canonical(entry["constraints"])), "#{where} constraints"
+      expect(canonical(found["annotations"])).to eq(canonical(entry["annotations"])), "#{where} annotations"
+      expect(found["reads"]).to eq(entry["reads"]), "#{where} reads"
+      expect(canonical(found["dependents"])).to eq(canonical(entry["dependents"].transform_values(&:sort))), "#{where} dependents"
+      expect(canonical(found["progress"])).to eq(canonical(entry["progress"])), "#{where} progress"
+      next unless entry.key?("value")
+
+      result = handle.validate(entry["value"])
+      expect(canonical(JSON.parse(JSON.generate(result.issues)))).to eq(canonical(entry["issues"])), "#{where} issues"
+    end
+    section["starts"].each_with_index do |entry, index|
+      handle = schemas.get(entry["schema"])
+      expect(canonical(handle.starting_values(entry["saved"]))).to eq(canonical(entry["startingValues"])), "by value start #{index}"
+    end
+  end
+
+  it "makes a version that follows a datafile that keeps its revision" do
+    [expected["keptRevision"]].each_with_index do |entry, case_index|
+      steps = entry["steps"]
+      f = Featurevisor.create_featurevisor(datafile: JSON.generate(steps.first["datafile"]), context: (entry["context"] || {}).transform_keys(&:to_sym), log_level: "fatal")
+      handle = Featurevisor::Schemas.create(f).get(entry["schema"])
+      before = handle.version
+      steps.each_with_index do |step, index|
+        f.set_datafile(JSON.generate(step["datafile"])) unless index.zero?
+        after = handle.version
+        expect(after != before).to eq(step["versionChanged"]), "kept revision #{case_index} step #{index} versionChanged"
+        before = after
+        expect(canonical(members_of(handle)["constraints"])).to eq(canonical(step["constraints"])), "kept revision #{case_index} step #{index} constraints"
+        result = handle.validate(entry["value"])
+        expect(canonical(JSON.parse(JSON.generate(result.issues)))).to eq(canonical(step["issues"])), "kept revision #{case_index} step #{index} issues"
+      end
+    end
+  end
+
   it "describes fields as JavaScript does" do
     schemas = schemas_for(datafile)
     sign_up = schemas.get("signUp")

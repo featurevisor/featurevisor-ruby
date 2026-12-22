@@ -61,9 +61,12 @@ module Featurevisor
         value.nil? || (value.is_a?(String) ? Values.blank_text?(value) : value.is_a?(Float) && value.nan?)
       end
 
-      def initialize(adjust, resolver)
+      # With keep_excluded, excluded fields and those of variants the value is not stay, so what is left out is only
+      # what holds no value, as a saved record is judged.
+      def initialize(adjust, resolver, keep_excluded = false)
         @adjust = adjust
         @resolver = resolver
+        @keep_excluded = keep_excluded
         # A value that nests through references is read once for each schema it meets, however many rounds
         # the nodes around it take.
         @known = nil
@@ -174,7 +177,7 @@ module Featurevisor
           next unless field.is_a?(Hash)
 
           # Whether the value is blank is asked before the field's node is resolved for what it says of blank.
-          absent = field[:excluded] == true || (Reading.blank?(given) && Engine.child(Engine.resolve_node(field, @resolver), :blank) == "absent")
+          absent = (!@keep_excluded && field[:excluded] == true) || (Reading.blank?(given) && Engine.child(Engine.resolve_node(field, @resolver), :blank) == "absent")
           found = absent ? nil : read(field, given, depth)
           # An optional object left with no values, as a form's untouched group is, is not there.
           if !absent && properties.key?(key) && found.is_a?(Hash) && found.empty? && Reading.holds_object?(field, @resolver)
@@ -198,7 +201,7 @@ module Featurevisor
         variant = Variants.variant_for(node, value, @resolver)
         if variant
           # Fields of a variant the value is not are left over from another choice, as an excluded one is.
-          stray = Variants.stray_fields(node, value, @resolver)
+          stray = @keep_excluded ? [] : Variants.stray_fields(node, value, @resolver)
           own = value
           unless stray.empty?
             own = value.dup

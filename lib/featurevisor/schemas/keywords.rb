@@ -74,6 +74,14 @@ module Featurevisor
         nil
       end
 
+      # Whether a source is a lookup keyed by a field of the object around, which has no value yet.
+      def waits_for_key?(source, around)
+        return false unless source[:lookup].is_a?(Hash) && source[:key].is_a?(Hash) && source[:key][:input].is_a?(String)
+
+        key = Engine.read_input(around, source[:key][:input])
+        key.equal?(ABSENT) || key.nil?
+      end
+
       # What a source gives: an input of the object around the field, an entry of a table by a key of any
       # kind, or what the SDK reads. ABSENT without a value.
       def read_source(source, read, around)
@@ -131,6 +139,13 @@ module Featurevisor
         resolved = Resolved.new(rules, nil, [])
         names.each do |keyword|
           source = node[keyword]
+          # A form not filled in yet has no value for a field a lookup is keyed by, which is no fault of the schema's,
+          # so the limit waits for it, as an entry waits, and says nothing. A value ifMissing gives is what the author
+          # said to use without one.
+          if !source[:ifMissing].is_a?(Hash) && waits_for_key?(source, around)
+            rules.delete(keyword)
+            next
+          end
           value = read_source(source, read, around)
           if value.equal?(ABSENT) || value.nil?
             missing = source[:ifMissing]

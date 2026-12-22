@@ -256,6 +256,31 @@ module Featurevisor
         first.eql?(second) || (first.is_a?(Float) && second.is_a?(Float) && first.nan? && second.nan?)
       end
 
+      # Where a value holds more than JSON values, such as a date, a function or NaN, as a path from it, or nil where it
+      # holds JSON values only.
+      def not_json(value, at = "", depth = 0)
+        return at.empty? ? "the params" : at if depth > 64
+
+        case value
+        when nil, true, false, String then nil
+        when Integer then nil
+        when Float then value.finite? ? nil : (at.empty? ? "the params" : at)
+        when Array
+          value.each_with_index do |item, index|
+            found = not_json(item, "#{at}[#{index}]", depth + 1)
+            return found if found
+          end
+          nil
+        when Hash
+          value.each do |key, item|
+            found = not_json(item, at.empty? ? key.to_s : "#{at}.#{key}", depth + 1)
+            return found if found
+          end
+          nil
+        else at.empty? ? "the params" : at
+        end
+      end
+
       # A copy frozen through, that shares nothing with what it copies, for an issue's params to hold the schema's own
       # choices and constant without a change to them reaching the rules.
       def frozen_copy(value)

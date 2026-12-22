@@ -80,6 +80,7 @@ module Featurevisor
             @title = lookup.title
             @own = lookup.own
             @list_title = lookup.list_title
+            @value_key = lookup.value_key
             @level = path.length
             @mlevel = @mpath.length
           end
@@ -114,6 +115,11 @@ module Featurevisor
           @mpath = nil
           @mlevel = mkey.nil? ? @parent.mlevel : @parent.mlevel + 1
           self
+        end
+
+        # For a value of an open object, its key, which every issue about the value carries in its params.
+        def value_key
+          @parent ? (@mkey == "*" ? @key.to_s : nil) : @value_key
         end
 
         # For a list's item without a title of its own, the list's, which its issues carry instead.
@@ -173,8 +179,8 @@ module Featurevisor
 
       module_function
 
-      def lookup(mpath, scopes, title = nil, own = nil, list_title = nil)
-        Messages::Lookup.new(mpath, scopes, title, own, list_title)
+      def lookup(mpath, scopes, title = nil, own = nil, list_title = nil, value_key = nil)
+        Messages::Lookup.new(mpath, scopes, title, own, list_title, value_key)
       end
 
       EMPTY_FIELDS = {}.freeze
@@ -214,6 +220,9 @@ module Featurevisor
         # The field's title, so a message can say {title} is required.
         title = found.title || found.list_title
         params = params.merge(title: title) unless title.nil?
+        # An open object's value's key, so a message can name which, never over a key of the issue's own.
+        value_key = at.value_key
+        params = { key: value_key }.merge(params) if value_key && !params.key?(:key)
         message = Messages.choose(code, params, path, found, run.sources, own)
         # Frozen through, since modules that see the validation share it: its keys are the
         # value's own, frozen as hash keys are, or the schema's, frozen when it compiles.
@@ -975,8 +984,10 @@ module Featurevisor
           holder = current.is_a?(Hash) ? current : {}
           texts = list.map(&:to_s)
           # Which variant it is, is always asked for, and a variant can ask for its own fields.
+          # Which variant it is, is always asked for while there are variants, so only a change to which branches there
+          # are is about it, never one inside a branch.
           if Variants.variants_of(holder, resolver)&.key == key
-            at << "oneOf"
+            return [at.push("oneOf", ANY_BRANCH), false]
           elsif !asks.call(holder) && branch_with(holder, &asks)
             at.push("oneOf", ANY_BRANCH, *texts)
           else

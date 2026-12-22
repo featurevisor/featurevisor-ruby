@@ -37,9 +37,43 @@ module Featurevisor
         !key.empty? && key != "*" && !INDEX.match?(key) && !key.match?(/[.\[\]]/)
       end
 
-      # A number after a dot or in brackets is an index, so items.0 and items[0] are the same. Read once, in time
-      # that grows with the length of the path whatever its characters, and with a limit, it stops as soon as it
-      # has more steps than the limit, so a long name from a request is refused early.
+      # The text of a key quoted in brackets, from the quote at start, and where the bracket after it closes, or nil
+      # where no bracket follows the closing quote. A backslash escapes the next character, and double quotes read
+      # as JSON reads them.
+      def read_quoted(chars, start)
+        quote = chars[start]
+        index = start + 1
+        while index < chars.length
+          char = chars[index]
+          if char == "\\"
+            index += 2
+            next
+          end
+          if char == quote
+            return nil unless chars[index + 1] == "]"
+
+            inside = chars[(start + 1)...index].join
+            key = inside.gsub(/\\(.)/m) { Regexp.last_match(1) }
+            if quote == '"'
+              key = begin
+                JSON.parse("\"#{inside}\"")
+              rescue JSON::ParserError
+                # An escape JSON does not know stands for the character after it.
+                key
+              end
+            end
+            return [key, index + 1]
+          end
+          index += 1
+        end
+        nil
+      end
+
+      # A number after a dot or in brackets is an index, so items.0 and items[0] are the same. A key in quotes in
+      # brackets is that key, whatever it holds, so labels["member.joined"] and labels["2024"] are keys, as
+      # format_steps writes them. Read once, in time that grows with the length of the path whatever its
+      # characters, and with a limit, it stops as soon as it has more steps than the limit, so a long name from a
+      # request is refused early.
       def parse(path, limit = nil)
         chars = path.to_s.chars
         steps = []
@@ -56,6 +90,14 @@ module Featurevisor
           elsif character == "["
             steps << step(key) unless key.empty?
             key = +""
+            quoted = chars[index + 1] == '"' || chars[index + 1] == "'" ? read_quoted(chars, index + 1) : nil
+            if quoted
+              steps << Step.new(:key, -quoted[0], nil)
+              index = quoted[1] + 1
+              return steps if limit && steps.length > limit
+
+              next
+            end
             finish = nil
             if closes
               scan = index + 1
@@ -94,13 +136,46 @@ module Featurevisor
         @parsed[-path.to_s] = steps
       end
 
-      def format_steps(steps)
-        format_path(steps.map(&:part)).gsub(".[]", "[]")
+      # A key in brackets, quoted as JSON quotes text, for a key parse would read otherwise: one with a dot, a
+      # bracket or nothing in it, *, or digits that read as an index.
+      def quoted_key(key)
+        "[#{JSON.generate(key)}]"
       end
 
-      # The keys and indexes of a path joined with dots.
+      # A path with a key after it: by a dot, or quoted in brackets where a path would read the key otherwise.
+      def join_key(at, key)
+        key = key.to_s
+        return at + quoted_key(key) unless reads_as_key?(key)
+
+        at.empty? ? key : "#{at}.#{key}"
+      end
+
+      # A path as a handle writes it, the one writer of paths: keys by dots, each quoted in brackets where a path
+      # would read it otherwise, such as labels["member.joined"], indexes by dots, [] for every item and * for
+      # every value.
+      def format_steps(steps)
+        text = +""
+        steps.each do |step|
+          case step.kind
+          when :key then text = join_key(text, step.key)
+          when :index then text = text.empty? ? step.index.to_s : "#{text}.#{step.index}"
+          when :items then text += "[]"
+          else text = text.empty? ? "*" : "#{text}.*"
+          end
+        end
+        text
+      end
+
+      # A path of keys and indexes as a field name with dots, such as items.0.name, the names forms give their
+      # inputs: indexes by dots, and keys as format_steps writes them, quoted where a path would read them otherwise.
       def format_path(path)
-        path.join(".")
+        return path[0].to_s if path.length == 1 && path[0].is_a?(String) && reads_as_key?(path[0])
+
+        text = +""
+        path.each do |part|
+          text = part.is_a?(Integer) ? (text.empty? ? part.to_s : "#{text}.#{part}") : join_key(text, part)
+        end
+        text
       end
 
       # A field's message path: keys, [] for items and * for an open object's values.
@@ -132,7 +207,7 @@ module Featurevisor
     # How issues are worded: the form's messages, then the schema's, then the application's, then the default.
     module Messages
       Scope = Struct.new(:messages, :base)
-      Lookup = Struct.new(:mpath, :scopes, :title, :own, :list_title)
+      Lookup = Struct.new(:mpath, :scopes, :title, :own, :list_title, :value_key)
       Sources = Struct.new(:form, :app, :info)
       SEPARATOR = "\u001f"
       PLACEHOLDER = /\{\{|\}\}|\{([^{}]*)\}/

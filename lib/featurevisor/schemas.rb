@@ -331,8 +331,9 @@ module Featurevisor
 
       attr_reader :store, :messages, :translate
 
-      def listen(&callback)
-        stop = @store.f.on("datafile_set", ->(_details) { callback.call })
+      def listen(events = ["datafile_set"], &callback)
+        stops = events.map { |event| @store.f.on(event, ->(_details) { callback.call }) }
+        stop = -> { stops.each(&:call) }
         id = Object.new
         @mutex.synchronize { @listeners[id] = stop }
         lambda do
@@ -368,6 +369,12 @@ module Featurevisor
       ranked = issues.each_with_index.map { |issue, index| [issue, index, rank_of.call(issue)] }
       # Arrays compare by their first difference, a place before the places inside it, and then by the order they came in.
       ranked.sort_by { |_issue, index, rank| [rank, index] }.map(&:first)
+    end
+
+    # A path of keys and indexes as a field name with dots, such as items.0.name, with a key a path would read otherwise
+    # quoted in brackets as a JSON string, labels["member.joined"], so field reads it back as the same field.
+    def self.format_path(path)
+      Paths.format_path(path)
     end
 
     # Schemas for the instance create_featurevisor returns. Pass a child's context to validate instead of a child.

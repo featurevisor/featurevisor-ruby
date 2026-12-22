@@ -165,18 +165,39 @@ module Featurevisor
         end
       end
 
-      # Keeps the row of objects an empty input sits in, so a row whose inputs were all empty is still posted.
-      def keep_row(root, steps, node, resolver)
+      # Keeps the row of objects an empty input sits in, so a row whose inputs were all empty is still posted. A row
+      # that can be null is the object of its other branch.
+      def keep_row(root, steps, find, resolver)
         (steps.length - 1).downto(0) do |finish|
           next unless steps[finish].kind == :index
 
           row = steps[0..finish]
-          located = Store.locate(resolver, node, row)
-          if located && Derived.object_node?(Engine.resolve_node(located.node, resolver))
+          located = find.call(row)
+          rules = located && Engine.resolve_node(located.node, resolver)
+          if rules && Derived.object_node?(Derived.non_null_branch(rules, resolver))
             set_at(root, row, {}, true)
             return
           end
         end
+      end
+
+      # The rules a node has for a value: with the mutations that match it applied, through references, the
+      # variant the value chooses and a nullable one's other branch, as validating walks them.
+      def rules_for(node, value, resolver, adjust)
+        current = adjust.call(node, value)
+        (Engine::MAX_REFERENCE_DEPTH + 1).times do
+          return nil unless current.is_a?(Hash)
+
+          following = if current[:schema].is_a?(String)
+                        Engine.reference_of(current, resolver)
+                      else
+                        Variants.variant_for(current, value, resolver) || Derived.nullable_of(current, resolver, value)
+                      end
+          return current unless following
+
+          current = adjust.call(following, value)
+        end
+        nil
       end
 
       def above?(above, self_node)
@@ -190,14 +211,13 @@ module Featurevisor
       # that references itself. An optional one is filled only when that is all it requires, so one that needs
       # a text field stays absent. above names those objects: a schema by its hash, which a view's copies
       # keep, and any other object by itself.
-      def settle(node, value, resolver, above = [], absent = false, depth = 0)
+      def settle(node, value, resolver, adjust, above = [], absent = false, depth = 0)
         return value if depth > MAX_DEPTH
 
-        resolved = Engine.resolve_node(node, resolver, value)
-        rules = resolved && Derived.non_null_branch(resolved, resolver, value)
+        rules = rules_for(node, value, resolver, adjust)
         if value.is_a?(Array)
           items = rules && rules[:type] == "array" ? rules[:items] : nil
-          return value.map { |row| settle(items, row, resolver, above, false, depth + 1) }
+          return value.map { |row| settle(items, row, resolver, adjust, above, false, depth + 1) }
         end
         self_node = rules && (rules[:hash] || rules)
         return value if !value.is_a?(Hash) || !rules || (absent && above?(above, self_node))
@@ -207,42 +227,96 @@ module Featurevisor
         required = rules[:required].is_a?(Array) ? rules[:required] : []
         value.keys.each do |key|
           child = properties.key?(key) ? properties[key] : rules[:additionalProperties]
-          value[key] = settle(child, value[key], resolver, inside, false, depth + 1)
+          value[key] = settle(child, value[key], resolver, adjust, inside, false, depth + 1)
         end
         properties.each do |key, property|
           next if value.key?(key)
 
           type = field_type(property, resolver)
-          if type == "boolean"
+          # Only a box reads a missing answer as false: a question that allows true and false stays missing.
+          if Derived.render_as(property, resolver) == "boolean"
             value[key] = false
           elsif type == "array" && required.include?(key)
             value[key] = []
-          elsif type == "object"
-            filled = settle(property, {}, resolver, inside, true, depth + 1)
-            # An optional object is filled only when what it fills in is all it needs, so one with a
-            # required text field nobody sent stays absent rather than failing.
-            resolved_property = Engine.resolve_node(property, resolver)
-            needs = resolved_property && Derived.non_null_branch(resolved_property, resolver)&.[](:required)
-            if !filled.empty? && (required.include?(key) || !needs.is_a?(Array) || needs.all? { |name| filled.key?(name.to_s) })
-              value[key] = filled
-            end
+          elsif type == "object" && required.include?(key)
+            filled = settle(property, {}, resolver, adjust, inside, true, depth + 1)
+            value[key] = filled unless filled.empty?
           end
         end
         value
       end
 
-      # What a handle's schema reads from the names and texts of form data, in the order given.
-      def read(node, data, resolver)
-        read_entries(node, entries_of(data), resolver)
+      # Where each row a reading kept sits once its list is numbered from 0, by the index it was posted under, so the
+      # next reading finds each row's value.
+      def places_of(value)
+        if value.is_a?(Rows)
+          order = value.by_index.keys.sort
+          at = {}
+          order.each do |index|
+            inner = places_of(value.by_index[index])
+            at[index] = inner if inner
+          end
+          return { rows: { order: order, at: at } }
+        end
+        return nil unless value.is_a?(Hash)
+
+        keys = {}
+        value.each do |key, item|
+          inner = places_of(item)
+          keys[key] = inner if inner
+        end
+        keys.empty? ? nil : { keys: keys }
       end
 
-      def read_entries(node, entries, resolver)
+      # A name's steps with each index as the place its row has in the last reading, whose rows are numbered from
+      # 0, so the row's value is found. A row the last reading did not keep has no value, and reads as any row does.
+      def placed_steps(steps, places)
+        at = places
+        steps.map do |step|
+          case step.kind
+          when :key
+            at = at && at[:keys] ? at[:keys][step.key] : nil
+            step
+          when :index
+            rows = at && at[:rows]
+            position = rows ? rows[:order].index(step.index) : nil
+            at = rows ? rows[:at][step.index] : nil
+            if position.nil? then Paths::ITEMS
+            elsif position == step.index then step
+            else Paths::Step.new(:index, nil, position)
+            end
+          else
+            at = nil
+            step
+          end
+        end
+      end
+
+      # A node as a form reads its text: with what its keywords read answered, such as a list of choices.
+      def described(node, read, around)
+        read && node.is_a?(Hash) && !Keywords.read_keywords(node).empty? ? Keywords.describe_node(node, read, around) : node
+      end
+
+      # What a handle's schema reads from the names and texts of form data, in the order given.
+      def read(node, data, resolver)
+        read_entries(node, entries_of(data), resolver, Store::Walk.new(ABSENT, 0, ->(each, _value) { each }, false)).first
+      end
+
+      # Each name is found as validating walks to it: every row and open value under the mutations its own value
+      # brings, and a variant's field by the variant the value chooses. walk holds the last reading, the mutations
+      # that match it, where its rows sit and what keywords read. Gives the value and where its rows sit.
+      def read_entries(node, entries, resolver, walk, rows = nil, read = nil)
         result = {}
+        adjust = walk.adjust
+        find = lambda do |steps|
+          found = Store.locate(resolver, node, placed_steps(steps, rows), nil, Store::Walk.new(walk.value, 0, adjust, false))
+          found && Struct.new(:node, :around).new(described(found.node, read, found.around), found.around)
+        end
         entries.each do |name, raw|
           steps = Paths.parse_known(name, MAX_STEPS)
           next if steps.empty? || steps.length > MAX_STEPS || steps.any? { |step| step.kind == :key && UNSAFE_KEYS.include?(step.key) }
 
-          field = Store.locate(resolver, node, steps)
+          field = find.call(steps)
           next unless field
 
           if raw.empty?
@@ -253,7 +327,7 @@ module Featurevisor
             elsif steps.last.kind == :index && !Derived.object_node?(Engine.resolve_node(field.node, resolver))
               set_at(result, steps, "")
             else
-              keep_row(result, steps, node, resolver)
+              keep_row(result, steps, find, resolver)
             end
             next
           end
@@ -261,12 +335,13 @@ module Featurevisor
           # A name given several times, or written tags[], fills a list field.
           if resolved && resolved[:type] == "array" && steps.last.kind != :items
             steps += [Paths::ITEMS]
-            field = Store.locate(resolver, node, steps)
+            field = find.call(steps)
             next unless field
           end
           set_at(result, steps, read_text(raw, field_type(field.node, resolver)))
         end
-        settle(node, finish(result), resolver)
+        places = places_of(result)
+        [settle(node, finish(result), resolver, adjust), places]
       end
     end
   end

@@ -41,7 +41,10 @@ module Featurevisor
       end
 
       def boolean_choice?(values)
-        !values.nil? && values.any? { |value| Values.boolean?(value) } && values.all? { |value| Values.boolean?(value) || value.nil? }
+        # Booleans, null aside, with one answer, such as const: true for accepting terms. Two answers, true and false,
+        # are a yes or no question, which no unticked box can answer.
+        !values.nil? && values.any? { |value| Values.boolean?(value) } && values.all? { |value| Values.boolean?(value) || value.nil? } &&
+          !(values.include?(true) && values.include?(false))
       end
 
       def empty_fails?(rules, resolver)
@@ -111,11 +114,11 @@ module Featurevisor
           way.push(current)
           required = current[:required].is_a?(Array) ? current[:required] : []
           current[:properties].each do |key, child|
-            path = "#{prefix}#{key}"
+            path = Paths.join_key(prefix, key)
             found = yield(child, required.include?(key.to_s))
             result[path] = found unless found.nil?
             resolved = rules_of(child, resolver)
-            collect.call(resolved, "#{path}.", depth + 1) if object_node?(resolved)
+            collect.call(resolved, path, depth + 1) if object_node?(resolved)
           end
           way.pop
         end

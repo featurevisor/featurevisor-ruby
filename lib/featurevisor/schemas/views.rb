@@ -342,6 +342,11 @@ module Featurevisor
         false
       end
 
+      # A key joined to a path, quoted in brackets where a path would read it otherwise.
+      def join_key(at, key)
+        Paths.join_key(at, key.to_s)
+      end
+
       # A field path joined as reads_of writes them: dots between keys, and [] after a list.
       def join_read(at, path)
         at.empty? ? path : "#{at}.#{path}"
@@ -381,13 +386,13 @@ module Featurevisor
           end
           # What tells variants apart is read, to know which fields there are.
           variants = Variants.variants_of(current, resolver)
-          add.call(join_read(at, variants.key)) if variants
+          add.call(join_key(at, variants.key)) if variants
           # A key that brings others is read, to know whether they are required.
-          current[:dependentRequired].each_key { |trigger| add.call(join_read(at, trigger.to_s)) } if current[:dependentRequired].is_a?(Hash)
+          current[:dependentRequired].each_key { |trigger| add.call(join_key(at, trigger)) } if current[:dependentRequired].is_a?(Hash)
           key = current[:schema]
           visit.call(Engine.reference_of(current, resolver), at, seen + [key], owner) if key.is_a?(String) && !seen.include?(key)
           map_children(current) do |child, name, many|
-            visit.call(child, name ? join_read(at, name) : many == "[]" ? "#{at}[]" : many ? join_read(at, many) : at, seen, name || many == "*" ? at : owner)
+            visit.call(child, name ? join_key(at, name) : many == "[]" ? "#{at}[]" : many ? join_read(at, many) : at, seen, name || many == "*" ? at : owner)
             child
           end
         end
@@ -547,11 +552,11 @@ module Featurevisor
           # Choosing another variant takes away the fields of the one before.
           variants = Variants.variants_of(current, resolver)
           if variants
-            by = join_read(at, variants.key)
+            by = join_key(at, variants.key)
             variants.branches.each do |branch|
               branch.node[:properties].each_key do |name|
-                add.call(by, join_read(at, name.to_s))
-                hides << [by, join_read(at, name.to_s)] if name.to_s != variants.key
+                add.call(by, join_key(at, name))
+                hides << [by, join_key(at, name)] if name.to_s != variants.key
               end
             end
           end
@@ -559,13 +564,13 @@ module Featurevisor
             current[:dependentRequired].each do |trigger, brings|
               names = []
               names_in(brings, names)
-              names.each { |name| add.call(join_read(at, trigger.to_s), join_read(at, name)) }
+              names.each { |name| add.call(join_key(at, trigger), join_key(at, name)) }
             end
           end
           key = current[:schema]
           visit.call(Engine.reference_of(current, resolver), at, seen + [key], owner) if key.is_a?(String) && !seen.include?(key)
           map_children(current) do |child, name, many|
-            visit.call(child, name ? join_read(at, name) : many == "[]" ? "#{at}[]" : many ? join_read(at, many) : at, seen, name || many == "*" ? at : owner)
+            visit.call(child, name ? join_key(at, name) : many == "[]" ? "#{at}[]" : many ? join_read(at, many) : at, seen, name || many == "*" ? at : owner)
             child
           end
         end
@@ -576,7 +581,7 @@ module Featurevisor
           target = field.is_a?(Hash) && field[:schema].is_a?(String) ? Engine.reference_of(field, resolver) : field
           target.is_a?(Hash) && (target[:type] == "object" || target[:properties].is_a?(Hash) || target[:oneOf].is_a?(Array))
         end
-        child_path = ->(at, name, many) { name ? join_read(at, name) : many == "[]" ? "#{at}[]" : many ? join_read(at, many) : at }
+        child_path = ->(at, name, many) { name ? join_key(at, name) : many == "[]" ? "#{at}[]" : many ? join_read(at, many) : at }
         own_fields = lambda do |current, seen, found = []|
           next found unless current.is_a?(Hash)
 
@@ -613,7 +618,7 @@ module Featurevisor
           map_children(current) do |child, name, many|
             path = child_path.call(at, name, many)
             if name && holds.call(child)
-              fields = own_fields.call(child, seen).map { |field| join_read(path, field) }
+              fields = own_fields.call(child, seen).map { |field| join_key(path, field) }
               found = []
               inside.call(child, path, seen, found)
               found.each { |read| fields.each { |field| add.call(read, field) } }
@@ -652,7 +657,7 @@ module Featurevisor
         indexes = []
         steps.each do |step|
           case step.kind
-          when :key then path = join_read(path, step.key)
+          when :key then path = join_key(path, step.key)
           when :values then path = join_read(path, "*")
           else
             path = "#{path}[]"
@@ -692,7 +697,7 @@ module Featurevisor
       # The fields required now in a value, by dots with each row's index, with each node's matching
       # mutations applied for the value at it, inside the objects and rows the value holds, and those of them
       # without a value. A field that is absent is missing, as validation reads it.
-      def progress_of(node, value, adjust, resolver)
+      def progress_of(node, value, adjust, resolver, read = nil)
         required = []
         missing = []
         visit = lambda do |current, at, held, seen|
@@ -732,10 +737,12 @@ module Featurevisor
             # An object is no field to fill: its own required fields are, below.
             next if (field.is_a?(Hash) && field[:excluded] == true) || Reading.holds_object?(field, resolver)
 
-            path = join_read(at, name)
+            path = join_key(at, name)
             required << path
             given = held.fetch(name, ABSENT)
-            missing << path if given.equal?(ABSENT) || (given.is_a?(Array) && given.empty?) || !choice?(field, given, resolver)
+            # The choices it has now, such as those a lookup by another field gives.
+            choices = read && field.is_a?(Hash) && !Keywords.read_keywords(field).empty? ? Keywords.describe_node(field, read, held) : field
+            missing << path if given.equal?(ABSENT) || (given.is_a?(Array) && given.empty?) || !choice?(choices, given, resolver)
           end
           # In name order, which every SDK can follow whatever its maps keep. A required object nothing was
           # entered for counts what it asks for.
@@ -743,9 +750,9 @@ module Featurevisor
             child = Values.child_of(held, name)
             field = properties[name]
             if !child.equal?(ABSENT)
-              visit.call(field, join_read(at, name), child, followed)
+              visit.call(field, join_key(at, name), child, followed)
             elsif keys.key?(name) && !(field.is_a?(Hash) && field[:excluded] == true) && Reading.holds_object?(field, resolver)
-              visit.call(field, join_read(at, name), {}, followed)
+              visit.call(field, join_key(at, name), {}, followed)
             end
           end
         end
