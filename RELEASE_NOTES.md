@@ -50,6 +50,7 @@
 - The main SDK's module API names the first unknown key of a condition construct in order of code points, so the words of `comparison` and `valueFrom` diagnostics list keys sorted.
 - `featurevisor test` fails each case of a refused spec with the refusals of its own `_case.refusal`, and reaches the fields of `expectedConstraints` and `expectedExcluded` without joining keys by dots.
 - Schema specs in `featurevisor test` read `stickyFeatures` and `stickyVariables`, and compare `expectedConstraints`.
+- `from_form_data` reads choices written as constants, such as `oneOf: [{const: 1}, {const: 2}]`, as the numbers or booleans they are, nullable or not, and a list that can be `null` by its name given several times. Both were read as text before, which the field's rules refused.
 
 ## 4.3.0
 

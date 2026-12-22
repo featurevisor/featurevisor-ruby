@@ -285,6 +285,20 @@ RSpec.describe "Featurevisor::Schemas for forms" do
     end
   end
 
+  it "reads choices written as constants and nullable lists by their kind, and ends on a schema that comes back to itself" do
+    schemas = schemas_for({
+      form: { hash: "f1", type: "object", properties: {
+        level: { oneOf: [{ const: 1 }, { const: 2 }] },
+        size: { oneOf: [{ enum: [1, 2] }, { const: nil }] },
+        extras: { oneOf: [{ type: "array", items: { type: "string", enum: %w[a b] } }, { const: nil }] },
+        loop: { schema: "loop" }
+      } },
+      loop: { hash: "l1", oneOf: [{ schema: "loop" }, { const: nil }] }
+    })
+    value = schemas.get("form").from_form_data("level=2&size=1&extras=a&extras=b&loop=1")
+    expect(JSON.parse(JSON.generate(value))).to eq("level" => 2, "size" => 1, "extras" => %w[a b], "loop" => "1")
+  end
+
   it "validates, describes and reads form data from many threads at once" do
     schemas = schemas_for(profile)
     handle = schemas.get("profile")

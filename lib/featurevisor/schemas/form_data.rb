@@ -62,19 +62,32 @@ module Featurevisor
         kinds.length == 1 && kinds.first != "other" ? kinds.first : nil
       end
 
-      # The rules a field's text is read by: a nullable field's are its other branch's.
-      def field_type(node, resolver)
+      # The kind several branches' texts are read as: the one they all have, or nil where they differ.
+      def agreed_kind(kinds)
+        first = kinds.first
+        return %w[object array].include?(first) ? nil : first if kinds.all? { |kind| kind == first }
+
+        kinds.all? { |kind| %w[integer number].include?(kind) } ? "number" : nil
+      end
+
+      # The kind of value a field's text fills. A nullable field's is its other branch's, and that of a oneOf of
+      # several, such as choices written as constants, is the kind they all have. `seen` holds the nodes on the way,
+      # so a schema that comes back to itself stops.
+      def field_type(node, resolver, seen = [])
         resolved = Engine.resolve_node(node, resolver)
-        return nil unless resolved
+        return nil if resolved.nil? || seen.any? { |each| each.equal?(resolved) }
         return resolved[:type] if resolved[:type].is_a?(String)
         return listed_type(resolved[:enum]) if resolved[:enum].is_a?(Array)
         return listed_type([resolved[:const]]) if resolved.key?(:const)
+        return nil unless resolved[:oneOf].is_a?(Array)
 
-        if resolved[:oneOf].is_a?(Array)
-          branch = Derived.non_null_branch(resolved, resolver)
-          return branch[:type] if branch && branch[:type].is_a?(String)
-        end
-        nil
+        inside = seen + [resolved]
+        branches = resolved[:oneOf].filter_map { |branch| Engine.resolve_node(branch, resolver) }
+                                   .reject { |branch| branch.key?(:const) && branch[:const].nil? }
+        kinds = branches.map { |branch| field_type(branch, resolver, inside) }
+        return nil if kinds.empty?
+
+        kinds.length == 1 ? kinds.first : agreed_kind(kinds)
       end
 
       # Text from a form, read by the type it fills.
@@ -332,14 +345,16 @@ module Featurevisor
             end
             next
           end
-          resolved = Engine.resolve_node(field.node, resolver)
+          type = field_type(field.node, resolver)
           # A name given several times, or written tags[], fills a list field.
-          if resolved && resolved[:type] == "array" && steps.last.kind != :items
+          if type == "array" && steps.last.kind != :items
             steps += [Paths::ITEMS]
             field = find.call(steps)
             next unless field
+
+            type = field_type(field.node, resolver)
           end
-          set_at(result, steps, read_text(raw, field_type(field.node, resolver)))
+          set_at(result, steps, read_text(raw, type))
         end
         places = places_of(result)
         [settle(node, finish(result), resolver, adjust), places]
