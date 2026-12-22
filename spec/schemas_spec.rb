@@ -213,7 +213,8 @@ RSpec.describe Featurevisor::Schemas do
     JSON
     expect(schemas.valid?("list", ["a", ["b", ["c"]]])).to be(true)
     expect(schemas.validate("list", [1]).issues.map(&:code)).to eq(["oneOf"])
-    expect(schemas.valid?("tree", "a")).to be(true)
+    # A reference back to its schema at the same value fails closed at once, so the branch that is the schema never passes.
+    expect(schemas.validate("tree", "a").issues.map(&:code)).to eq(["oneOf"])
     expect(schemas.validate("tree", 1).issues.map(&:code)).to eq(["oneOf"])
     expect(diagnostics.count("schema_reference_depth")).to eq(1)
   end

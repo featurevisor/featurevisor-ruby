@@ -37,7 +37,8 @@ module Featurevisor
     end
     private_constant :FLATTEN
 
-    # What validating a value found: the value as given, and its issues, empty when it passes.
+    # What validating a value found: its issues, empty when it passes, and its value. A value the rules read as
+    # it is, is the one given. A value they changed is the value as they read it, and one with issues is the one given.
     Result = Struct.new(:value, :issues) do
       def valid?
         issues.empty?

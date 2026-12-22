@@ -107,6 +107,13 @@ RSpec.describe "Featurevisor::Schemas on a built datafile" do
     end
   end
 
+  it "names the handle of a field path as JavaScript does" do
+    expected["paths"].each do |entry|
+      field = schemas_for(datafile).get(entry["schema"]).field(entry["field"])
+      expect([field.path, field.name]).to eq([entry["path"], entry["name"]]), entry["field"]
+    end
+  end
+
   it "starts a form as JavaScript does" do
     expected["starts"].each_with_index do |start, index|
       saved = start["saved"]
@@ -196,7 +203,9 @@ RSpec.describe "Featurevisor::Schemas agreement with JavaScript" do
       expect(handle.reads.sort).to eq(test_case["reads"].sort)
       test_case["values"].each_with_index do |expected, position|
         where = "value #{position}: #{JSON.generate(test_case["schemas"])} #{JSON.generate(expected["value"])}"
+        given = Marshal.load(Marshal.dump(expected["value"]))
         result = handle.validate(expected["value"])
+        expect(expected["value"]).to eq(given), "#{where} changed the value given"
         wanted = expected["issues"].map { |issue| canonical(issue.merge("schema" => "form")) }.sort
         expect(result.issues.map { |issue| portable(issue, message: true) }.sort).to eq(wanted), "#{where} issues"
         expect(canonical(result.value)).to eq(canonical(expected["validated"])), "#{where} validated" if result.valid?

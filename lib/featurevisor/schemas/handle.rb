@@ -45,9 +45,11 @@ module Featurevisor
       NO_PROGRESS = Views::Progress.new([].freeze, [].freeze).freeze
       # How often defaults are read again under what they gave. Two that depend on each other never settle.
       MAX_STARTING_ROUNDS = 10
+      # How many field handles a handle keeps for the paths asked of it.
+      MAX_FIELD_HANDLES = 1024
       ABSENT = Values::ABSENT
       ROOT = Engine.lookup([], []).freeze
-      private_constant :NO_ISSUES, :NO_MATCH, :NO_READ, :NO_PROGRESS, :ROOT, :MAX_STARTING_ROUNDS, :View, :Shared, :Located, :Described
+      private_constant :NO_ISSUES, :NO_MATCH, :NO_READ, :NO_PROGRESS, :ROOT, :MAX_STARTING_ROUNDS, :MAX_FIELD_HANDLES, :View, :Shared, :Located, :Described
 
       # The schema's key, such as "signUp".
       attr_reader :key
@@ -357,7 +359,9 @@ module Featurevisor
 
         kind = render_as
         if kind == "list" && given.is_a?(Array)
-          return given.each_with_index.map { |row, index| row.nil? ? row : field(index.to_s).start(row, above, written) }
+          # A schema without mutations, variants or reads describes every row alike, so one handle starts them all.
+          alike = store.plain?(@key) ? field("[]") : nil
+          return given.each_with_index.map { |row, index| row.nil? ? row : (alike || field(index.to_s)).start(row, above, written) }
         end
         return given if kind != "object" || (!given.equal?(ABSENT) && !given.is_a?(Hash))
 
@@ -655,6 +659,8 @@ module Featurevisor
 
       def handle(id)
         @mutex.synchronize do
+          # A long lived handle can be asked for any row a request names, so what it keeps is bounded.
+          @handles.clear if @handles.size >= MAX_FIELD_HANDLES && !@handles.key?(id)
           @handles[id] ||= Handle.new(@schemas, @key, @options, @steps + yield, @view)
         end
       end

@@ -54,7 +54,8 @@ module Featurevisor
             key = +""
             finish = path.index("]", index)
             inside = finish ? path[(index + 1)...finish] : path[(index + 1)..]
-            steps << (inside.empty? ? ITEMS : step(inside, inside.delete_prefix('"').delete_prefix("'").delete_suffix('"').delete_suffix("'")))
+            # One quote goes at each end, of either kind, as JavaScript's /^["']|["']$/g takes them.
+            steps << (inside.empty? ? ITEMS : step(inside, inside.sub(/\A["']/, "").sub(/["']\z/, "")))
             index = finish ? finish + 1 : path.length
           else
             key << character
@@ -504,6 +505,9 @@ module Featurevisor
       end
 
       def match?(regex, text)
+        # A value with an invalid byte matches no pattern.
+        return false if text.include?(Values::INVALID)
+
         regex.match?(text)
       rescue ArgumentError, Encoding::CompatibilityError
         false

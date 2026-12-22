@@ -17,6 +17,8 @@ module Featurevisor
       NAMED_MUTEX = Mutex.new
       # Compiled validators and mutated rules held at most, before they are dropped to be made again.
       CACHE_LIMIT = 4096
+      # What is remembered as reported, such as each schema key not found, before it starts again.
+      MAX_REPORTED = 1024
       # The items of an array without items, which are strings, as one object, so its validator is kept.
       STRING_ITEMS = { type: "string" }.freeze
 
@@ -164,6 +166,15 @@ module Featurevisor
         fact(:always, key) { |node| Views.always_changes?(node, self) }
       end
 
+      # Whether a schema has no mutation, variant or read anywhere, so what describes one field describes every field like it.
+      def plain?(key)
+        fact(:plain, key) do |node|
+          !Views.some_node(node, self, lambda do |each|
+            Engine.mutations?(each) || !Variants.variants_of(each, self).nil? || Views.holds_reads?(each)
+          end)
+        end
+      end
+
       # Whether what a schema says or accepts follows the context, through what its rules read.
       def follows_context?(key)
         fact(:context, key) { |node| Views.follows_context?(node, self) }
@@ -247,7 +258,8 @@ module Featurevisor
       def once?(id)
         revision = @api[:get_revision].call
         @mutex.synchronize do
-          if revision != @reported_revision
+          # Keys a request names can be anything, so what is remembered is bounded, and told again past it.
+          if revision != @reported_revision || @reported.size >= MAX_REPORTED
             @reported_revision = revision
             @reported.clear
           end
@@ -275,8 +287,8 @@ module Featurevisor
         return unless once?("depth #{schema}")
 
         @api[:report_diagnostic].call(level: "error", code: "schema_reference_depth",
-                                      message: "Schema #{JSON.generate(schema)} fails the value closed, since the value is " \
-                                               "nested more than #{Engine::MAX_REFERENCE_DEPTH} references deep.",
+                                      message: "Schema #{JSON.generate(schema)} fails the value closed, since " \
+                                               "its references nest more than #{Engine::MAX_REFERENCE_DEPTH} deep in the value, or come back to it at the same value.",
                                       details: { schemaKey: schema })
       end
 
@@ -372,6 +384,7 @@ module Featurevisor
       # branches one field tells apart, and the values an open object allows. It stops at any other oneOf, and
       # gives nil for a path the schema does not describe. In a view, each node on the way, and each schema it
       # references, has its matching mutations applied for the value there.
+      # With a block, it is called with each step's index and the node the path has reached there.
       def self.locate(resolver, root, steps, start = nil, walk = nil)
         node = root
         value = walk ? walk.value : Values::ABSENT
@@ -393,7 +406,8 @@ module Featurevisor
           passed = []
           resolved = adjust ? adjust.call(node, value) : node
           loop do
-            return nil if !resolved.is_a?(Hash) || passed.any? { |each| each.equal?(resolved) }
+            # Variants of variants are new objects each time, so the count stops them too.
+            return nil if !resolved.is_a?(Hash) || passed.length > Engine::MAX_REFERENCE_DEPTH || passed.any? { |each| each.equal?(resolved) }
 
             passed << resolved
             scopes << Messages::Scope.new(resolved[:messages], mpath.length) if resolved[:messages].is_a?(Hash)
@@ -466,6 +480,7 @@ module Featurevisor
             open ||= step.kind == :items
             value = step.kind == :index && value.is_a?(Array) ? value.fetch(step.index, Values::ABSENT) : Values::ABSENT if in_view
           end
+          yield index, node if block_given?
         end
         Location.new(node, mpath, scopes, value, required, dependent_on, around, excluded, open)
       end

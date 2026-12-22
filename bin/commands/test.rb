@@ -553,6 +553,8 @@ module FeaturevisorCLI
           step: found.step, multiple: found.multiple || nil }.compact
       end
 
+      CONSTRAINT_MEMBERS = %i[required minLength maxLength min max step multiple].freeze
+
       # How each constraint an assertion expects differs from what a form reads, one line each, with
       # undefined for one the field does not have.
       def constraint_lines(expected, found)
@@ -560,9 +562,11 @@ module FeaturevisorCLI
 
         expected.each_with_index.flat_map do |entry, index|
           actual = found[index] || {}
-          entry.filter_map do |member, want|
-            next if member == :path
+          # In the order the contract lists them, which a spec's own order is not kept in.
+          CONSTRAINT_MEMBERS.filter_map do |member|
+            next unless entry.key?(member)
 
+            want = entry[member]
             got = actual[member]
             got = false if member == :required && got.nil?
             next if got == want

@@ -13,6 +13,8 @@ module Featurevisor
       # How deep a value read from names is settled, since a name can lead through a schema that comes back to
       # itself as far as its length allows.
       MAX_DEPTH = 1024
+      # How many steps a name can have. A request chooses its names, and none of a form's goes deeper.
+      MAX_STEPS = 256
       ABSENT = Values::ABSENT
 
       module_function
@@ -21,7 +23,7 @@ module Featurevisor
       # list of name and text pairs, as URI.decode_www_form gives, which keeps the order a browser posted.
       def entries_of(data)
         pairs = data.is_a?(Hash) ? data.flat_map { |name, texts| Array(texts).map { |text| [name, text] } } : data.to_a
-        pairs.map { |name, text| [name.to_s, text.to_s] }
+        pairs.map { |name, text| [Values.text(name.to_s), Values.text(text.to_s)] }
       end
 
       # The one kind every listed value has, so enum: [1, 2] reads as a number, or nil.
@@ -139,15 +141,14 @@ module Featurevisor
 
       # Keeps the row an empty input sits in, so the rows after it keep their indices.
       def keep_row(root, steps, node, resolver, room)
-        (steps.length - 1).downto(0) do |finish|
-          next unless steps[finish].kind == :index
+        # One walk along the path, noting what each row's place holds, so the last row of objects is found in one pass.
+        rows = {}
+        Store.locate(resolver, node, steps) { |index, reached| rows[index] = reached if steps[index].kind == :index }
+        rows.keys.reverse_each do |finish|
+          next unless Derived.object_node?(Engine.resolve_node(rows[finish], resolver))
 
-          row = steps[0..finish]
-          located = Store.locate(resolver, node, row)
-          if located && Derived.object_node?(Engine.resolve_node(located.node, resolver))
-            set_at(root, row, {}, room, true)
-            return
-          end
+          set_at(root, steps[0..finish], {}, room, true)
+          return
         end
       end
 
@@ -217,7 +218,7 @@ module Featurevisor
         room = [entries.length]
         entries.each do |name, raw|
           steps = Paths.parse(name)
-          next if steps.empty? || steps.any? { |step| step.kind == :index && step.index >= entries.length }
+          next if steps.empty? || steps.length > MAX_STEPS || steps.any? { |step| step.kind == :index && step.index >= entries.length }
 
           field = Store.locate(resolver, node, steps)
           next unless field

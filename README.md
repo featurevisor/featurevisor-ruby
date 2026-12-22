@@ -705,7 +705,7 @@ require 'featurevisor-schemas'
 s = Featurevisor::Schemas.create(f)
 ```
 
-It holds no copy of the schemas. Every call reads the datafile `f` has now, so a [new datafile](#update-the-datafile) applies at the next validation. Compiled schemas are kept until a datafile changes them, and handles are safe to share between threads.
+It holds no copy of the schemas. Every call reads the datafile `f` has now, so a [new datafile](#update-the-datafile) applies at the next validation. Compiled schemas are kept until a datafile changes them, and handles are safe to share between threads on MRI, whose execution model the SDK's warm reads rely on too. Reads of what is kept take no lock, so another Ruby implementation is not guaranteed.
 
 ### Validate a value
 
@@ -732,6 +732,11 @@ end
 - `s.keys` lists the schemas the datafile has, and `s.key?(key)` says whether it has one.
 
 A value can be hashes with string or symbol keys, arrays and primitives, or a `Struct`. A number that is `NaN` reads as an empty one.
+
+- Every number is read as a double, as in JavaScript. An `Integer` too large for one is not finite, so it fails `type`, and two integers a double cannot tell apart are the same, so `9007199254740992` and `9007199254740993` repeat. A `BigDecimal` or a `Rational` is not a number here and fails `type`, so pass a `Float`.
+- A symbol key is read as its text. A hash holding both `:name` and `'name'` raises `ArgumentError` rather than let one hide the other.
+- Text in another encoding is converted to UTF-8. An invalid byte counts as one character, matches no `pattern`, and never raises. A key no schema can hold is a key the schema does not have.
+- Names are read as posted, but a name of more than 256 steps is left out of form data.
 
 A key the datafile does not have fails closed, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `warn`, once per key and datafile. A field the schema lacks reports its `schemaNotFound` issue alone, since the schema is there. `s.get` keeps no handle for a key the datafile lacks.
 

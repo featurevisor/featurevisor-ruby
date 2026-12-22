@@ -10,6 +10,7 @@ module Featurevisor
       class Run
         attr_reader :schema, :sources, :issues, :match, :read
         attr_accessor :translate, :failed, :trial, :depth, :reading
+        attr_writer :following
 
         # match answers conditions in the schema's package evaluation, with the context its modules leave,
         # and read what a keyword or an entry's param names, in the same evaluation.
@@ -34,9 +35,16 @@ module Featurevisor
           @shapes ||= []
         end
 
+        # The references being followed, each as its key and the depth in the value it was met at.
+        def following
+          @following ||= []
+        end
+
         # A run that only notes whether a branch fails, without wording anything.
         def trial_run
-          Run.new(schema, sources, translate, match, read, trial: true, depth: depth, reading: reading)
+          trial = Run.new(schema, sources, translate, match, read, trial: true, depth: depth, reading: reading)
+          trial.following = @following
+          trial
         end
       end
 
@@ -548,8 +556,8 @@ module Featurevisor
         return compile_one_of(node, resolver) if node[:oneOf].is_a?(Array)
 
         own = of_type = compile_typed(node, resolver)
-        # A listed timestamp must still be one, so its typed rules run after the value matches.
-        typed = node[:format] == "date-time" ? own : nil
+        # A listed date, timestamp or version must still be one, so its typed rules run after the value matches.
+        typed = node.key?(:format) ? own : nil
         if node.key?(:const)
           constant = node[:const]
           return lambda do |value, run, at|
@@ -607,7 +615,16 @@ module Featurevisor
       def compile_reference(node, resolver)
         key = node[:schema]
         lambda do |value, run, at|
-          if run.depth >= MAX_REFERENCE_DEPTH
+          following = run.following
+          level = at.path.length
+          # A walk only goes deeper into the value, so the same key at the same depth is the same value.
+          loops = run.depth >= MAX_REFERENCE_DEPTH
+          index = following.length - 2
+          while !loops && index >= 0
+            loops = following[index] == key && following[index + 1] == level
+            index -= 2
+          end
+          if loops
             resolver.reference_too_deep(run.schema)
             next report(run, at, "refineError", {})
           end
@@ -615,10 +632,12 @@ module Featurevisor
           next report(run, at, "schemaNotFound", { schema: key }) unless target
 
           run.depth += 1
+          following.push(key, level)
           begin
             resolver.compile(target).call(value, run, at)
           ensure
             run.depth -= 1
+            following.pop(2)
           end
         end
       end

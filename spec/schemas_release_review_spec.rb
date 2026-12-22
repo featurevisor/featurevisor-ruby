@@ -143,7 +143,7 @@ RSpec.describe "Featurevisor::Schemas release review" do
       3.times { expect(schemas.validate("tree", nested(129)).issues.map(&:code)).to eq(["refineError"]) }
       expect(diagnostics.map { |diagnostic| diagnostic.slice(:level, :code, :message, :details) }).to eq([{
         level: "error", code: "schema_reference_depth", details: { schemaKey: "tree" },
-        message: 'Schema "tree" fails the value closed, since the value is nested more than 128 references deep.'
+        message: 'Schema "tree" fails the value closed, since its references nest more than 128 deep in the value, or come back to it at the same value.'
       }])
       f.set_datafile(datafile(tree, "2"))
       schemas.validate("tree", nested(129))

@@ -19,13 +19,14 @@ module Featurevisor
         value.is_a?(Integer) || value.is_a?(Float)
       end
 
+      # A number a double can hold, since every number is read as one: an integer beyond a double is not finite.
       def finite_number?(value)
-        value.is_a?(Integer) || (value.is_a?(Float) && value.finite?)
+        (value.is_a?(Integer) || value.is_a?(Float)) && value.to_f.finite?
       end
 
       # A finite number with no fraction, so 2.0 is an integer, as in JavaScript.
       def integer?(value)
-        value.is_a?(Integer) || (value.is_a?(Float) && value.finite? && value == value.floor)
+        value.is_a?(Integer) ? value.to_f.finite? : (value.is_a?(Float) && value.finite? && value == value.floor)
       end
 
       def primitive?(value)
@@ -65,11 +66,11 @@ module Featurevisor
         when Array then "array"
         when Hash then "object"
         when String then "string"
-        when Integer then "number"
-        when Float
-          return "number" if value.finite?
+        when Integer, Float
+          number = value.to_f
+          return "number" if number.finite?
 
-          value.nan? ? "NaN" : (value.positive? ? "Infinity" : "-Infinity")
+          number.nan? ? "NaN" : (number.positive? ? "Infinity" : "-Infinity")
         else value.class.name.to_s.split("::").last.downcase
         end
       end
@@ -80,9 +81,16 @@ module Featurevisor
         return value if depth > 256
 
         case value
-        when nil, String, Integer, Float, true, false then value
+        when String then text(value)
+        when nil, Integer, Float, true, false then value
         when Symbol then value.to_s
-        when Hash then value.each_with_object({}) { |(key, item), result| result[key.to_s] = plain(item, depth + 1) }
+        when Hash
+          value.each_with_object({}) do |(key, item), result|
+            name = text(key.to_s)
+            raise ArgumentError, "Two keys of the value are the same text, #{name.inspect}" if result.key?(name)
+
+            result[name] = plain(item, depth + 1)
+          end
         when Array then value.map { |item| plain(item, depth + 1) }
         when Struct then plain(value.to_h, depth + 1)
         else
@@ -93,7 +101,7 @@ module Featurevisor
       # A number as JavaScript writes it: 2 for 2.0, 0.0001, 1e+21. The digits are the shortest that read
       # back as the same double, which Float#to_s gives, placed as JavaScript places them.
       def number_text(value)
-        return value.to_s if value.is_a?(Integer)
+        value = value.to_f
         return "NaN" if value.nan?
         return (value.positive? ? "Infinity" : "-Infinity") if value.infinite?
         return "0" if value.zero?
@@ -123,8 +131,7 @@ module Featurevisor
         case value
         when nil then "null"
         when true, false then value.to_s
-        when Integer then value.to_s
-        when Float then value.finite? ? number_text(value) : "null"
+        when Integer, Float then value.to_f.finite? ? number_text(value) : "null"
         when String then JSON.generate(value)
         when Symbol then JSON.generate(value.to_s)
         when Array then "[#{value.map { |item| stringify(item) }.join(",")}]"
@@ -151,6 +158,23 @@ module Featurevisor
       ONLY_SPACE = /\A[#{SPACE}]*\z/
       private_constant :LEADING_SPACE, :TRAILING_SPACE, :ONLY_SPACE
 
+      # What stands for an invalid byte, a character no text holds, so a value with one fails every pattern.
+      INVALID = "\uFFFF"
+
+      # Text as UTF-8 that never raises: another encoding is converted, and each invalid byte is one character,
+      # which no pattern matches and no key of a schema is.
+      def text(string)
+        return string if string.encoding == Encoding::UTF_8 && string.valid_encoding?
+
+        converted = begin
+          [Encoding::UTF_8, Encoding::BINARY, Encoding::US_ASCII].include?(string.encoding) ? nil : string.encode(Encoding::UTF_8)
+        rescue EncodingError
+          nil
+        end
+        converted ||= string.dup.force_encoding(Encoding::UTF_8)
+        converted.valid_encoding? ? converted : converted.scrub { |bytes| INVALID * bytes.bytesize }
+      end
+
       # The text without the white space around it.
       def trim(text)
         text.sub(LEADING_SPACE, "").sub(TRAILING_SPACE, "")
@@ -171,7 +195,7 @@ module Featurevisor
           entries = value.map { |key, item| [key.to_s, item] }.sort_by(&:first)
           "{#{entries.map { |key, item| "#{JSON.generate(key)}:#{text_of(item, depth + 1)}" }.join(",")}}"
         when String then JSON.generate(value)
-        when Float, Integer then value.is_a?(Float) && !value.finite? ? value.to_s : number_text(value)
+        when Float, Integer then number_text(value)
         when nil then "null"
         else value.to_s
         end

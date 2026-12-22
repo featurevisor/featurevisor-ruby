@@ -213,6 +213,76 @@ RSpec.describe "Featurevisor::Schemas for forms" do
     end
   end
 
+  describe "text and numbers from outside" do
+    let(:schemas) do
+      schemas_for({ t: { hash: "t", type: "object", properties: { name: { type: "string", trim: true, blank: "absent", pattern: "^a+$", maxLength: 5 },
+                                                                    kind: { type: "string", enum: %w[a b] }, n: { type: "integer", maximum: 5 },
+                                                                    list: { type: "array", uniqueItems: true, items: { type: "number" } } } } })
+    end
+
+    it "never raises for invalid bytes or another encoding, counts each invalid byte as one character and matches no pattern" do
+      invalid = "a\xE2\x82".dup.force_encoding("UTF-8")
+      expect { schemas.validate("t", { "name" => invalid, "kind" => invalid }) }.not_to raise_error
+      codes = schemas.validate("t", { "name" => invalid }).issues.map(&:code)
+      expect(codes).to eq(["pattern"])
+      binary = "\xFF\xFF\xFF\xFF\xFF\xFF".b
+      expect(schemas.validate("t", { "name" => binary }).issues.map(&:code)).to contain_exactly("pattern", "maxLength")
+      latin = "  aaa ".encode("ISO-8859-1")
+      expect(schemas.validate("t", { "name" => latin }).issues).to eq([])
+      expect(schemas.get("t").from_form_data([["name".b, "\xFF".b], ["bad\xFF", "x"]])).to be_a(Hash)
+      expect { schemas.validate("t", { "bad\xFF".b => 1 }) }.not_to raise_error
+    end
+
+    it "reads an integer beyond a double as a number that is not finite, and two a double cannot tell apart as the same" do
+      expect(schemas.validate("t", { "n" => 10**400 }).issues.map { |issue| [issue.code, issue.params[:received]] }).to eq([["type", "Infinity"]])
+      expect(schemas.validate("t", { "list" => [9_007_199_254_740_992, 9_007_199_254_740_993] }).issues.map(&:code)).to eq(["uniqueItems"])
+    end
+
+    it "does not let two keys that read as the same text collide" do
+      expect { schemas.validate("t", { :kind => "a", "kind" => "b" }) }.to raise_error(ArgumentError, /same text/)
+    end
+  end
+
+  describe "what a request names" do
+    it "reads a form name of at most 256 steps, and keeps the place of a row in one pass" do
+      form = schemas_for({ tree: { hash: "t1", type: "object", properties: { rows: { type: "array", items: { type: "object", properties: { a: { type: "string" } } } } } } })
+      long = "rows" + ("[0]" * 60_000)
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      expect(form.get("tree").from_form_data([[long, ""], ["rows[0].a", ""]])).to eq({ "rows" => [{}] })
+      expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 2
+    end
+
+    it "keeps at most a thousand field handles, and starts again" do
+      handle = schemas_for({ o: { hash: "o", type: "object", additionalProperties: { type: "string" } } }).get("o")
+      2500.times { |index| handle.field("k#{index}") }
+      expect(handle.instance_variable_get(:@handles).size).to be <= 1024
+    end
+
+    it "remembers at most a thousand reports, and tells again past them" do
+      f = Featurevisor.create_featurevisor(datafile: JSON.generate(schemaVersion: "4", revision: "1", segments: {}, features: {}, variables: {}, schemas: {}), log_level: "warn",
+                                           on_diagnostic: ->(_diagnostic) {})
+      form = Featurevisor::Schemas.create(f)
+      2500.times { |index| form.validate("missing#{index}", {}) }
+      expect(form.send(:store).instance_variable_get(:@reported).size).to be <= 1024
+    end
+
+    it "starts a list of ten thousand rows in a second or two" do
+      form = schemas_for({ l: { hash: "l", type: "object", properties: { rows: { type: "array", items: { type: "object", properties: { id: { type: "integer" }, name: { type: "string", annotations: { default: "x" } } } } } } } })
+      rows = (1..10_000).map { |index| { "id" => index } }
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      expect(form.get("l").starting_values({ "rows" => rows })["rows"].last).to eq({ "id" => 10_000, "name" => "x" })
+      expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 3
+    end
+
+    it "fails branches that each lead back at once" do
+      branches = (1..40).map { { schema: "loop" } }
+      form = schemas_for({ loop: { hash: "l", oneOf: branches + [{ type: "string" }] } })
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      expect(form.validate("loop", 1).issues).not_to be_empty
+      expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 2
+    end
+  end
+
   it "validates, describes and reads form data from many threads at once" do
     schemas = schemas_for(profile)
     handle = schemas.get("profile")
