@@ -46,6 +46,7 @@
 - A lookup whose key field has no value waits silently, unless `ifMissing` gives a `value`.
 - `version` follows a datafile that keeps its revision, and `subscribe` follows `version`, so a context or a sticky value its rules read is heard too.
 - Checks and lookups run only for a field the value's rules have now, a check's params that are not JSON values fail it closed with `schema_check_error`, a field a check reads across rows lists the other rows among its dependents, `dependents` gives the same frozen list while it says the same, and an error raised while an issue is worded reaches the caller.
+- A field's handle runs a check that reads only inside the field, `dependents` of a path also lists what reads around it and inside it, and the fields of an object its parent always requires no longer list each other.
 - The main SDK's module API names the first unknown key of a condition construct in order of code points, so the words of `comparison` and `valueFrom` diagnostics list keys sorted.
 - `featurevisor test` fails each case of a refused spec with the refusals of its own `_case.refusal`, and reaches the fields of `expectedConstraints` and `expectedExcluded` without joining keys by dots.
 - Schema specs in `featurevisor test` read `stickyFeatures` and `stickyVariables`, and compare `expectedConstraints`.
