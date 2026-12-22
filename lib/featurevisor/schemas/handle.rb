@@ -217,8 +217,30 @@ module Featurevisor
         # What a check in code or an option source reads makes its field one to validate again. A check reads every
         # row its reads name, so its field stays every row's, and one that reads its own field across rows, such as a
         # unique email, makes the other rows' fields dependents.
-        checked = check_reads.select { |reading, target| reading == read && (target != read || target.include?("[]")) }.map(&:last)
-        list = (found + checked).uniq
+        reads = check_reads
+        checked = reads.select { |reading, target| reading == read && (target != read || target.include?("[]")) }.map(&:last)
+        # A change inside what a rule reads changes what it reads, so what reads around this field is a dependent
+        # too, the nearest first and never the whole value. Only the prefixes are looked up, not the whole index.
+        own = Paths.parse(path)
+        around = []
+        (own.length - 1).downto(1) do |length|
+          key = Views.canonical_read(own[0, length]).first
+          (index&.[](key) || []).each { |dependent| around << Views.place_indexes(dependent, key, indexes) }
+          reads.each { |reading, target| around << target if reading == key && (target != key || target.include?("[]")) }
+        end
+        # A change here changes everything inside it, so what reads a field inside is a dependent too.
+        canonical = Paths.parse(read)
+        within = lambda do |inner|
+          inner.length > read.length && inner.start_with?(read) && [".", "["].include?(inner[read.length]) &&
+            Paths.starts_with?(Paths.parse(inner), canonical)
+        end
+        inside = []
+        index&.each { |key, dependents| dependents.each { |dependent| inside << Views.place_indexes(dependent, key, indexes) } if within.call(key) }
+        reads.each { |reading, target| inside << target if within.call(reading) && (target != reading || target.include?("[]")) }
+        # Validating this field covers the dependents at or inside it, so they are left out. A dependent that names
+        # other rows, such as a unique email across rows, stays.
+        outside = ->(dependent) { !Paths.starts_with?(Paths.parse(dependent), own) }
+        list = (found + checked + around.select(&outside) + inside.select(&outside)).uniq
         # The same frozen list while it says the same, so it works as a memoized field's prop.
         @dependents_lists ||= {}
         @dependents_lists.clear if @dependents_lists.size >= MAX_DEPENDENT_LISTS
@@ -763,12 +785,16 @@ module Featurevisor
           owner_steps = Paths.parse(path)
           parsed_reads = (reads || []).map { |read| Paths.parse(read) }
           next result << Check.new(key, message, kind, owner_steps, parsed_reads, callable, path.to_s) if @steps.empty?
-          # A field's handle carries the checks at or inside it. One that reads other
-          # fields needs the whole input, which only a view from the schema's root holds.
-          next if (!parsed_reads.empty? && !root_view?) || owner_steps.length < @steps.length
+          # A field's handle carries the checks at or inside it. One that reads other fields needs the whole
+          # input, which only a view from the schema's root holds, unless it reads only inside the field, where
+          # the issues it is matched against are.
+          whole = root_view?
+          next if owner_steps.length < @steps.length
+          next if !whole && !parsed_reads.all? { |read| Paths.starts_with?(read, @steps) }
           next unless @steps.each_with_index.all? { |own, index| covers?(owner_steps[index], own) }
 
-          result << Check.new(key, message, kind, owner_steps[@steps.length..], parsed_reads, callable, path.to_s)
+          inner = whole ? parsed_reads : parsed_reads.map { |read| read[@steps.length..] }
+          result << Check.new(key, message, kind, owner_steps[@steps.length..], inner, callable, path.to_s)
         end
         (@options[:option_sources] || []).each do |source|
           add.call(source.key, source.message, :lookup, source.path, source.reads, source.lookup) if source.lookup

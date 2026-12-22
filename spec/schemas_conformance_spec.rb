@@ -271,6 +271,10 @@ RSpec.describe "Featurevisor::Schemas on a built datafile" do
       result = handle.validate(entry["value"])
       expect(canonical(JSON.parse(JSON.generate(result.issues)))).to eq(canonical(entry["issues"])), "#{where} issues"
     end
+    section["dependents"].each_with_index do |entry, index|
+      handle = schemas.get(entry["schema"])
+      expect(handle.dependents(entry["path"]).sort).to eq(entry["dependents"].sort), "by value dependents #{index} #{entry["schema"]} #{entry["path"]}"
+    end
     section["starts"].each_with_index do |entry, index|
       handle = schemas.get(entry["schema"])
       expect(canonical(handle.starting_values(entry["saved"]))).to eq(canonical(entry["startingValues"])), "by value start #{index}"

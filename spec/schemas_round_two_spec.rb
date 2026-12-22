@@ -52,6 +52,45 @@ RSpec.describe "Featurevisor::Schemas round two" do
     expect(handle.dependents("items.7.sku")).to equal(list)
   end
 
+  context "with checks in code around a field" do
+    let(:contacts) do
+      { hash: "c1", type: "object",
+        properties: { contact: { type: "string" }, summary: { type: "string" },
+                      invites: { type: "array", items: { type: "object", properties: { name: { type: "string" }, email: { type: "string" } } } },
+                      lines: { type: "array", items: { type: "object", properties: { qty: { type: "integer" } } } },
+                      emergencyContacts: { type: "array", items: { type: "object", properties: { primary: { type: "boolean" } } } } } }
+    end
+    let(:handle) do
+      _f, s = build(contacts: contacts)
+      refinement = ->(key, path, reads, &check) { schemas_module::Refinement.new(key: key, path: path, reads: reads, check: check) }
+      s.get("contacts", refine: [
+        refinement.call("uniqueEmail", "invites[].email", ["invites[].email"]) { |_v, _i| true },
+        refinement.call("total", "summary", ["lines"]) { |_v, _i| true },
+        refinement.call("onePrimary", "emergencyContacts", ["emergencyContacts[].primary"]) { |rows, _i| rows.count { |row| row["primary"] } == 1 },
+        refinement.call("rowFits", "emergencyContacts[]", ["emergencyContacts[].primary"]) { |row, _i| !row["primary"].nil? },
+        refinement.call("needsContact", "emergencyContacts", ["contact"]) { |_v, _i| false }
+      ])
+    end
+
+    it "runs on a field's handle a check that reads only inside the field" do
+      rows = [{ "primary" => true }, { "primary" => true }]
+      expect(handle.field("emergencyContacts").validate(rows).issues.map(&:code)).to eq(["refine"])
+      expect(handle.field("emergencyContacts").validate([{ "primary" => true }]).issues).to be_empty
+      # A row's handle does not hold the other rows that a read of [] names, so it runs none of them.
+      expect(handle.field("emergencyContacts").validate([{ "primary" => true }, {}]).issues.map(&:path)).to eq([[1]])
+      expect(handle.field("emergencyContacts.1").validate({}).issues).to be_empty
+    end
+
+    it "lists what a check reads around a field among its dependents" do
+      expect(handle.dependents("lines.0.qty")).to eq(["summary"])
+    end
+
+    it "keeps the dependent that names other rows beside the row's own" do
+      expect(handle.dependents("invites.0")).to eq(["invites[].email"])
+      expect(handle.dependents("invites.0.name")).to eq([])
+    end
+  end
+
   it "fails a check closed whose params are not JSON values, naming the param" do
     seen = []
     schema = { hash: "n1", type: "object", properties: { name: { type: "string" } } }

@@ -511,6 +511,9 @@ module Featurevisor
         entries = []
         # The fields whose exclusion a field decides, by that field.
         hides = []
+        # The places whose required a mutation writes, and those it writes whole, which can change what an
+        # object always requires.
+        rewritten = []
         add = lambda do |read, target|
           next if target.empty? || target == read
 
@@ -531,6 +534,7 @@ module Featurevisor
             fields = changed_fields(write.operation, write.written, listed, resolver)
             # A field written whole is excluded, or not, as what is written says.
             excludes = write.written.rest.empty? || (write.written.part.is_a?(Hash) && write.written.part.key?(:excluded))
+            rewritten << join_read(at, write.written.at) if write.written.rest.empty? || write.written.rest.first == "required"
             Engine.inputs_of(write.mutation[:conditions]) do |path|
               fields.each do |field|
                 add.call(join_dots(at, path), join_read(at, field))
@@ -619,7 +623,11 @@ module Featurevisor
           end
           map_children(current) do |child, name, many|
             path = child_path.call(at, name, many)
-            if name && holds.call(child)
+            # An object the parent always requires is there whatever its fields hold, so they decide nothing about
+            # it, unless a mutation can change what the parent requires.
+            always = current[:required].is_a?(Array) && current[:required].include?(name.to_s) && !rewritten.include?(at) &&
+                     !Derived.takes_null?(child, resolver)
+            if name && !always && holds.call(child)
               fields = own_fields.call(child, seen).map { |field| join_key(path, field) }
               found = []
               inside.call(child, path, seen, found)

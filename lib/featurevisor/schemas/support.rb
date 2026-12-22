@@ -199,6 +199,16 @@ module Featurevisor
         end
       end
 
+      # Whether steps start with the given ones, each the same: the same key, the same index, or [] with [].
+      def starts_with?(steps, start)
+        return false if steps.length < start.length
+
+        start.each_with_index.all? do |step, at|
+          other = steps[at]
+          step.kind == other.kind && step.key == other.key && step.index == other.index
+        end
+      end
+
       def steps_of(path)
         path.map { |part| part.is_a?(Integer) ? Step.new(:index, nil, part) : Step.new(:key, part.to_s, nil) }
       end
