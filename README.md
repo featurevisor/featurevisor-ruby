@@ -803,25 +803,25 @@ A handle is stable, and reads the current datafile whenever it is used, so keep 
 
 The examples below use one schema, `signUp`, which a project writes once in `schemas/signUp.yml`. A business account must give a tax ID, and a personal one need not:
 
-```yaml
+```yml {% path="schemas/signUp.yml" %}
 type: object
+
+required:
+  - email
+  - displayName
+  - accountType
 
 properties:
   email:
     type: string
-
   displayName:
     type: string
     minLength: 2
-
   accountType:
     type: string
     enum: [personal, business]
-
   taxId:
     type: string
-
-required: [email, displayName, accountType]
 
 mutations:
   - key: business
@@ -829,10 +829,8 @@ mutations:
       - input: accountType
         operator: equals
         value: business
-    operations:
-      - op: appendUnique
-        path: [required]
-        value: taxId
+    mutate:
+      required:appendUnique: taxId
 ```
 
 | Member                                      | What it is                                                                                                                 |
