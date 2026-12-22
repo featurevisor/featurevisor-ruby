@@ -142,7 +142,7 @@ RSpec.describe "Featurevisor::Schemas on a built datafile" do
     expected["cases"].each do |test_case|
       result = schemas_for(datafile, test_case["context"]).validate(test_case["schema"], test_case["value"])
       expect(canonical(JSON.parse(JSON.generate(result.issues)))).to eq(canonical(test_case["issues"])), test_case["schema"]
-      expect(canonical(JSON.parse(result.flatten.to_json))).to eq(canonical(test_case["flattened"])), test_case["schema"]
+      expect(canonical(JSON.parse(result.flattened.to_json))).to eq(canonical(test_case["flattened"])), test_case["schema"]
     end
   end
 

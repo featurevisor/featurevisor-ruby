@@ -11,15 +11,6 @@ module Featurevisor
       # path left inside it, the node as the operation writes it, and the schemas its path goes past.
       Written = Struct.new(:at, :owner, :before, :rest, :part, :past)
       Write = Struct.new(:mutation, :operation, :written)
-      Progress = Struct.new(:required, :missing) do
-        def as_json(*)
-          { "required" => required, "missing" => missing }
-        end
-
-        def to_json(*args)
-          as_json.to_json(*args)
-        end
-      end
       # The keywords that list an object's fields, so a change to one changes those fields rather than the object.
       LISTS_FIELDS = %w[required dependentRequired].freeze
 
@@ -611,7 +602,7 @@ module Featurevisor
           end
         end
         visit.call(node, "", value, [])
-        Progress.new(required, missing)
+        Schemas::Progress.new(required, missing)
       end
     end
   end

@@ -46,7 +46,7 @@ module Featurevisor
       # The matcher of a run whose evaluation failed before its block ran, which no condition reaches.
       NO_MATCH = ->(_conditions, _reader) { false }
       NO_READ = ->(_source) { Values::ABSENT }
-      NO_PROGRESS = Views::Progress.new([].freeze, [].freeze).freeze
+      NO_PROGRESS = Progress.new([].freeze, [].freeze).freeze
       # How often defaults are read again under what they gave. Two that depend on each other never settle.
       MAX_STARTING_ROUNDS = 10
       # How many field handles a handle keeps for the paths asked of it.
@@ -133,10 +133,10 @@ module Featurevisor
         validate(value, context: context).valid?
       end
 
-      # The value as the rules read it, or a ValidationError with the issues found.
+      # The value as the rules read it, or a Error with the issues found.
       def parse(value, context: nil)
         result = validate(value, context: context)
-        raise ValidationError.new(@key, result.issues) unless result.valid?
+        raise Error.new(@key, result.issues) unless result.valid?
 
         result.value
       end
@@ -205,7 +205,7 @@ module Featurevisor
             next NO_PROGRESS unless field
 
             found = Views.progress_of(field.node, @view ? field.value : {}, adjust, store)
-            Views::Progress.new(found.required.freeze, found.missing.freeze).freeze
+            Progress.new(found.required.freeze, found.missing.freeze).freeze
           end
         end
       end
@@ -254,7 +254,7 @@ module Featurevisor
 
       # The HTML validation attributes its rules imply, with required from the object it sits in.
       def constraints
-        derive(:constraints, Constraints.new) { |node, required| Derived.constraints(node, required, store) }
+        derive(:constraints, FieldConstraints.new) { |node, required| Derived.constraints(node, required, store) }
       end
 
       # An object's fields' constraints by dot path, such as "address.city".
@@ -310,12 +310,12 @@ module Featurevisor
 
         answer.map do |item|
           item = Values.plain(item)
-          next SchemaOption.build(item, nil) unless item.is_a?(Hash)
+          next Option.build(item, nil) unless item.is_a?(Hash)
 
           # A hash without a value, such as { id, name }, would vanish from the list unseen.
           raise ArgumentError, "The search of option source #{source.key.inspect} must return values, or hashes with a value" unless item.key?("value")
 
-          SchemaOption.build(item["value"], item)
+          Option.build(item["value"], item)
         end
       end
 
@@ -332,7 +332,7 @@ module Featurevisor
         return nil unless found?(answer)
 
         answer = Values.plain(answer)
-        SchemaOption.build(value, answer.is_a?(Hash) ? answer : nil)
+        Option.build(value, answer.is_a?(Hash) ? answer : nil)
       end
 
       # Calls back when the datafile changes this handle's schema, until the returned lambda is called.

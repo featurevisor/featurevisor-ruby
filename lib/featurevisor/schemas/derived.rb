@@ -81,16 +81,16 @@ module Featurevisor
         resolved = Engine.resolve_node(node, resolver)
         rules = resolved && non_null_branch(resolved, resolver)
         is_required = required && !takes_null?(resolved, resolver) && (rules.nil? || empty_fails?(rules, resolver))
-        return Constraints.new(required: is_required) if rules.nil?
+        return FieldConstraints.new(required: is_required) if rules.nil?
 
         case rules[:type]
         when "string"
-          Constraints.new(required: is_required, min_length: Values.number?(rules[:minLength]) ? rules[:minLength].to_i : nil,
+          FieldConstraints.new(required: is_required, min_length: Values.number?(rules[:minLength]) ? rules[:minLength].to_i : nil,
                           max_length: Values.number?(rules[:maxLength]) ? rules[:maxLength].to_i : nil)
         when "integer", "number"
-          Constraints.new(required: is_required, **range_of(rules))
+          FieldConstraints.new(required: is_required, **range_of(rules))
         else
-          Constraints.new(required: is_required, multiple: rules[:type] == "array")
+          FieldConstraints.new(required: is_required, multiple: rules[:type] == "array")
         end
       end
 
@@ -131,8 +131,8 @@ module Featurevisor
         return nil if resolved.nil? || depth > 64 || way.any? { |seen| seen.equal?(resolved) }
 
         way += [resolved]
-        return resolved[:enum].map { |value| SchemaOption.build(value, Engine.option_entry(resolved, value)) } if resolved[:enum].is_a?(Array)
-        return [SchemaOption.build(resolved[:const], branch ? Engine.annotations_of(node, resolver) : nil)] if resolved.key?(:const)
+        return resolved[:enum].map { |value| Option.build(value, Engine.option_entry(resolved, value)) } if resolved[:enum].is_a?(Array)
+        return [Option.build(resolved[:const], branch ? Engine.annotations_of(node, resolver) : nil)] if resolved.key?(:const)
 
         if resolved[:oneOf].is_a?(Array)
           # Only a list of choices gives its branches' annotations to the choices. Any other branch's are a field's.

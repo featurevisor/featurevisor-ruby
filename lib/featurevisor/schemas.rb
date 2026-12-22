@@ -8,7 +8,7 @@ module Featurevisor
   #
   #   schemas = Featurevisor::Schemas.create(f)
   #   result = schemas.validate("signUp", params)
-  #   render json: result.flatten, status: :unprocessable_entity unless result.valid?
+  #   render json: result.flattened, status: :unprocessable_entity unless result.valid?
   module Schemas
     # The codes of issues, the names of the keywords that failed, as the strings issues carry.
     module IssueCode
@@ -87,8 +87,8 @@ module Featurevisor
     end
 
     # Issues' messages grouped by field, in the shape of Zod's flattenError.
-    Flattened = Struct.new(:form_errors, :field_errors) do
-      # JavaScript's { formErrors, fieldErrors }, so render json: result.flatten sends what a client expects.
+    FlattenedIssues = Struct.new(:form_errors, :field_errors) do
+      # JavaScript's { formErrors, fieldErrors }, so render json: result.flattened sends what a client expects.
       def as_json(*)
         { "formErrors" => form_errors, "fieldErrors" => field_errors }
       end
@@ -110,7 +110,7 @@ module Featurevisor
           (fields[Paths.format_path(issue.path)] ||= []) << issue.message
         end
       end
-      Flattened.new(form, fields)
+      FlattenedIssues.new(form, fields)
     end
 
     FLATTEN = ->(issues) { Schemas.flatten_issues(issues) }
@@ -124,7 +124,7 @@ module Featurevisor
       end
 
       # The issues by field, for showing them next to inputs or in an error response.
-      def flatten
+      def flattened
         FLATTEN.call(issues)
       end
 
@@ -139,7 +139,7 @@ module Featurevisor
     end
 
     # Raised by parse when a value fails, with the issues found.
-    class ValidationError < StandardError
+    class Error < StandardError
       attr_reader :schema, :issues
 
       def initialize(schema, issues)
@@ -149,7 +149,7 @@ module Featurevisor
         super("#{schema}: #{count}. #{issues.first&.message}".strip)
       end
 
-      def flatten
+      def flattened
         FLATTEN.call(issues)
       end
     end
@@ -206,8 +206,19 @@ module Featurevisor
       end
     end
 
+    # The fields a form requires now and those of them without a value, from a handle's progress.
+    Progress = Struct.new(:required, :missing) do
+      def as_json(*)
+        { "required" => required, "missing" => missing }
+      end
+
+      def to_json(*args)
+        as_json.to_json(*args)
+      end
+    end
+
     # The HTML validation attributes a field's rules imply, nil where the rules set none.
-    Constraints = Struct.new(:required, :min_length, :max_length, :min, :max, :step, :multiple, keyword_init: true) do
+    FieldConstraints = Struct.new(:required, :min_length, :max_length, :min, :max, :step, :multiple, keyword_init: true) do
       def initialize(required: false, min_length: nil, max_length: nil, min: nil, max: nil, step: nil, multiple: false)
         super
       end
@@ -230,7 +241,7 @@ module Featurevisor
     end
 
     # A choice a field allows, as its value with what the schema says about it, such as its title.
-    SchemaOption = Struct.new(:value, :fields) do
+    Option = Struct.new(:value, :fields) do
       def self.build(value, entry)
         fields = (entry || {}).transform_keys(&:to_s)
         fields["value"] = value
@@ -293,7 +304,7 @@ module Featurevisor
         get(key).valid?(value, context: context)
       end
 
-      # The value, or a ValidationError with the issues found.
+      # The value, or a Error with the issues found.
       def parse(key, value, context: nil)
         get(key).parse(value, context: context)
       end

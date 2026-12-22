@@ -15,11 +15,11 @@ RSpec.describe "Featurevisor::Schemas API" do
     failing.each do |entry|
       result = s.validate(entry["schema"], entry["value"])
       expect(JSON.parse(JSON.generate(result.issues))).to eq(entry["issues"])
-      flat = JSON.parse(result.flatten.to_json)
+      flat = JSON.parse(result.flattened.to_json)
       expect(flat.keys).to eq(%w[formErrors fieldErrors])
-      expect(flat["formErrors"]).to eq(result.flatten.form_errors)
-      expect(flat["fieldErrors"]).to eq(result.flatten.field_errors)
-      expect(result.flatten.to_h).to eq(form_errors: result.flatten.form_errors, field_errors: result.flatten.field_errors)
+      expect(flat["formErrors"]).to eq(result.flattened.form_errors)
+      expect(flat["fieldErrors"]).to eq(result.flattened.field_errors)
+      expect(result.flattened.to_h).to eq(form_errors: result.flattened.form_errors, field_errors: result.flattened.field_errors)
     end
     sign_up = s.get("signUp")
     members = expected["members"]["signUp"]

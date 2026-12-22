@@ -81,10 +81,10 @@ RSpec.describe Featurevisor::Schemas do
   it "raises from parse with the issues and flattens them" do
     schemas = described_class.create(f)
     expect(schemas.parse("signUp", valid)).to equal(valid)
-    expect { schemas.parse("signUp", { "password" => "x" }) }.to raise_error(Featurevisor::Schemas::ValidationError) { |error|
+    expect { schemas.parse("signUp", { "password" => "x" }) }.to raise_error(Featurevisor::Schemas::Error) { |error|
       expect(error.schema).to eq("signUp")
       expect(error.message).to eq('signUp: 2 issues. Username is required.')
-      expect(error.flatten.field_errors["password"]).to eq(['Value at "password" must be at least 8 characters long (got 1).'])
+      expect(error.flattened.field_errors["password"]).to eq(['Value at "password" must be at least 8 characters long (got 1).'])
     }
   end
 
@@ -254,7 +254,7 @@ RSpec.describe Featurevisor::Schemas do
     schemas = described_class.create(instance('{"closed":{"hash":"c1","type":"object","properties":{"name":{"type":"string"}},"additionalProperties":false}}'))
     names = %w[constructor __proto__ to_s hash class default]
     result = schemas.validate("closed", names.to_h { |name| [name, 1] })
-    flattened = result.flatten
+    flattened = result.flattened
     expect(flattened.field_errors.keys).to eq(names)
     expect(flattened.field_errors.values.map(&:length)).to all(eq(1))
     expect(flattened.field_errors["__proto__"]).to eq(['Value at "__proto__" is not allowed.'])
