@@ -453,7 +453,7 @@ module FeaturevisorCLI
         elsif !schemas_gem?
           record.call("Schema specs need the featurevisor-schemas gem. Add it beside featurevisor.", "featurevisor-schemas", nil)
         else
-          issues, constraints = validate_schema(schema, assertion, datafile)
+          issues, constraints, excluded = validate_schema(schema, assertion, datafile)
           valid = issues.empty?
           if [true, false].include?(assertion[:expectedToBeValid]) && assertion[:expectedToBeValid] != valid
             message = if valid
@@ -476,6 +476,15 @@ module FeaturevisorCLI
               lines = missing.map { |issue| "       missing: #{JSON.generate(issue)}" } +
                       left.map { |issue| "       unexpected: #{JSON.generate(issue)}" }
               record.call("The issues differ from expectedIssues:\n" + lines.join("\n"), assertion[:expectedIssues], issues)
+            end
+          end
+          if assertion.key?(:expectedExcluded)
+            # Every field listed, and no other, in any order.
+            expected = (assertion[:expectedExcluded].is_a?(Array) ? assertion[:expectedExcluded] : []).map { |path| JSON.generate(path) }
+            found = excluded.map { |path| JSON.generate(path) }
+            lines = (expected - found).map { |path| "       missing: #{path}" } + (found - expected).map { |path| "       unexpected: #{path}" }
+            unless lines.empty?
+              record.call("The excluded fields differ from expectedExcluded:\n" + lines.join("\n"), assertion[:expectedExcluded], excluded)
             end
           end
           lines = constraint_lines(assertion[:expectedConstraints], constraints)
@@ -526,14 +535,40 @@ module FeaturevisorCLI
           described.merge(message: issue.message, params: issue.params)
         end
         constraints = []
-        if assertion[:expectedConstraints].is_a?(Array)
+        excluded = []
+        if assertion[:expectedConstraints].is_a?(Array) || assertion.key?(:expectedExcluded)
           view = schemas.get(schema).with_input(assertion[:value])
-          constraints = assertion[:expectedConstraints].map { |expected| constraints_at(view, expected[:path]) }
+          constraints = assertion[:expectedConstraints].map { |expected| constraints_at(view, expected[:path]) } if assertion[:expectedConstraints].is_a?(Array)
+          excluded = excluded_in(view, JSON.parse(JSON.generate(assertion[:value]))) if assertion.key?(:expectedExcluded)
         end
-        [issues, constraints]
+        [issues, constraints, excluded]
       ensure
         schemas&.close
         instance&.close
+      end
+
+      # The fields a view leaves out, as expectedExcluded lists them: for a plain object, or the root, the handle's
+      # fields in order and then the value's own keys besides them, in the value's order, each one excluded listed
+      # and nothing inside it, and what is not excluded walked when the value holds an object or a list there. A
+      # list whose handle renders as one has each row that is not null walked by its index.
+      def excluded_in(handle, value, path = [], found = [])
+        object = value.is_a?(Hash)
+        if object || path.empty?
+          keys = handle.fields.map(&:name)
+          value.each_key { |key| keys << key unless keys.include?(key) } if object
+          keys.each do |key|
+            child = handle.send(:child, key)
+            own = object ? value[key] : nil
+            if child.excluded? then found << (path + [key])
+            elsif own.is_a?(Hash) || own.is_a?(Array) then excluded_in(child, own, path + [key], found)
+            end
+          end
+        elsif value.is_a?(Array) && handle.render_as == "list"
+          value.each_with_index do |row, index|
+            excluded_in(handle.field(index.to_s), row, path + [index], found) if row.is_a?(Hash) || row.is_a?(Array)
+          end
+        end
+        found
       end
 
       # A field's constraints as a form reads them from a view: the object holding it lists them by key, so
@@ -550,10 +585,10 @@ module FeaturevisorCLI
         return {} unless found
 
         { required: found.required || nil, minLength: found.min_length, maxLength: found.max_length, min: found.min, max: found.max,
-          step: found.step, multiple: found.multiple || nil }.compact
+          step: found.step, multiple: found.multiple || nil, minItems: found.min_items, maxItems: found.max_items }.compact
       end
 
-      CONSTRAINT_MEMBERS = %i[required minLength maxLength min max step multiple].freeze
+      CONSTRAINT_MEMBERS = %i[required minLength maxLength min max step multiple minItems maxItems].freeze
 
       # How each constraint an assertion expects differs from what a form reads, one line each, with
       # undefined for one the field does not have.
