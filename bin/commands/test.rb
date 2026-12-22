@@ -449,11 +449,11 @@ module FeaturevisorCLI
                     end
           record.call(message, "datafile", nil)
         elsif !(datafile[:schemas].is_a?(Hash) && datafile[:schemas].key?(schema.to_sym))
-          record.call(%(Target "#{target || "undefined"}" does not deliver schema "#{schema}". Tag the schema for it, or list it in its includeSchemas.), schema, nil)
+          record.call(undelivered_schema_message(schema, environment, target, datafile), schema, nil)
         elsif !schemas_gem?
           record.call("Schema specs need the featurevisor-schemas gem. Add it beside featurevisor.", "featurevisor-schemas", nil)
         else
-          issues = validate_schema(schema, assertion, datafile)
+          issues, constraints = validate_schema(schema, assertion, datafile)
           valid = issues.empty?
           if [true, false].include?(assertion[:expectedToBeValid]) && assertion[:expectedToBeValid] != valid
             message = if valid
@@ -478,6 +478,10 @@ module FeaturevisorCLI
               record.call("The issues differ from expectedIssues:\n" + lines.join("\n"), assertion[:expectedIssues], issues)
             end
           end
+          lines = constraint_lines(assertion[:expectedConstraints], constraints)
+          unless lines.empty?
+            record.call("The constraints differ from expectedConstraints:\n" + lines.join("\n"), assertion[:expectedConstraints], constraints)
+          end
         end
         duration = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
         { has_error: !errors.empty?, errors: errors.empty? ? "" : errors, duration: duration }
@@ -495,18 +499,82 @@ module FeaturevisorCLI
         end
       end
 
-      # The issues a value has, as a test result shows them, without the schema key every issue repeats.
+      # Why an assertion's datafile lacks the schema it tests, for each way it can.
+      def undelivered_schema_message(schema, environment, target, datafile)
+        if target && datafile[:schemaVersion] == "2"
+          %(Target "#{target}" builds datafiles with schema "2", which carry no schemas. Test schema "#{schema}" without a target, or with one that builds schema "4".)
+        elsif target
+          %(Target "#{target}" does not deliver schema "#{schema}". Tag the schema for it, or list it in its includeSchemas.)
+        else
+          # A datafile without a target carries every schema, so this one could not be read.
+          %(The datafile#{environment.is_a?(String) && !environment.empty? ? %( for environment "#{environment}") : ""} lacks schema "#{schema}", since its file could not be read. Run lint to see why.)
+        end
+      end
+
+      # The issues a value has, as a test result shows them, without the schema key every issue repeats,
+      # and what a form reads at each field the assertion expects constraints for, under its context
+      # and sticky values.
       def validate_schema(schema, assertion, datafile)
-        instance = Featurevisor.create_featurevisor(datafile: datafile, context: assertion[:context] || {}, log_level: "fatal")
+        instance = Featurevisor.create_featurevisor(datafile: datafile, context: assertion[:context] || {},
+                                                    sticky_features: parse_sticky(assertion[:stickyFeatures]),
+                                                    sticky_variables: assertion[:stickyVariables].is_a?(Hash) ? assertion[:stickyVariables] : {},
+                                                    log_level: "fatal")
         schemas = Featurevisor::Schemas.create(instance)
-        schemas.validate(schema, assertion[:value]).issues.map do |issue|
+        issues = schemas.validate(schema, assertion[:value]).issues.map do |issue|
           described = { path: issue.path, code: issue.code }
           described[:mutation] = issue.mutation unless issue.mutation.nil?
           described.merge(message: issue.message, params: issue.params)
         end
+        constraints = []
+        if assertion[:expectedConstraints].is_a?(Array)
+          view = schemas.get(schema).with_input(assertion[:value])
+          constraints = assertion[:expectedConstraints].map { |expected| constraints_at(view, expected[:path]) }
+        end
+        [issues, constraints]
       ensure
         schemas&.close
         instance&.close
+      end
+
+      # A field's constraints as a form reads them from a view: the object holding it lists them by key, so
+      # a row's field reads its row's, and the value itself has its own.
+      def constraints_at(view, path)
+        raise ArgumentError, "A `path` in expectedConstraints is a list, such as [address, city], not #{JSON.generate(path)}." unless path.is_a?(Array)
+
+        found = if path.empty?
+                  view.render_as == "object" ? nil : view.constraints
+                elsif !path.last.is_a?(Integer)
+                  parent = path.length > 1 ? view.field(path[0...-1].join(".")) : view
+                  parent.render_as == "object" ? parent.field_constraints[path.last.to_s] : nil
+                end
+        return {} unless found
+
+        { required: found.required || nil, minLength: found.min_length, maxLength: found.max_length, min: found.min, max: found.max,
+          step: found.step, multiple: found.multiple || nil }.compact
+      end
+
+      # How each constraint an assertion expects differs from what a form reads, one line each, with
+      # undefined for one the field does not have.
+      def constraint_lines(expected, found)
+        return [] unless expected.is_a?(Array)
+
+        expected.each_with_index.flat_map do |entry, index|
+          actual = found[index] || {}
+          entry.filter_map do |member, want|
+            next if member == :path
+
+            got = actual[member]
+            got = false if member == :required && got.nil?
+            next if got == want
+
+            "       #{JSON.generate(entry[:path])} #{member}: expected #{javascript_json(want)}, found #{got.nil? ? "undefined" : javascript_json(got)}"
+          end
+        end
+      end
+
+      # JSON as JavaScript writes it, where a number that is whole has no fraction.
+      def javascript_json(value)
+        value.is_a?(Float) && value.finite? && value == value.floor ? value.to_i.to_s : JSON.generate(value)
       end
 
       # Whether an issue has every field an expected issue gives, params by JSON equality.

@@ -164,6 +164,51 @@ RSpec.describe FeaturevisorCLI::Commands::Test do
     end
   end
 
+  describe "schema assertions" do
+    let(:datafile) do
+      { schemaVersion: "4", revision: "1", segments: {}, features: {}, variables: { longestName: { type: "integer", defaultValue: 5 } },
+        schemas: { team: { hash: "t1", type: "object", required: ["name"],
+                           properties: { name: { type: "string", maxLength: { variable: "longestName" }, trim: true },
+                                         members: { type: "array", items: { type: "object", required: ["email"],
+                                                                             properties: { email: { type: "string" }, phone: { type: "string" } },
+                                                                             mutations: [{ key: "owner", conditions: "*",
+                                                                                           operations: [{ op: "appendUnique", path: ["required"], value: "phone" }] }] } } } } } }
+    end
+
+    def run(assertion)
+      described_class.new(options).send(:run_test_schema, "team", assertion, datafile)
+    end
+
+    it "reads the sticky variables an assertion gives, and the constraints of each field it expects some for" do
+      passing = run(value: { name: "  Ada  " }, expectedToBeValid: true,
+                    expectedConstraints: [{ path: ["name"], required: true, maxLength: 5 }, { path: ["members", 0, "email"], required: true }])
+      expect(passing[:has_error]).to be(false)
+      sticky = run(stickyVariables: { longestName: 2 }, value: { name: "Ada" },
+                   expectedIssues: [{ path: ["name"], code: "maxLength", params: { maxLength: 2 } }])
+      expect(sticky[:has_error]).to be(false)
+    end
+
+    it "says how the constraints differ, with undefined for one the field does not have" do
+      failing = run(value: {}, expectedConstraints: [{ path: ["name"], required: false, maxLength: 4, step: 1 }])
+      expect(failing[:errors].first[:message]).to eq(
+        "The constraints differ from expectedConstraints:\n" \
+        "       [\"name\"] required: expected false, found true\n" \
+        "       [\"name\"] maxLength: expected 4, found 5\n" \
+        "       [\"name\"] step: expected 1, found undefined"
+      )
+    end
+
+    it "says why a datafile lacks the schema, for each way it can" do
+      command = described_class.new(options)
+      expect(command.send(:undelivered_schema_message, "team", "production", "forms", { schemaVersion: "4" }))
+        .to eq('Target "forms" does not deliver schema "team". Tag the schema for it, or list it in its includeSchemas.')
+      expect(command.send(:undelivered_schema_message, "team", "production", "web", { schemaVersion: "2" }))
+        .to start_with('Target "web" builds datafiles with schema "2", which carry no schemas.')
+      expect(command.send(:undelivered_schema_message, "team", "production", nil, { schemaVersion: "4" }))
+        .to eq('The datafile for environment "production" lacks schema "team", since its file could not be read. Run lint to see why.')
+    end
+  end
+
   describe "test execution behavior" do
     it "executes every shared check fixture case with a fresh native instance" do
       fixture = JSON.parse(File.read(File.expand_path("../conformance/test-checks.json", __dir__), encoding: "UTF-8"), symbolize_names: true)
