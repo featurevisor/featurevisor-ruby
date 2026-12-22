@@ -98,11 +98,6 @@ module Featurevisor
         node.is_a?(Hash) ? node[key] : nil
       end
 
-      # Deep equality of JSON values, as the engine compares a value with one a schema holds.
-      def same_json?(first, second)
-        Values.same?(first, second)
-      end
-
       # The index of the first item that repeats an earlier one, or nil, in one pass.
       def repeated_at(list)
         seen = {}
@@ -324,10 +319,14 @@ module Featurevisor
         branch_nodes = node[:oneOf]
         branches = branch_nodes.map { |branch| compile_node(branch, resolver) }
         cached = nil
+        # Branches written in place resolve to the same nodes whatever the datafile.
+        static = branch_nodes.none? { |branch| branch.is_a?(Hash) && branch[:schema].is_a?(String) }
         # What the branches take, read each time the nodes they resolve to change, since a branch's reference can resolve to another schema.
         kinds_now = lambda do
-          nodes = branch_nodes.map { |branch| resolve_node(branch, resolver) }
           current = cached
+          next current if static && current
+
+          nodes = branch_nodes.map { |branch| resolve_node(branch, resolver) }
           next current if current && current.nodes.each_with_index.all? { |resolved, index| resolved.equal?(nodes[index]) }
 
           # Disjoint when every branch can say what it takes and no kind repeats across them.
@@ -398,7 +397,7 @@ module Featurevisor
         pattern = source && Patterns.compile(source)
         lambda do |value, run, at, rules|
           report(run, at, "format", { format: format }) if format && !Formats.matches?(format, value)
-          min_length, max_length = rules.equal?(node) ? own_lengths : lengths.call(rules)
+          min_length, max_length = rules ? lengths.call(rules) : own_lengths
           if min_length || max_length
             length = value.length
             report(run, at, "minLength", { minLength: min_length, length: length }) if min_length && length < min_length
@@ -419,13 +418,14 @@ module Featurevisor
 
       def compile_number(node)
         own_numbers = numbers_of(node)
+        # Most numbers have a bound or two and nothing else.
+        plain = own_numbers[2..].all?(&:nil?)
         lambda do |value, run, at, rules|
-          minimum, maximum, above, below, multiple = rules.equal?(node) ? own_numbers : numbers_of(rules)
+          minimum, maximum, above, below, multiple = rules ? numbers_of(rules) : own_numbers
           number = value.to_f
           report(run, at, "minimum", { minimum: minimum, value: value }) if minimum && number < minimum.to_f
           report(run, at, "maximum", { maximum: maximum, value: value }) if maximum && number > maximum.to_f
-          # Most numbers have a bound or two and nothing else.
-          next if above.nil? && below.nil? && multiple.nil?
+          next if plain && !rules
 
           report(run, at, "exclusiveMinimum", { exclusiveMinimum: above, value: value }) if above && number <= above.to_f
           report(run, at, "exclusiveMaximum", { exclusiveMaximum: below, value: value }) if below && number >= below.to_f
@@ -439,7 +439,7 @@ module Featurevisor
         items = node.key?(:items) ? compile_node(node[:items], resolver) : nil
         unique = node[:uniqueItems] == true
         lambda do |value, run, at, rules|
-          min_items, max_items = rules.equal?(node) ? own_counts : counts.call(rules)
+          min_items, max_items = rules ? counts.call(rules) : own_counts
           report(run, at, "minItems", { minItems: min_items, count: value.length }) if min_items && value.length < min_items
           report(run, at, "maxItems", { maxItems: max_items, count: value.length }) if max_items && value.length > max_items
           if unique
@@ -488,21 +488,24 @@ module Featurevisor
         fields = (properties || {}).to_h { |key, property| [key.to_s, property] }
         compiled = fields.transform_values { |property| compile_node(property, resolver) }
         # Without dependentRequired, what an object requires is the same for every value.
-        required = node[:dependentRequired].is_a?(Hash) ? nil : required_keys(node, {}).map { |key, trigger| [-key, trigger] }
+        required = node[:dependentRequired].is_a?(Hash) ? nil : required_keys(node, {}).keys.map { |key| -key }
         has_additional = node.key?(:additionalProperties)
         additional = node[:additionalProperties]
         compiled_additional = additional.is_a?(Hash) ? compile_node(additional, resolver) : nil
+        missing_key = lambda do |run, at, key, trigger|
+          field = fields[key]
+          # What does not apply is never asked for.
+          next if field.is_a?(Hash) && field[:excluded] == true
+
+          missing = missing_field(at.path + [key], at.lookup.mpath + [key], at.lookup.scopes, field, resolver)
+          report(run, missing, "required", missing_params(key, trigger))
+        end
         lambda do |value, run, at|
           # Each key required lists must be there, whatever properties holds.
-          (required || required_keys(node, value)).each do |key, trigger|
-            next if value.key?(key)
-
-            field = fields[key]
-            # What does not apply is never asked for.
-            next if field.is_a?(Hash) && field[:excluded] == true
-
-            missing = missing_field(at.path + [key], at.lookup.mpath + [key], at.lookup.scopes, field, resolver)
-            report(run, missing, "required", missing_params(key, trigger))
+          if required
+            required.each { |key| missing_key.call(run, at, key, nil) unless value.key?(key) }
+          else
+            required_keys(node, value).each { |key, trigger| missing_key.call(run, at, key, trigger) unless value.key?(key) }
           end
           value.each do |key, child|
             if compiled.key?(key)
@@ -630,7 +633,7 @@ module Featurevisor
         number = type.nil? || type == "integer" || type == "number" ? compile_number(node) : nil
         array = type.nil? || type == "array" ? compile_array(node, resolver) : nil
         object = type.nil? || type == "object" ? compile_object(node, resolver) : nil
-        lambda do |value, run, at, rules = node|
+        lambda do |value, run, at, rules = nil|
           if unknown || (type && !type_matches?(type, value))
             report(run, at, "type", { type: node[:type], received: Values.kind_of(value) })
             next

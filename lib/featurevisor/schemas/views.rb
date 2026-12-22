@@ -14,7 +14,6 @@ module Featurevisor
       Progress = Struct.new(:required, :missing)
       # The keywords that list an object's fields, so a change to one changes those fields rather than the object.
       LISTS_FIELDS = %w[required dependentRequired].freeze
-      READS_NOTHING = ->(_source) { ABSENT }
 
       module_function
 

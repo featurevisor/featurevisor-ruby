@@ -125,7 +125,9 @@ module Featurevisor
       # What is kept for a node and a kind, made by the block when there is none. Two threads can make it
       # at once, and the first to store it wins, so every caller gets the same object.
       def kept(node, kind)
-        found = @mutex.synchronize { current_caches && held(node)&.[](kind) }
+        # Read without the lock, as the SDK reads what it keeps: a hit costs a lookup, and a map being
+        # replaced or filled by another thread is never half made.
+        found = (@kept[node] || @kept_before[node])&.[](kind)
         return found unless found.nil? && block_given?
 
         made = yield

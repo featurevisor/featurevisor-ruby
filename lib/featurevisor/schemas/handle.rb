@@ -56,6 +56,7 @@ module Featurevisor
 
       def initialize(schemas, key, options = nil, steps = [], view = nil)
         @schemas = schemas
+        @store = schemas.send(:store)
         @key = key
         @options = options || {}
         @form = Messages.form_messages(@options[:messages])
@@ -389,9 +390,7 @@ module Featurevisor
         derive(:field_keys, []) { |node| Derived.field_keys(node, store) }
       end
 
-      def store
-        @schemas.send(:store)
-      end
+      attr_reader :store
 
       def result_of(value, input, read, issues)
         return Result.new(value, issues.freeze) unless issues.empty?

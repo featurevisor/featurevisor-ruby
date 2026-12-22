@@ -12,7 +12,7 @@ module Featurevisor
       Branch = Struct.new(:node, :value)
       # What a oneOf's branches led to, since a reference can lead to another schema in a later datafile,
       # what they make of it, and each variant settled, by branch index.
-      Known = Struct.new(:nodes, :found, :settled, :names)
+      Known = Struct.new(:nodes, :found, :settled, :names, :static)
       ABSENT = Values::ABSENT
 
       module_function
@@ -49,16 +49,19 @@ module Featurevisor
       def known_of(node, resolver)
         return nil unless node[:oneOf].is_a?(Array)
 
+        entry = resolver.kept(node, :variants)
+        # Branches written in place lead to the same nodes whatever the datafile, so what was found stays.
+        return entry if entry&.static
+
         nodes = node[:oneOf].map { |branch| Engine.follow_node(branch, resolver) }
         # A branch that is the node itself would be a variant of itself without end, which lint refuses.
         return nil if nodes.any? { |each| each.equal?(node) }
 
-        entry = resolver.kept(node, :variants)
         if entry.nil? || entry.nodes.each_with_index.any? { |each, index| !each.equal?(nodes[index]) }
           found = find(nodes, resolver)
           # The names of every branch's fields as text, the keys of the values asked about.
           names = found ? found.branches.flat_map { |branch| fields_of(branch.node).keys.map(&:to_s) }.to_set : nil
-          entry = resolver.keep(node, :variants, Known.new(nodes, found, {}, names))
+          entry = resolver.keep(node, :variants, Known.new(nodes, found, {}, names, node[:oneOf].none? { |branch| branch.is_a?(Hash) && branch[:schema].is_a?(String) }))
         end
         entry
       end
