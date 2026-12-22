@@ -1,5 +1,21 @@
 # Release notes
 
+## 4.4.0
+
+- What validating answers with is now the value as the rules read it. A value they read as it is comes back as it was given, a `Struct` included. One they change comes back as the hashes and arrays the gem works with, with string keys, and the value you gave never changes. Rules now read what people enter first, so a field marked `blank: absent` that holds `nil`, `NaN` or only white space counts as missing, text marked `trim: true` loses the white space around it, a field marked `excluded: true` is not there, and so is a field of a variant the value has not chosen. `parse` returns that value too. A result with issues still holds the value you gave.
+- Default messages name a field that has a `title` in the form's words, such as `Display name must be at least 2 characters long.`, where they named the path and what was found. A field without a title, and an issue at the schema's root, read as before. A message function that answers no text passes to the next message instead of being used.
+- The constraints of an integer follow its exclusive limits and multiples: `exclusiveMinimum: 0` gives a `min` of 1, and `step` is `multipleOf` where there is one. A decimal `number` keeps an exclusive limit as its `min` or `max`, and has no `step`.
+- A schema with a rule or a `format` this release does not read, which a newer package wrote, fails the value closed with a `refineError` and one `schema_keyword_unsupported` diagnostic, where those rules were ignored before. `format` reads `date`, `date-time` and `semver` only. Any other shape of text, such as an email address, is a `pattern`.
+- `before` and `after` read a date alone, such as `'2026-12-24'`, on either side, as midnight UTC of that day. They did not match one before.
+
+- Schemas read a value once before any rule sees it, so a form's rules, conditions, lookups and checks see the same thing: `excluded`, `blank` and `trim`, and a `oneOf` whose object branches share a field with a `const` in each, which is one object for the value.
+- The rules `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`, `dependentRequired`, and the format `date`, which `render_as` answers as `'date'`. A `required` issue names the key that brought it in `params[:dependentOn]`.
+- A limit, a length, a count or a list of choices can be read from an attribute, a global variable, a feature's variable or a table, with `ifMissing` for when there is no value.
+- Handles gain `starting_values(saved, context:)`, `from_form_data(data)`, `payload`, `excluded?`, `progress`, `dependents(path)`, `version` and `schema_hash`. `Featurevisor::Schemas.order_issues(issues, handle)` puts issues in the order of the form. `from_form_data` takes a hash of names to arrays of texts, as `CGI.parse` gives, or an array of name and text pairs, as `URI.decode_www_form` gives. It reads the names as posted, so it is not for the nested hashes Rack builds from names with brackets.
+- A mutation's path can go on past a `schema` reference, as `properties.guests.items.properties.contact.enum` does, and changes that use of the schema alone.
+- The scope a package's evaluation gets has `read(source)`, which answers an attribute, a global variable or a feature's variable as a condition's `valueFrom` does.
+- Schema specs in `featurevisor test` read `stickyFeatures` and `stickyVariables`, and compare `expectedConstraints`.
+
 ## 4.3.0
 
 - Every evaluation a module, an observer or a detailed getter's caller gets has a `:key`, and a package's evaluation has its own `:type`, `:key`, `:reason` and `:details`.
