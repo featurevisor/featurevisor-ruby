@@ -347,16 +347,18 @@ module Featurevisor
         Paths.join_key(at, key.to_s)
       end
 
-      # A field path joined as reads_of writes them: dots between keys, and [] after a list.
-      def join_read(at, path)
-        at.empty? ? path : "#{at}.#{path}"
+      # A dot path, as conditions and entries write the fields they read, from a node's path, written as field takes
+      # paths, a key quoted where a path would read it otherwise.
+      def join_dots(at, path)
+        path.split(".", -1).reduce(at) { |joined, key| Paths.join_key(joined, key) }
       end
 
-      # A path relative to a node, which may be the node's own or start at its items, joined to the node's.
-      def placed(at, path)
-        return at if path.empty?
+      # A path relative to a node joined to the node's, written already: dots between keys, and none before [] or a
+      # key quoted in brackets. An empty path is the node's own.
+      def join_read(at, path)
+        return at + path if at.empty? || path.empty? || path.start_with?("[")
 
-        path.start_with?("[") ? at + path : join_read(at, path)
+        "#{at}.#{path}"
       end
 
       # The fields, relative to a node, that its rules read beside the one they judge: those the conditions
@@ -371,18 +373,18 @@ module Featurevisor
 
           # A lookup's key is a field beside this one, which nothing names from the field itself.
           if owner
-            Keywords.read_keywords(current).each { |keyword| Keywords.inputs_of_source(current[keyword]) { |path| add.call(join_read(owner, path)) } }
+            Keywords.read_keywords(current).each { |keyword| Keywords.inputs_of_source(current[keyword]) { |path| add.call(join_dots(owner, path)) } }
           end
           [current[:mutations], current[:issues]].each do |list|
             next unless list.is_a?(Array)
 
             list.each do |entry|
-              Engine.inputs_of(entry.is_a?(Hash) ? entry[:conditions] : nil) { |path| add.call(join_read(at, path)) }
+              Engine.inputs_of(entry.is_a?(Hash) ? entry[:conditions] : nil) { |path| add.call(join_dots(at, path)) }
             end
           end
           # What a mutation writes reads once it matches, as what the node holds does.
           writes_of(current, resolver).each do |write|
-            visit.call(write.written.part, placed(at, write.written.at), seen, owner_of(at, write.written, owner))
+            visit.call(write.written.part, join_read(at, write.written.at), seen, owner_of(at, write.written, owner))
           end
           # What tells variants apart is read, to know which fields there are.
           variants = Variants.variants_of(current, resolver)
@@ -422,7 +424,7 @@ module Featurevisor
           before = Engine.follow_node(before, resolver)
           if path[index] == "properties" && following.is_a?(String)
             owner = at
-            at = placed(at, following)
+            at = join_key(at, following)
             before = Engine.child(Engine.child(before, :properties), following.to_sym)
             index += 2
           elsif path[index] == "items"
@@ -462,7 +464,7 @@ module Featurevisor
 
       # The object around the field an operation writes into, whose fields a lookup there reads.
       def owner_of(at, written, owner)
-        written.owner.nil? ? owner : placed(at, written.owner)
+        written.owner.nil? ? owner : join_read(at, written.owner)
       end
 
       # The names a value lists, a string, strings, or the lists of a map, for a change to what is required.
@@ -489,11 +491,11 @@ module Featurevisor
             # A change to one use of a schema comes after the schema's own, so it undoes those too.
             written.past.each do |passed|
               writes_of(passed[:node], resolver).each do |write|
-                names_in(write.operation[:value], names) if placed(passed[:at], write.written.at) == written.at && write.written.rest.first == keyword
+                names_in(write.operation[:value], names) if join_read(passed[:at], write.written.at) == written.at && write.written.rest.first == keyword
               end
             end
           end
-          return names.map { |name| placed(written.at, name) }
+          return names.map { |name| join_key(written.at, name) }
         end
         written.at.empty? ? [] : [written.at]
       end
@@ -519,7 +521,7 @@ module Featurevisor
           next unless current.is_a?(Hash)
 
           if owner
-            Keywords.read_keywords(current).each { |keyword| Keywords.inputs_of_source(current[keyword]) { |path| add.call(join_read(owner, path), at) } }
+            Keywords.read_keywords(current).each { |keyword| Keywords.inputs_of_source(current[keyword]) { |path| add.call(join_dots(owner, path), at) } }
           end
           writes = writes_of(current, resolver)
           listed = lambda do |field, keyword|
@@ -531,21 +533,21 @@ module Featurevisor
             excludes = write.written.rest.empty? || (write.written.part.is_a?(Hash) && write.written.part.key?(:excluded))
             Engine.inputs_of(write.mutation[:conditions]) do |path|
               fields.each do |field|
-                add.call(join_read(at, path), placed(at, field))
-                hides << [join_read(at, path), placed(at, field)] if excludes
+                add.call(join_dots(at, path), join_read(at, field))
+                hides << [join_dots(at, path), join_read(at, field)] if excludes
               end
             end
             # What it writes reads once the mutation matches, as what the node holds does.
-            visit.call(write.written.part, placed(at, write.written.at), seen, owner_of(at, write.written, owner))
+            visit.call(write.written.part, join_read(at, write.written.at), seen, owner_of(at, write.written, owner))
           end
           if current[:issues].is_a?(Array)
             current[:issues].each do |entry|
               next unless entry.is_a?(Hash)
 
-              target = entry[:path].is_a?(String) ? join_read(at, entry[:path]) : at
+              target = entry[:path].is_a?(String) ? join_dots(at, entry[:path]) : at
               reads = []
-              Engine.inputs_of(entry[:conditions]) { |path| reads << join_read(at, path) }
-              entry[:params].each_value { |param| Keywords.inputs_of_source(param) { |path| reads << join_read(at, path) } } if entry[:params].is_a?(Hash)
+              Engine.inputs_of(entry[:conditions]) { |path| reads << join_dots(at, path) }
+              entry[:params].each_value { |param| Keywords.inputs_of_source(param) { |path| reads << join_dots(at, path) } } if entry[:params].is_a?(Hash)
               entries << [reads, target]
             end
           end

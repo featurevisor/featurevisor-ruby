@@ -22,6 +22,8 @@ module Featurevisor
       # How many steps a name can have. A request chooses its names, and none of a form's goes deeper.
       MAX_STEPS = 256
       ABSENT = Values::ABSENT
+      # Where a name leads, with its node as a form reads its text.
+      Found = Struct.new(:node)
 
       module_function
 
@@ -206,11 +208,10 @@ module Featurevisor
 
       # Settles a value read from a form by its schema. A row of objects no input named reads as {}, so every
       # row keeps its index, while other lists close their gaps. An unchecked box reads as false, and a
-      # required list with nothing chosen as [], since neither sends anything. That holds at every depth, so
-      # an object nothing was sent for holds them too, unless it is one of the objects around it, as in a schema
-      # that references itself. An optional one is filled only when that is all it requires, so one that needs
-      # a text field stays absent. above names those objects: a schema by its hash, which a view's copies
-      # keep, and any other object by itself.
+      # required list with nothing chosen as [], since neither sends anything. That holds at every depth, so a
+      # required object nothing was sent for holds them too, unless it is one of the objects around it, as in a
+      # schema that references itself. An optional object nothing was sent for stays absent, whatever it requires.
+      # above names those objects: a schema by its hash, which a view's copies keep, and any other object by itself.
       def settle(node, value, resolver, adjust, above = [], absent = false, depth = 0)
         return value if depth > MAX_DEPTH
 
@@ -310,7 +311,7 @@ module Featurevisor
         adjust = walk.adjust
         find = lambda do |steps|
           found = Store.locate(resolver, node, placed_steps(steps, rows), nil, Store::Walk.new(walk.value, 0, adjust, false))
-          found && Struct.new(:node, :around).new(described(found.node, read, found.around), found.around)
+          found && Found.new(described(found.node, read, found.around))
         end
         entries.each do |name, raw|
           steps = Paths.parse_known(name, MAX_STEPS)

@@ -602,7 +602,7 @@ module FeaturevisorCLI
         found = if path.empty?
                   view.render_as == "object" ? nil : view.constraints
                 elsif !path.last.is_a?(Integer)
-                  parent = path.length > 1 ? view.field(Featurevisor::Schemas.format_path(path[0...-1])) : view
+                  parent = path.length > 1 ? view.field(Featurevisor::Schemas::Issue.of(path[0...-1], '', '').field) : view
                   parent.render_as == "object" ? parent.field_constraints[path.last.to_s] : nil
                 end
         return {} unless found

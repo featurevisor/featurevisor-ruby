@@ -371,12 +371,6 @@ module Featurevisor
       ranked.sort_by { |_issue, index, rank| [rank, index] }.map(&:first)
     end
 
-    # A path of keys and indexes as a field name with dots, such as items.0.name, with a key a path would read otherwise
-    # quoted in brackets as a JSON string, labels["member.joined"], so field reads it back as the same field.
-    def self.format_path(path)
-      Paths.format_path(path)
-    end
-
     # Schemas for the instance create_featurevisor returns. Pass a child's context to validate instead of a child.
     def self.create(f, messages: nil, translate: nil)
       Instance.new(f, messages: messages, translate: translate)

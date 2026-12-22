@@ -107,8 +107,12 @@ RSpec.describe "Featurevisor::Schemas round two" do
   end
 
   it "quotes a key a path would read otherwise in the path it writes" do
-    expect(schemas_module.format_path(["labels", "member.joined"])).to eq('labels["member.joined"]')
-    expect(schemas_module.format_path(["items", 2, "name"])).to eq("items.2.name")
-    expect(schemas_module.format_path(["labels", "2024"])).to eq('labels["2024"]')
+    written = ->(path) { schemas_module::Issue.of(path, "", "").field }
+    expect(written.call(["labels", "member.joined"])).to eq('labels["member.joined"]')
+    expect(written.call(["items", 2, "name"])).to eq("items.2.name")
+    expect(written.call(["labels", "2024"])).to eq('labels["2024"]')
+    # As JavaScript quotes them, so no port writes a key differently.
+    { "a.b&c" => '["a.b&c"]', "a.<b>" => '["a.<b>"]', "a./b" => '["a./b"]', "é.ü" => '["é.ü"]', "a.\u2028b" => "[\"a.\u2028b\"]",
+      "a.\x7fb" => "[\"a.\x7fb\"]", "a.\nb" => '["a.\nb"]', "a.\x01b" => '["a.\u0001b"]' }.each { |key, text| expect(written.call([key])).to eq(text) }
   end
 end
