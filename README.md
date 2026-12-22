@@ -697,7 +697,7 @@ The examples validate `signUp` as [Test the rules](https://featurevisor.com/docs
 The schemas package is a separate gem, released with the same version as the SDK:
 
 ```ruby
-gem 'featurevisor-schemas', '~> 4.3'
+gem 'featurevisor-schemas', '~> 4.4'
 ```
 
 Create it from the SDK instance, never from a child. Call it `s`, as the SDK instance is `f`:
@@ -1487,7 +1487,7 @@ The build produces `featurevisor-VERSION.gem`, `featurevisor-schemas-VERSION.gem
 
 ### Releasing
 
-The next release is `4.3.0` for all three gems. Keep both Gemfile lockfiles aligned with the shared version. Run `make test`, `make test-base` and `make build` before tagging. The artefact check verifies the provider's exact dependency on the base gem and their separate contents.
+The next release is `4.4.0` for all three gems. Keep both Gemfile lockfiles aligned with the shared version. Run `make test`, `make test-base` and `make build` before tagging. The artefact check verifies the provider's exact dependency on the base gem and their separate contents.
 
 - Update the shared version in `lib/featurevisor/version.rb`
 - Run `bundle install`
