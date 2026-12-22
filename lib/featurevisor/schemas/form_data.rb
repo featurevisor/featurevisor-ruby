@@ -257,7 +257,7 @@ module Featurevisor
             inner = places_of(value.by_index[index])
             at[index] = inner if inner
           end
-          return { rows: { order: order, at: at } }
+          return { rows: { place: order.each_with_index.to_h, at: at } }
         end
         return nil unless value.is_a?(Hash)
 
@@ -280,7 +280,7 @@ module Featurevisor
             step
           when :index
             rows = at && at[:rows]
-            position = rows ? rows[:order].index(step.index) : nil
+            position = rows ? rows[:place][step.index] : nil
             at = rows ? rows[:at][step.index] : nil
             if position.nil? then Paths::ITEMS
             elsif position == step.index then step
