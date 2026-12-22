@@ -46,7 +46,8 @@ module Featurevisor
       # How often defaults are read again under what they gave. Two that depend on each other never settle.
       MAX_STARTING_ROUNDS = 10
       ABSENT = Values::ABSENT
-      private_constant :NO_ISSUES, :NO_MATCH, :NO_READ, :NO_PROGRESS, :MAX_STARTING_ROUNDS, :View, :Shared, :Located, :Described
+      ROOT = Engine.lookup([], []).freeze
+      private_constant :NO_ISSUES, :NO_MATCH, :NO_READ, :NO_PROGRESS, :ROOT, :MAX_STARTING_ROUNDS, :View, :Shared, :Located, :Described
 
       # The schema's key, such as "signUp".
       attr_reader :key
@@ -520,6 +521,11 @@ module Featurevisor
         return nil unless root
 
         reading = run.reading
+        # A schema's own value, outside a view and with nothing that always applies, is the node itself.
+        if @steps.empty? && @view.nil? && reading.nil? && !store.always_changes?(@key)
+          return Located.new(store.compile(root.first), root.first, ROOT, false, nil, nil, false, value, value)
+        end
+
         inside = @view ? @steps[@view.start..] : []
         values = @view && read_view(root.first, Views.place(@view.values, inside, value), reading)
         walk = @view ? Store::Walk.new(values, @view.start, Views.adjuster(run.match, store, true), false) : plain_walk

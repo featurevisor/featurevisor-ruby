@@ -10,6 +10,9 @@ module Featurevisor
     module Values
       ABSENT = Featurevisor::Conditions.missing_value
 
+      # How deep two values are compared and read as text. Past it they are the same.
+      MAX_TEXT_DEPTH = 1024
+
       module_function
 
       def number?(value)
@@ -34,7 +37,9 @@ module Featurevisor
       end
 
       # Deep equality of JSON values: arrays item by item, objects key by key in any order, numbers as doubles.
-      def same?(first, second)
+      # Deeper than any schema reads two values are the same, so a hostile one cannot run the stack out.
+      def same?(first, second, depth = 0)
+        return true if depth > MAX_TEXT_DEPTH
         return first.nil? && second.nil? if first.nil? || second.nil?
         return boolean?(second) && first == second if boolean?(first)
         return number?(second) && first.to_f == second.to_f if number?(first)
@@ -42,12 +47,12 @@ module Featurevisor
         case first
         when String then second.is_a?(String) && first == second
         when Array
-          second.is_a?(Array) && first.length == second.length && first.each_with_index.all? { |item, index| same?(item, second[index]) }
+          second.is_a?(Array) && first.length == second.length && first.each_with_index.all? { |item, index| same?(item, second[index], depth + 1) }
         when Hash
           return false unless second.is_a?(Hash) && first.length == second.length
 
           other = second.transform_keys(&:to_s)
-          first.all? { |key, item| other.key?(key.to_s) && same?(item, other[key.to_s]) }
+          first.all? { |key, item| other.key?(key.to_s) && same?(item, other[key.to_s], depth + 1) }
         else false
         end
       end
@@ -155,9 +160,6 @@ module Featurevisor
       def blank_text?(text)
         ONLY_SPACE.match?(text)
       end
-
-      # How deep canonical text reads a value. Past it two values are the same, so a hostile one cannot run the stack out.
-      MAX_TEXT_DEPTH = 1024
 
       # A value as text that two values share when same? calls them the same, so a repeat in a long list is found in one pass.
       def text_of(value, depth = 0)

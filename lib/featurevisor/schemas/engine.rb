@@ -9,7 +9,7 @@ module Featurevisor
       # One validation: where issues go and how they are worded.
       class Run
         attr_reader :schema, :sources, :issues, :match, :read
-        attr_accessor :translate, :failed, :shapes, :trial, :depth, :reading
+        attr_accessor :translate, :failed, :trial, :depth, :reading
 
         # match answers conditions in the schema's package evaluation, with the context its modules leave,
         # and read what a keyword or an entry's param names, in the same evaluation.
@@ -22,12 +22,16 @@ module Featurevisor
           @issues = []
           @trial = trial
           @failed = false
-          # The paths of the issues of shape found so far, which hold back the issues entries that read them.
-          @shapes = []
+          @shapes = nil
           # How many references the walk follows at this point, which only a value nested as deep can need.
           @depth = depth
           # How the value is read, for a schema that does not read every value as given.
           @reading = reading
+        end
+
+        # The paths of the issues of shape found so far, which hold back the issues entries that read them.
+        def shapes
+          @shapes ||= []
         end
 
         # A run that only notes whether a branch fails, without wording anything.
@@ -385,20 +389,16 @@ module Featurevisor
         Values.number?(node[key]) ? node[key] : nil
       end
 
-      # What a type's rules take from a node, worked out once for the node itself and again for a copy that holds what it read.
-      def of_rules(node)
-        own = yield(node)
-        ->(rules) { rules.equal?(node) ? own : yield(rules) }
-      end
-
       def compile_string(node, resolver)
-        lengths = of_rules(node) { |rules| [number_keyword(rules, :minLength), number_keyword(rules, :maxLength)] }
+        # What the rules take from the node is worked out once, and again for a copy that holds what it read.
+        lengths = ->(rules) { [number_keyword(rules, :minLength), number_keyword(rules, :maxLength)] }
+        own_lengths = lengths.call(node)
         format = node[:format]
         source = node[:pattern].is_a?(String) ? node[:pattern] : nil
         pattern = source && Patterns.compile(source)
         lambda do |value, run, at, rules|
           report(run, at, "format", { format: format }) if format && !Formats.matches?(format, value)
-          min_length, max_length = lengths.call(rules)
+          min_length, max_length = rules.equal?(node) ? own_lengths : lengths.call(rules)
           if min_length || max_length
             length = value.length
             report(run, at, "minLength", { minLength: min_length, length: length }) if min_length && length < min_length
@@ -418,12 +418,15 @@ module Featurevisor
       end
 
       def compile_number(node)
-        numbers = of_rules(node) { |rules| numbers_of(rules) }
+        own_numbers = numbers_of(node)
         lambda do |value, run, at, rules|
-          minimum, maximum, above, below, multiple = numbers.call(rules)
+          minimum, maximum, above, below, multiple = rules.equal?(node) ? own_numbers : numbers_of(rules)
           number = value.to_f
           report(run, at, "minimum", { minimum: minimum, value: value }) if minimum && number < minimum.to_f
           report(run, at, "maximum", { maximum: maximum, value: value }) if maximum && number > maximum.to_f
+          # Most numbers have a bound or two and nothing else.
+          next if above.nil? && below.nil? && multiple.nil?
+
           report(run, at, "exclusiveMinimum", { exclusiveMinimum: above, value: value }) if above && number <= above.to_f
           report(run, at, "exclusiveMaximum", { exclusiveMaximum: below, value: value }) if below && number >= below.to_f
           report(run, at, "multipleOf", { multipleOf: multiple, value: value }) if multiple && !(number % multiple.to_f).zero?
@@ -431,11 +434,12 @@ module Featurevisor
       end
 
       def compile_array(node, resolver)
-        counts = of_rules(node) { |rules| [number_keyword(rules, :minItems), number_keyword(rules, :maxItems)] }
+        counts = ->(rules) { [number_keyword(rules, :minItems), number_keyword(rules, :maxItems)] }
+        own_counts = counts.call(node)
         items = node.key?(:items) ? compile_node(node[:items], resolver) : nil
         unique = node[:uniqueItems] == true
         lambda do |value, run, at, rules|
-          min_items, max_items = counts.call(rules)
+          min_items, max_items = rules.equal?(node) ? own_counts : counts.call(rules)
           report(run, at, "minItems", { minItems: min_items, count: value.length }) if min_items && value.length < min_items
           report(run, at, "maxItems", { maxItems: max_items, count: value.length }) if max_items && value.length > max_items
           if unique
@@ -540,8 +544,7 @@ module Featurevisor
         return compile_reference(node, resolver) if node[:schema].is_a?(String)
         return compile_one_of(node, resolver) if node[:oneOf].is_a?(Array)
 
-        of_type = compile_typed(node, resolver)
-        own = ->(value, run, at) { of_type.call(value, run, at, node) }
+        own = of_type = compile_typed(node, resolver)
         # A listed timestamp must still be one, so its typed rules run after the value matches.
         typed = node[:format] == "date-time" ? own : nil
         if node.key?(:const)
@@ -627,7 +630,7 @@ module Featurevisor
         number = type.nil? || type == "integer" || type == "number" ? compile_number(node) : nil
         array = type.nil? || type == "array" ? compile_array(node, resolver) : nil
         object = type.nil? || type == "object" ? compile_object(node, resolver) : nil
-        lambda do |value, run, at, rules|
+        lambda do |value, run, at, rules = node|
           if unknown || (type && !type_matches?(type, value))
             report(run, at, "type", { type: node[:type], received: Values.kind_of(value) })
             next
