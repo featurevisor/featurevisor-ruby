@@ -1,5 +1,6 @@
 require "featurevisor-schemas"
 require "json"
+require "benchmark"
 
 module SchemasSpecHelpers
   # JSON text with keys sorted and numbers by value, so values compare by what they mean.
@@ -135,6 +136,73 @@ RSpec.describe "Featurevisor::Schemas on a built datafile" do
         expect(canonical(handle.from_form_data(by_name))).to eq(canonical(form["value"])), "form #{index} by name"
       end
     end
+  end
+
+  it "writes issues and flattens them as JSON the way JavaScript does" do
+    expected["cases"].each do |test_case|
+      result = schemas_for(datafile, test_case["context"]).validate(test_case["schema"], test_case["value"])
+      expect(canonical(JSON.parse(JSON.generate(result.issues)))).to eq(canonical(test_case["issues"])), test_case["schema"]
+      expect(canonical(JSON.parse(result.flatten.to_json))).to eq(canonical(test_case["flattened"])), test_case["schema"]
+    end
+  end
+
+  it "reads a raw urlencoded body as JavaScript does" do
+    expected["forms"].each_with_index do |form, index|
+      handle = schemas_for(datafile).get(form["schema"])
+      expect(canonical(handle.from_form_data(form["body"]))).to eq(canonical(form["value"])), "body #{index}"
+    end
+    expect { schemas_for(datafile).get("subscription").from_form_data(5) }.to raise_error(ArgumentError, /raw urlencoded body/)
+  end
+
+  it "merges a server's issues, orders and flattens them as JavaScript does" do
+    expected["merged"].each do |entry|
+      schemas = schemas_for(datafile)
+      own = entry["extra"].map { |extra| Featurevisor::Schemas::Issue.of(extra["path"], extra["code"], extra["message"]) }
+      handle = schemas.get(entry["schema"]).with_input(entry["value"])
+      ordered = Featurevisor::Schemas.order_issues(own + schemas.validate(entry["schema"], entry["value"]).issues, handle)
+      expect(ordered.map { |issue| [issue.path, issue.code] }).to eq(entry["ordered"]), entry["schema"]
+      expect(canonical(JSON.parse(Featurevisor::Schemas.flatten_issues(ordered).to_json))).to eq(canonical(entry["flattened"]))
+    end
+  end
+
+  it "judges a field far past the end of a list alone, and at once" do
+    expected["farIndexes"].each do |entry|
+      field = schemas_for(datafile).get(entry["schema"]).with_input(entry["input"]).field(entry["field"])
+      result = nil
+      expect(Benchmark.realtime { result = field.validate(entry["value"]) }).to be < 1
+      expect(canonical(JSON.parse(JSON.generate(result.issues)))).to eq(canonical(entry["issues"])), entry["field"]
+    end
+  end
+
+  it "ends wording with the application's translate as JavaScript does" do
+    expected["translations"].each do |entry|
+      translate = ->(issue, _info) { issue.code == "required" ? nil : "#{issue.code}|#{issue.message}" }
+      schemas = Featurevisor::Schemas.create(Featurevisor.create_featurevisor(datafile: datafile, log_level: "fatal"), translate: translate)
+      messages = schemas.validate(entry["schema"], entry["value"]).issues.map(&:message)
+      expect(messages.sort).to eq(entry["messages"].sort), entry["schema"]
+    end
+  end
+
+  it "reads each datafile set with the same revision through one handle kept from the start" do
+    first = expected["updates"].first
+    f = Featurevisor.create_featurevisor(datafile: JSON.generate(first["datafile"]), log_level: "fatal")
+    handle = Featurevisor::Schemas.create(f).get(first["schema"])
+    expected["updates"].each_with_index do |step, index|
+      f.set_datafile(JSON.generate(step["datafile"])) unless index.zero?
+      result = handle.validate(step["value"])
+      expect(canonical(JSON.parse(JSON.generate(result.issues)))).to eq(canonical(step["issues"])), "update #{index}"
+    end
+  end
+
+  it "names the issue codes and render kinds the fixture lists, no more and no fewer" do
+    expect(Featurevisor::Schemas::IssueCode::ALL.sort).to eq(expected["codes"]["issues"].sort)
+    expect(Featurevisor::Schemas::RenderAs::ALL.sort).to eq(expected["codes"]["renderAs"].sort)
+  end
+
+  it "lists keys in code point order" do
+    f = Featurevisor.create_featurevisor(datafile: JSON.generate(schemaVersion: "4", revision: "1", segments: {}, features: {}, variables: {},
+                                                                 schemas: { "é" => { type: "string" }, "z" => { type: "string" }, "😀" => { type: "string" }, "B" => { type: "string" } }), log_level: "fatal")
+    expect(Featurevisor::Schemas.create(f).keys).to eq(["B", "z", "é", "😀"])
   end
 
   it "describes fields as JavaScript does" do

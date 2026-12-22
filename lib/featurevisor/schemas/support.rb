@@ -144,10 +144,22 @@ module Featurevisor
 
       module_function
 
+      # A form's messages by field, as a schema's messages are written: a key that holds a message is an issue
+      # code, and a key that holds a map is a field path, read as field reads one. So "address.city" written out
+      # and address with city inside it word the same field, and an item is [] at any index.
       def form_messages(messages)
-        (messages || {}).each_with_object({}) do |(field, codes), by_path|
-          (by_path[Paths.message_path(field.to_s).join(SEPARATOR)] ||= {}).merge!(codes.transform_keys(&:to_s))
+        by_path = {}
+        add = lambda do |prefix, map|
+          map.each do |name, entry|
+            if entry.is_a?(Hash)
+              add.call(prefix + Paths.message_path(name.to_s), entry)
+            else
+              (by_path[prefix.join(SEPARATOR)] ||= {})[name.to_s] = entry
+            end
+          end
         end
+        add.call([], messages || {})
+        by_path
       end
 
       def navigate(messages, steps, from)

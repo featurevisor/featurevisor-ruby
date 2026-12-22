@@ -94,4 +94,26 @@ RSpec.describe "Featurevisor::Schemas API" do
     expect(result.valid?).to be(true)
     expect(symbols).to eq(displayName: "Ada", accountType: "personal")
   end
+
+  it "words a field the same from a form's messages written out or nested" do
+    schemas = { s: { hash: "h", type: "object",
+                     properties: { address: { type: "object", properties: { city: { type: "string", minLength: 3 } } },
+                                   rows: { type: "array", items: { type: "object", properties: { name: { type: "string", minLength: 3 } } } } } } }
+    f = Featurevisor.create_featurevisor(datafile: JSON.generate(schemaVersion: "4", revision: "1", segments: {}, features: {}, variables: {}, schemas: schemas), log_level: "fatal")
+    s = Featurevisor::Schemas.create(f)
+    value = { "address" => { "city" => "a" }, "rows" => [{ "name" => "b" }, { "name" => "c" }] }
+    flat = s.get("s", messages: { "address.city" => { minLength: "Flat city" }, "rows[].name" => { minLength: "Flat row" } })
+    nested = s.get("s", messages: { address: { city: { minLength: "Flat city" } }, rows: { "[]": { name: { minLength: "Flat row" } } } })
+    mixed = s.get("s", messages: { address: { "city" => { minLength: "Flat city" } }, "rows.[].name" => { minLength: "Flat row" } })
+    wanted = ["Flat city", "Flat row", "Flat row"]
+    [flat, nested, mixed].each { |handle| expect(handle.validate(value).issues.map(&:message).sort).to eq(wanted.sort) }
+  end
+
+  it "reads a raw body in the order posted, with plus signs, bad escapes and bytes that are not UTF-8" do
+    f = Featurevisor.create_featurevisor(datafile: JSON.generate(schemaVersion: "4", revision: "1", segments: {}, features: {}, variables: {},
+                                                                 schemas: { s: { hash: "h", type: "object", properties: { a: { type: "string" }, b: { type: "string" }, c: { type: "string" } } } }), log_level: "fatal")
+    handle = Featurevisor::Schemas.create(f).get("s")
+    expect(handle.from_form_data("a=x+y&&b=%zz%41&c=%FF")).to eq("a" => "x y", "b" => "%zzA", "c" => "\uFFFD")
+    expect { handle.from_form_data(nil) }.to raise_error(ArgumentError)
+  end
 end

@@ -19,11 +19,33 @@ module Featurevisor
 
       module_function
 
-      # The names and texts, in the order given: a hash of names to lists of texts, as CGI.parse gives, or a
-      # list of name and text pairs, as URI.decode_www_form gives, which keeps the order a browser posted.
+      # The names and texts, in the order given: a hash of names to lists of texts, as CGI.parse gives, a list of
+      # name and text pairs, as URI.decode_www_form gives, which keeps the order a browser posted, or the raw
+      # application/x-www-form-urlencoded body as text, read in the order it was posted.
       def entries_of(data)
-        pairs = data.is_a?(Hash) ? data.flat_map { |name, texts| Array(texts).map { |text| [name, text] } } : data.to_a
+        pairs = case data
+                when Hash then data.flat_map { |name, texts| Array(texts).map { |text| [name, text] } }
+                when String then body_pairs(data)
+                when Array then data
+                else
+                  raise ArgumentError, "from_form_data takes a hash of names to lists of texts, a list of name and text pairs or a raw urlencoded body, not #{data.class}"
+                end
         pairs.map { |name, text| [Values.text(name.to_s), Values.text(text.to_s)] }
+      end
+
+      # The pairs of a raw urlencoded body, decoded as a browser's URLSearchParams does: a plus is a space, a bad
+      # escape stays as written, bytes that are not UTF-8 read as U+FFFD, and an empty pair names no field.
+      def body_pairs(body)
+        body.b.split("&").filter_map do |pair|
+          next if pair.empty?
+
+          name, text = pair.split("=", 2)
+          [decode_body(name), decode_body(text || "")]
+        end
+      end
+
+      def decode_body(text)
+        text.tr("+", " ").gsub(/%\h\h/n) { |escape| escape[1, 2].hex.chr }.force_encoding(Encoding::UTF_8).scrub("\uFFFD")
       end
 
       # The one kind every listed value has, so enum: [1, 2] reads as a number, or nil.
