@@ -752,8 +752,11 @@ module Featurevisor
           list_title = list && Engine.title_of(list.node, store)
           break if list_title
         end
+        # An optional object the input does not hold, or that holds no values once read, asks for none of
+        # its fields, as validating the whole input does not.
+        required = field.required && !(placed && inside.length > 1 && field.around.equal?(ABSENT))
         Located.new(store.compile(node), node, Engine.lookup(field.mpath, field.scopes, nil, nil, list_title,
-                                                          @steps.last&.kind == :key && field.mpath.last == "*" ? @steps.last.key : nil), field.required, field.dependent_on,
+                                                          @steps.last&.kind == :key && field.mpath.last == "*" ? @steps.last.key : nil), required, field.dependent_on,
                     field.around, field.excluded, read, root_view? ? values : read, whole)
       end
 
@@ -780,8 +783,8 @@ module Featurevisor
           end
         else
           located.validate.call(located.value, run, Engine::Position.new([], located.lookup, located.around))
-          entries_around(located.whole, run) if located.whole
         end
+        entries_around(located.whole, run) if located && !located.excluded && located.whole
         # Last, once mutations have named their issues.
         Engine.translate(run)
         located
