@@ -15,7 +15,7 @@
 - Handles gain `starting_values(saved, context:)`, `from_form_data(data)`, `payload`, `excluded?`, `progress`, `dependents(path)`, `version` and `schema_hash`. `Featurevisor::Schemas.order_issues(issues, handle)` puts issues in the order of the form. `from_form_data` takes a hash of names to arrays of texts, as `CGI.parse` gives, or an array of name and text pairs, as `URI.decode_www_form` gives. It reads the names as posted, so it is not for the nested hashes Rack builds from names with brackets.
 - A mutation's path can go on past a `schema` reference, as `properties.guests.items.properties.contact.enum` does, and changes that use of the schema alone.
 - The scope a package's evaluation gets has `read(source)`, which answers an attribute, a global variable or a feature's variable as a condition's `valueFrom` does.
-- Issues, flattened issues, constraints, choices and progress write JSON as JavaScript's do, through `as_json` and `to_json`, so `render json: result.flatten` sends `formErrors` and `fieldErrors`. Readers stay snake case and `to_h` is as it was.
+- Issues, flattened issues, constraints, choices and progress write JSON as JavaScript's do, through `as_json` and `to_json`, so `render json: result.flattened` sends `formErrors` and `fieldErrors`. Readers stay snake case and `to_h` is as it was.
 - `Featurevisor::Schemas.flatten_issues(issues)` flattens any list of issues, and `Featurevisor::Schemas::Issue.of(path, code, message)` builds one of your own, to order with `order_issues` and flatten with the schema's.
 - `Featurevisor::Schemas::IssueCode` and `Featurevisor::Schemas::RenderAs` hold the codes and render names as constants. The strings on the wire are the same.
 - A handle's `searchable?` is now `can_search?`, as `canSearch` is in JavaScript.
@@ -27,6 +27,7 @@
 - `from_form_data` also reads a raw `application/x-www-form-urlencoded` body as a string, in the order posted, decoded as a browser's `URLSearchParams` does. Any other input raises `ArgumentError`.
 - `s.keys` lists schemas in name order by code point, and the datafile conformance test runs the fixture's new sections: issues and flattened issues as JSON, raw bodies, merged and ordered issues, far indexes, translations, datafile updates with one revision and the code constants.
 - The README's Schemas section follows the JavaScript page's sections in its order, with one running example, `signUp`, a Params column, the `render_as` table, one table of schema diagnostics and the bounds in one place.
+- Breaking, in the experimental schemas package: its public names are JavaScript's. `Featurevisor::Schemas::ValidationError` is now `Error`, `Constraints` is `FieldConstraints`, `SchemaOption` is `Option`, `Flattened` is `FlattenedIssues`, and `Progress` is public as `Featurevisor::Schemas::Progress`. `flatten` on a result and on an error is now `flattened`, as JavaScript's getter is. `Featurevisor::Schemas.flatten_issues` stays as the one way to flatten a list. The main SDK is not changed.
 - Schema specs in `featurevisor test` read `stickyFeatures` and `stickyVariables`, and compare `expectedConstraints`.
 
 ## 4.3.0

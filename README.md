@@ -730,14 +730,14 @@ end
 - `s.validate(key, value)` returns a result with its `issues` and its `value`. It never coerces, fills defaults or strips keys the schema allows.
 - `value` is [what was checked](https://featurevisor.com/docs/schemas/#send-what-was-checked), the value as the rules [read it](https://featurevisor.com/docs/schemas/#read-what-people-enter): without what is empty or left out, and with text trimmed. A value they read as it is comes back as it was given, a `Struct` included. One they change comes back as the hashes and arrays the gem works with, with string keys, and the value you gave never changes. A result with issues holds the value you gave.
 - `s.valid?(key, value)` returns a boolean, where you need no value back.
-- `s.parse(key, value)` returns that same `value`, or raises `Featurevisor::Schemas::ValidationError`, for a controller or a script that wants a value or a stop.
+- `s.parse(key, value)` returns that same `value`, or raises `Featurevisor::Schemas::Error`, for a controller or a script that wants a value or a stop.
 - All three take `context:`, merged over the instance's, for the [conditions](https://featurevisor.com/docs/schemas/mutations/#read-the-context) a schema's rules read.
 - A validation runs as the schema's own evaluation, through every [module](#modules) phase, with `type` `schema` and the schema's `key`. Context a module adds reaches every condition, as it does for flags. Its `:reason` is `valid`, `invalid` or `schema_not_found`, and its `:details` hold `valid`, the schema's `hash` and each issue by its `path`, `code` and `mutation`, never a value or a message, all frozen. The validation follows what `after_evaluation` returns: `valid` passes the value, and `error`, or `invalid` with no issues, fails it closed with one `refineError`, worded like any other issue. A condition that fails, such as one reading a dependency cycle, fails the value closed too. Describing a field, its constraints and choices, is a read that nothing observes.
 - `s.keys` lists the schemas the datafile has, in name order by code point, and `s.key?(key)` says whether it has one.
 
 A key the datafile does not have [fails closed](#when-validation-fails-closed): every value fails, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `warn`, once until the next datafile, for each key. A target that forgot to deliver a schema is noticed rather than letting everything through. A field the schema lacks reports its `schemaNotFound` issue alone, since the schema is there. `s.get` keeps no handle for a key the datafile lacks.
 
-A `ValidationError` has the schema's key in `schema`, its `issues` and `flatten`, the issues by field, so one handler answers every bad request:
+A `Featurevisor::Schemas::Error` has the schema's key in `schema`, its `issues` and `flattened`, the issues by field, so one handler answers every bad request:
 
 ```ruby
 class SignUpsController < ApplicationController
@@ -745,8 +745,8 @@ class SignUpsController < ApplicationController
     value = s.parse('signUp', params.to_unsafe_h)
 
     render json: create_account(value)
-  rescue Featurevisor::Schemas::ValidationError => error
-    render json: error.flatten, status: :bad_request
+  rescue Featurevisor::Schemas::Error => error
+    render json: error.flattened, status: :bad_request
   end
 end
 ```
@@ -790,17 +790,17 @@ Params keys are JavaScript's, since issues write the same JSON, and they are sym
 
 A `required` issue's path is the missing key's, and an `additionalProperties` issue's is the extra key's, so a form shows both beside the field they are about. Where several keys bring a `required` one, the first by name, in order of code points, is named.
 
-`flatten` on a result, and on a `ValidationError`, groups the messages by field, in the shape of Zod's `flattenError`, for showing them without a form library:
+`flattened` on a result, and on an `Error`, groups the messages by field, in the shape of Zod's `flattenError`, for showing them without a form library:
 
 ```ruby
-result.flatten.to_h
+result.flattened.to_h
 # { form_errors: [], field_errors: { 'displayName' => ['Use at least 2 characters'] } }
 
-result.flatten.as_json
+result.flattened.as_json
 # { 'formErrors' => [], 'fieldErrors' => { 'displayName' => ['Use at least 2 characters'] } }
 ```
 
-Issues, flattened issues, constraints, choices and progress write JSON as JavaScript's do, with `as_json` and `to_json`, so `render json: result.flatten` sends `formErrors` and `fieldErrors`. A result is not JSON itself, since its `value` is yours: `as_json` on one gives Standard Schema's `{ 'value' => ... }` when it passes and `{ 'issues' => [...] }` when it does not. Readers stay snake case, and `to_h` is as it was.
+Issues, `FlattenedIssues`, `FieldConstraints`, `Option` and `Progress` write JSON as JavaScript's do, with `as_json` and `to_json`, so `render json: result.flattened` sends `formErrors` and `fieldErrors`. A result is not JSON itself, since its `value` is yours: `as_json` on one gives Standard Schema's `{ 'value' => ... }` when it passes and `{ 'issues' => [...] }` when it does not. Readers stay snake case, and `to_h` is as it was.
 
 Validation promises no order. `Featurevisor::Schemas.order_issues` sorts issues as people read the form, by a handle's fields in their [order](#read-annotations), for a summary at the top or for focusing the first field with one:
 
@@ -860,7 +860,7 @@ Form libraries validate an empty field by passing no value, and Ruby has none ap
 
 Before the datafile has arrived, or when its target does not deliver the schema, `schema_hash` is `nil`, so a form can wait for it. It is not named `hash`, since every Ruby object has a `hash` that must be a number.
 
-`Result#flatten`, `Issue#field`, `Constraints#attributes`, `SchemaOption#title` and `info.read(path)` in a check are this SDK's conveniences, which JavaScript does not have.
+The types are named as JavaScript names them, without the `Schema` prefix the module already says: `Result`, `Issue`, `Option`, `Progress`, `Handle`, `FieldConstraints`, `FlattenedIssues` and `Error`. `Issue#field`, `FieldConstraints#attributes`, `Option#title` and `info.read(path)` in a check are this SDK's conveniences, which JavaScript does not have.
 
 ### Read constraints and choices
 
@@ -1188,7 +1188,7 @@ Rack and Rails parse names with brackets, such as `items[][name]`, into nested h
 
 ### Validate on the server
 
-`parse` answers a request with the value as the rules read it, or a `ValidationError`, whose `flatten` gives the issues by field, as [Create a schemas instance](#create-a-schemas-instance) showed. The handler gets [what was checked](https://featurevisor.com/docs/schemas/#send-what-was-checked), without any field the schema leaves out, whatever the request sent.
+`parse` answers a request with the value as the rules read it, or an `Error`, whose `flattened` gives the issues by field, as [Create a schemas instance](#create-a-schemas-instance) showed. The handler gets [what was checked](https://featurevisor.com/docs/schemas/#send-what-was-checked), without any field the schema leaves out, whatever the request sent.
 
 A rule changed in your project reaches the browser and the server at their next datafile, so the two never disagree. A schema's conditions read the instance's context, which has no request in it. So a schema whose conditions read who is asking, such as `longerNames` reading `plan`, needs the request's context: pass it as `context:` of `parse`, as `s.parse('signUp', body, context: { plan: current_user.plan })`.
 
