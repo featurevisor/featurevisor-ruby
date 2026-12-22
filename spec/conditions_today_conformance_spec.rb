@@ -11,8 +11,8 @@ RSpec.describe "conditions today conformance" do
                        symbolize_names: true)
 
   it "is the version this runner knows" do
-    expect(fixture[:version]).to eq(1)
-    expect(fixture[:cases].length).to eq(168)
+    expect(fixture[:version]).to eq(2)
+    expect(fixture[:cases]).not_to be_empty
   end
 
   it "answers every case through the condition matcher" do

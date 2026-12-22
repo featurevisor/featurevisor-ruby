@@ -28,7 +28,7 @@ RSpec.describe "package conditions conformance" do
 
   it "is the version this runner knows" do
     expect(fixture[:kind]).to eq("featurevisor.sdk-package-conditions")
-    expect(fixture[:schemaVersion]).to eq(2)
+    expect(fixture[:schemaVersion]).to eq(3)
     expect(fixture[:cases]).not_to be_empty
   end
 
@@ -103,6 +103,37 @@ RSpec.describe "package conditions conformance" do
           expect(reports).to eq(test_case[:reports] || [])
         end
       end
+    end
+  end
+
+  # What a package's evaluation reads as a condition's valueFrom does, each read twice on its own instance.
+  it "has reads" do
+    expect(fixture[:reads]).not_to be_empty
+  end
+
+  (fixture[:reads] || []).each do |test_case|
+    it "reads #{test_case[:name]}" do
+      reported = []
+      f = Featurevisor.create_featurevisor(datafile: JSON.generate(fixture[:datafile]), context: fixture[:context], log_level: "warn",
+                                           on_diagnostic: ->(diagnostic) { reported << diagnostic[:code] })
+      if test_case.key?(:module)
+        added = test_case[:module][:context]
+        f.add_module(name: "context", before_evaluation: ->(options) { options.merge(context: options[:context].merge(added)) })
+      end
+      api = nil
+      f.add_module(name: "package", setup: ->(module_api) { api = module_api })
+      2.times do
+        value = api[:read].call({ type: "schema", key: "subject", context: test_case[:context] || {} }) do |scope|
+          scope.read(test_case[:source])
+        end
+        if test_case[:missing]
+          expect(value).to equal(Featurevisor::Conditions.missing_value)
+        else
+          expect(value).to eq(test_case[:expected])
+        end
+      end
+      expect(reported - (test_case[:diagnostics] || [])).to eq([])
+      f.close
     end
   end
 end

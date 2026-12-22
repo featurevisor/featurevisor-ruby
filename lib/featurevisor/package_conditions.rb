@@ -78,6 +78,27 @@ module Featurevisor
         PackageConditions.send(:report, @instance, error, @type, @key, "matchConditions failed")
         false
       end
+
+      # What a condition's valueFrom reads, in the evaluation's one dependency session
+      # with the entry as what asked for it: an attribute of the scope's context, or a
+      # global variable or a feature's variable with its path, given as
+      # { attribute: }, { variable:, path: } or { feature:, variable:, path: }. A source
+      # with no value gives Featurevisor::Conditions.missing_value, which differs from
+      # null. A read that fails, such as a variable that reads itself, fails the
+      # evaluation in evaluate, and in read only itself.
+      def read(source)
+        raise @failure if @failure
+        return Conditions.missing_value unless source.is_a?(Hash)
+
+        UnifiedConditions.send(:read, UnifiedConditions.send(:symbol_keys, source), @dependencies)
+      rescue *Modules::CAUGHT => error
+        if @strict
+          @failure ||= error
+          raise
+        end
+        PackageConditions.send(:report, @instance, error, @type, @key, "read failed")
+        Conditions.missing_value
+      end
     end
 
     # A package's evaluation of one of its entries, for the module API's read and,
