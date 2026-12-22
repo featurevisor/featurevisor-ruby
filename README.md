@@ -1177,21 +1177,21 @@ result = sign_up.validate(value)
 
 A raw body is decoded as a browser's `URLSearchParams` does: a plus is a space, a bad escape stays as written, bytes that are not UTF-8 read as U+FFFD, and an empty pair names no field.
 
-| Form data                                                    | Value                                     |
-| ------------------------------------------------------------ | ----------------------------------------- |
-| Names such as `address.city` or `items.0.name`               | Nested hashes and arrays                  |
-| A name given several times, or `tags[]`                      | An array, for an array field              |
-| An empty string                                              | Missing, or `nil` for a nullable field    |
-| An `integer` field                                           | The integer its digits spell, or the text |
-| A `number` field                                             | The decimal its text spells, or the text  |
-| A number too large to hold, such as an ID                    | The text, which the field's type refuses  |
-| An empty item named by its index                             | An empty string, keeping its place        |
-| `on` or `true` in a `boolean` field                          | `true`                                    |
-| `false`, or a box left unchecked                             | `false`, as a checkbox sends nothing      |
-| A name the schema does not describe                          | Left out, such as a submit button's       |
-| A required list with nothing chosen                          | `[]`, as a multiple select sends nothing  |
-| A row of objects with every input empty                      | `{}`, so later rows keep their indices    |
-| A name with a `__proto__`, `prototype` or `constructor` step | Left out                                  |
+| Form data                                                    | Value                                                  |
+| ------------------------------------------------------------ | ------------------------------------------------------ |
+| Names such as `address.city` or `items.0.name`               | Nested hashes and arrays                               |
+| A name given several times, or `tags[]`                      | An array, for an array field                           |
+| An empty string                                              | Missing, or `nil` for a nullable field that is no list |
+| An `integer` field                                           | The integer its digits spell, or the text              |
+| A `number` field                                             | The decimal its text spells, or the text               |
+| A number too large to hold, such as an ID                    | The text, which the field's type refuses               |
+| An empty item named by its index                             | An empty string, keeping its place                     |
+| `on` or `true` in a `boolean` field                          | `true`                                                 |
+| `false`, or a box left unchecked                             | `false`, as a checkbox sends nothing                   |
+| A name the schema does not describe                          | Left out, such as a submit button's                    |
+| A required list with nothing chosen                          | `[]`, as a multiple select sends nothing               |
+| A row of objects with every input empty                      | `{}`, so later rows keep their indices                 |
+| A name with a `__proto__`, `prototype` or `constructor` step | Left out                                               |
 
 ```ruby
 sign_up.from_form_data(
