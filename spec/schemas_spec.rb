@@ -83,7 +83,7 @@ RSpec.describe Featurevisor::Schemas do
     expect(schemas.parse("signUp", valid)).to equal(valid)
     expect { schemas.parse("signUp", { "password" => "x" }) }.to raise_error(Featurevisor::Schemas::ValidationError) { |error|
       expect(error.schema).to eq("signUp")
-      expect(error.message).to eq('signUp: 2 issues. Value at "username" is required.')
+      expect(error.message).to eq('signUp: 2 issues. Username is required.')
       expect(error.flatten.field_errors["password"]).to eq(['Value at "password" must be at least 8 characters long (got 1).'])
     }
   end
@@ -233,7 +233,7 @@ RSpec.describe Featurevisor::Schemas do
   it "passes over an application or form message that is neither text nor a function" do
     odd = described_class.create(f, messages: { required: 5, minLength: { text: "no" }, type: [], enum: false })
     expect(odd.validate("signUp", { "password" => "x" }).issues.map(&:message))
-      .to eq(['Value at "username" is required.', 'Value at "password" must be at least 8 characters long (got 1).'])
+      .to eq(['Username is required.', 'Value at "password" must be at least 8 characters long (got 1).'])
     form = odd.get("signUp", messages: { "password" => { minLength: 3 } })
     expect(form.validate({ "username" => "ada", "password" => "x" }).issues.map(&:message))
       .to eq(['Value at "password" must be at least 8 characters long (got 1).'])

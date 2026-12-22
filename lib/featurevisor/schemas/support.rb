@@ -154,8 +154,12 @@ module Featurevisor
         end
       end
 
+      # What a message says, or nil for a function that answers no text, which the next message then words.
       def apply(message, params, info)
-        message.respond_to?(:call) ? message.call(params, info) : fill(message.to_s, params)
+        return fill(message.to_s, params) unless message.respond_to?(:call)
+
+        said = message.call(params, info)
+        said.is_a?(String) ? said : nil
       end
 
       def param(params, name)
@@ -166,27 +170,83 @@ module Featurevisor
         path.empty? ? "Value" : "Value at #{JSON.generate(Paths.format_path(path))}"
       end
 
-      # The default wording of each issue, in lint's English.
-      def default_message(code, params, path)
+      FORMATS = {
+        "date" => "a date such as 2026-01-31", "date-time" => "a timestamp such as 2026-01-31T09:00:00Z",
+        "semver" => "a version such as 1.2.3"
+      }.freeze
+      # What a value of each type is to someone filling in a form.
+      KINDS = { "string" => "text", "integer" => "a whole number", "number" => "a number", "boolean" => "yes or no" }.freeze
+
+      def characters(count)
+        count == 1 ? "character" : "characters"
+      end
+
+      def items(count)
+        count == 1 ? "item" : "items"
+      end
+
+      # The choices an enum names, or nil for none, as for an option source or a list read from a table with
+      # no entry: their titles when every one has one, since those are what a person picks from.
+      def choices(params)
+        listed = params.key?(:titles) ? params[:titles] : params[:options]
+        return nil unless listed.is_a?(Array) && !listed.empty?
+
+        listed.map { |option| option.is_a?(String) ? option : Values.stringify(option) }.join(", ")
+      end
+
+      # The default wording for a field that has a title: what is wrong, in the words of the form it is in.
+      # What was found stays in the issue's params, since whoever typed it can see it.
+      def titled_message(title, code, params)
+        case code
+        when "type"
+          kind = KINDS[params[:type].to_s]
+          kind ? "#{title} must be #{kind}." : "#{title} is not valid."
+        when "const"
+          # A box that has to be ticked.
+          params[:const] == true ? "#{title} is required." : "#{title} must be #{format_param(params[:const])}."
+        when "enum" then choices(params) ? "#{title} must be one of #{choices(params)}." : "#{title} is not one of its choices."
+        when "minimum" then "#{title} must be at least #{param(params, :minimum)}."
+        when "maximum" then "#{title} must be at most #{param(params, :maximum)}."
+        when "exclusiveMinimum" then "#{title} must be more than #{param(params, :exclusiveMinimum)}."
+        when "exclusiveMaximum" then "#{title} must be less than #{param(params, :exclusiveMaximum)}."
+        when "multipleOf" then "#{title} must be a multiple of #{param(params, :multipleOf)}."
+        when "minLength" then "#{title} must be at least #{param(params, :minLength)} #{characters(params[:minLength])} long."
+        when "maxLength" then "#{title} must be at most #{param(params, :maxLength)} #{characters(params[:maxLength])} long."
+        when "pattern" then "#{title} is not in the expected format."
+        when "format" then "#{title} must be #{FORMATS[params[:format].to_s]}."
+        when "minItems" then "#{title} must have at least #{param(params, :minItems)} #{items(params[:minItems])}."
+        when "maxItems" then "#{title} must have at most #{param(params, :maxItems)} #{items(params[:maxItems])}."
+        when "uniqueItems" then "#{title} must not have the same item twice."
+        when "required" then "#{title} is required."
+        when "oneOf", "refine" then "#{title} is not valid."
+        when "refineError" then "#{title} could not be checked."
+        end
+      end
+
+      # The default wording of each issue: a titled field's own, or else lint's English, which names the path
+      # and what was found for whoever wrote the code.
+      def default_message(code, params, path, mpath)
+        # A schema's own title names the whole form, not a field in it.
+        title = params[:title]
+        titled = !mpath.empty? && title.is_a?(String) ? titled_message(title, code, params) : nil
+        return titled if titled
+
         at = subject(path)
         case code
         when "type" then "#{at} must be #{TYPE_NAMES.fetch(params[:type].to_s) { format_param(params[:type]) }} (got #{param(params, :received)})."
         when "const" then "#{at} must equal #{Values.stringify(params[:const])}."
-        when "enum"
-          listed = params.key?(:titles) ? params[:titles] : params[:options]
-          # An option source's lookup knows no list to name.
-          return "#{at} is not one of its choices." unless listed.is_a?(Array)
-
-          "#{at} must be one of #{listed.map { |option| option.is_a?(String) ? option : Values.stringify(option) }.join(", ")}."
+        when "enum" then choices(params) ? "#{at} must be one of #{choices(params)}." : "#{at} is not one of its choices."
         when "minimum" then "#{at} must be at least #{param(params, :minimum)} (got #{param(params, :value)})."
         when "maximum" then "#{at} must be at most #{param(params, :maximum)} (got #{param(params, :value)})."
-        when "minLength" then "#{at} must be at least #{param(params, :minLength)} characters long (got #{param(params, :length)})."
-        when "maxLength" then "#{at} must be at most #{param(params, :maxLength)} characters long (got #{param(params, :length)})."
+        when "exclusiveMinimum" then "#{at} must be more than #{param(params, :exclusiveMinimum)} (got #{param(params, :value)})."
+        when "exclusiveMaximum" then "#{at} must be less than #{param(params, :exclusiveMaximum)} (got #{param(params, :value)})."
+        when "multipleOf" then "#{at} must be a multiple of #{param(params, :multipleOf)} (got #{param(params, :value)})."
+        when "minLength" then "#{at} must be at least #{param(params, :minLength)} #{characters(params[:minLength])} long (got #{param(params, :length)})."
+        when "maxLength" then "#{at} must be at most #{param(params, :maxLength)} #{characters(params[:maxLength])} long (got #{param(params, :length)})."
         when "pattern" then "#{at} does not match the expected pattern."
-        when "format"
-          params[:format] == "date-time" ? "#{at} must be a timestamp such as 2026-01-31T09:00:00Z." : "#{at} must be a version such as 1.2.3."
-        when "minItems" then "#{at} must have at least #{param(params, :minItems)} #{params[:minItems] == 1 ? "item" : "items"} (got #{param(params, :count)})."
-        when "maxItems" then "#{at} must have at most #{param(params, :maxItems)} #{params[:maxItems] == 1 ? "item" : "items"} (got #{param(params, :count)})."
+        when "format" then "#{at} must be #{FORMATS[params[:format].to_s]}."
+        when "minItems" then "#{at} must have at least #{param(params, :minItems)} #{items(params[:minItems])} (got #{param(params, :count)})."
+        when "maxItems" then "#{at} must have at most #{param(params, :maxItems)} #{items(params[:maxItems])} (got #{param(params, :count)})."
         when "uniqueItems" then "#{at} must not repeat items (item #{param(params, :index)} repeats an earlier one)."
         when "required" then "#{at} is required."
         when "additionalProperties" then "#{at} is not allowed."
@@ -223,7 +283,10 @@ module Featurevisor
         # An option source's enum names no list, so a wording that fills one in is passed over.
         listless = code == "enum" && !params.key?(:options) && !params.key?(:titles)
         form = sources.form.dig(lookup.mpath.join(SEPARATOR), code)
-        return apply(form, params, sources.info) if wording?(form) && fits?(form, listless)
+        if wording?(form) && fits?(form, listless)
+          said = apply(form, params, sources.info)
+          return said unless said.nil?
+        end
 
         lookup.scopes.each do |scope|
           next if scope.base > lookup.mpath.length
@@ -234,9 +297,12 @@ module Featurevisor
         return fill(lookup.own, params) if lookup.own.is_a?(String) && fits?(lookup.own, listless)
 
         app = sources.app[code]
-        return apply(app, params, sources.info) if wording?(app) && fits?(app, listless)
+        if wording?(app) && fits?(app, listless)
+          said = apply(app, params, sources.info)
+          return said unless said.nil?
+        end
 
-        default_message(code, params, path)
+        default_message(code, params, path, lookup.mpath)
       end
     end
 

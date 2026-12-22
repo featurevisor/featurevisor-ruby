@@ -30,10 +30,12 @@ module Featurevisor
 
         @f = f
         @mutex = Mutex.new
-        @compiled = {}.compare_by_identity
-        @mutated = {}.compare_by_identity
-        @compiled_before = {}.compare_by_identity
-        @mutated_before = {}.compare_by_identity
+        # What is kept by node, in two generations: each node's validator, its mutated rules by what matched,
+        # and what the engine works out of it, such as its variants, by what the entry is.
+        @kept = {}.compare_by_identity
+        @kept_before = {}.compare_by_identity
+        # What a schema's rules say of it, worked out once per datafile, by what it is and the schema's key.
+        @facts = {}
         @unlisten = f.on("datafile_set", ->(_details) { @mutex.synchronize { rotate_caches } })
         @reported = {}
         @reported_revision = nil
@@ -112,20 +114,71 @@ module Featurevisor
       def compile(node)
         return Engine::NOTHING unless node.is_a?(Hash)
 
-        cached = @mutex.synchronize { current_caches && held(@compiled, @compiled_before, node) }
-        return cached if cached
-
-        validate = Engine.compile_node(node, self)
-        @mutex.synchronize { current_caches && (@compiled[node] = validate) }
+        kept(node, :compiled) { Engine.compile_node(node, self) }
       end
 
       # A node's rules with the mutations an id names applied, made by the block once per node and id.
-      def mutated(node, id)
-        found = @mutex.synchronize { current_caches && held(@mutated, @mutated_before, node)&.[](id) }
-        return found if found
+      def mutated(node, id, &make)
+        kept(node, id, &make)
+      end
 
-        rules = yield
-        @mutex.synchronize { current_caches && ((held(@mutated, @mutated_before, node) || (@mutated[node] = {}))[id] = rules) }
+      # What is kept for a node and a kind, made by the block when there is none. Two threads can make it
+      # at once, and the first to store it wins, so every caller gets the same object.
+      def kept(node, kind)
+        found = @mutex.synchronize { current_caches && held(node)&.[](kind) }
+        return found unless found.nil? && block_given?
+
+        made = yield
+        @mutex.synchronize { current_caches && ((held(node) || (@kept[node] = {}))[kind] ||= made) }
+      end
+
+      # Keeps a value for a node and a kind, over any there was.
+      def keep(node, kind, value)
+        @mutex.synchronize { current_caches && ((held(node) || (@kept[node] = {}))[kind] = value) }
+      end
+
+      # What a schema's rules say of it, worked out once per datafile and asked on every validation.
+      def fact(name, key)
+        by_key = (@facts[name] ||= {})
+        found = by_key[key]
+        return found unless found.nil?
+
+        node = entry(key)
+        by_key[key] = node ? yield(node) : false
+      end
+
+      # Whether a schema's keywords read values, at any node and through references, so its description follows the context.
+      def reads_values?(key)
+        fact(:values, key) { |node| Views.reads_values?(node, self) }
+      end
+
+      # Whether a schema can read a value otherwise than as given: an excluded field, a blank one or trimmed text.
+      def reads_input?(key)
+        fact(:input, key) { |node| Reading.reads_input?(node, self) }
+      end
+
+      # Whether a schema has mutations that always apply, which a handle outside a view describes it with.
+      def always_changes?(key)
+        fact(:always, key) { |node| Views.always_changes?(node, self) }
+      end
+
+      # Whether what a schema says or accepts follows the context, through what its rules read.
+      def follows_context?(key)
+        fact(:context, key) { |node| Views.follows_context?(node, self) }
+      end
+
+      # What changes when the schema and the context do, for what renders with the schema: the schema's
+      # version, and for a schema whose rules read the context, the count of its changes.
+      def contextual_version(key)
+        version = version(key)
+        return version unless version.is_a?(String)
+
+        follows_context?(key) ? "#{version} #{context_version}" : version
+      end
+
+      # Each pattern compiles once, whichever nodes, views and mutations carry it.
+      def pattern(source)
+        Patterns.compile(source)
       end
 
       # Runs the block in a read of the schema, as a getter runs a flag's: modules'
@@ -136,7 +189,7 @@ module Featurevisor
       # own, such as a field's description.
       def read(schema, context)
         @api[:read].call({ type: "schema", key: schema, context: context || {} }) do |scope|
-          yield scope.context, ->(conditions, reader) { scope.match_conditions(conditions, { input: reader }) }
+          yield scope.context, ->(conditions, reader) { scope.match_conditions(conditions, { input: reader }) }, ->(source) { scope.read(source) }
         end
       end
 
@@ -156,8 +209,14 @@ module Featurevisor
             condition_failed = true
             raise
           end
+          read = lambda do |source|
+            scope.read(source)
+          rescue *Modules::CAUGHT
+            condition_failed = true
+            raise
+          end
           begin
-            yield scope.context, match
+            yield scope.context, match, read
           rescue *Modules::CAUGHT => error
             thrown = error unless condition_failed
             raise
@@ -219,6 +278,37 @@ module Featurevisor
                                       details: { schemaKey: schema })
       end
 
+      # A keyword or a format from a newer release, which fails the values it applies to closed, said once.
+      def unsupported_keyword(schema, keyword, format = nil)
+        return unless once?(JSON.generate(["keyword", schema, keyword, format]))
+
+        what = format.nil? ? "keyword #{JSON.generate(keyword)}" : "format #{JSON.generate(format)}"
+        details = { schemaKey: schema, keyword: keyword }
+        details[:format] = format unless format.nil?
+        @api[:report_diagnostic].call(level: "error", code: "schema_keyword_unsupported",
+                                      message: "Schema #{JSON.generate(schema)} uses #{what}, which this release of featurevisor-schemas does not read, " \
+                                               "so the values it applies to fail closed. Upgrade the gem, or keep the keyword out of what this application's target delivers.",
+                                      details: details)
+      end
+
+      # A limit or a list a schema reads that has no value, or one it cannot use, said once.
+      def fail_read(schema, problem)
+        return unless once?(JSON.generate([problem.code, schema, problem.keyword, problem.read]))
+
+        why = problem.code == "schema_read_missing" ? "which has no value, so the values it applies to fail closed. Give it one, or say what the keyword does without it with ifMissing." : "whose value it cannot use, so the values it applies to fail closed."
+        @api[:report_diagnostic].call(level: "error", code: problem.code,
+                                      message: "Keyword #{problem.keyword} of schema #{JSON.generate(schema)} reads #{problem.read}, #{why}",
+                                      details: { schemaKey: schema, keyword: problem.keyword, read: problem.read })
+      end
+
+      # A validation that runs without a limit says so every time, for telemetry that counts them.
+      def read_skipped(schema, skipped)
+        keyword, read = skipped
+        @api[:report_diagnostic].call(level: "debug", code: "schema_read_skipped",
+                                      message: "Schema #{JSON.generate(schema)} validated without #{keyword}, since #{read} has no value.",
+                                      details: { schemaKey: schema, keyword: keyword, read: read })
+      end
+
       # A check in code, or an option source's lookup, that raised: its value fails closed, said once per check.
       def check_failed(schema, check, path, error)
         return unless once?("check #{JSON.generate([schema, check])}")
@@ -238,73 +328,111 @@ module Featurevisor
                                       details: { schemaKey: key })
       end
 
-      # Two generations of each cache. A new datafile, or a full generation, makes the current maps the
-      # previous ones and starts new ones, so a node a datafile keeps survives it and one unused for two
+      # Two generations of what is kept. A new datafile, or a full generation, makes the current map the
+      # previous one and starts a new one, so a node a datafile keeps survives it and one unused for two
       # changes is dropped. Called with the mutex held.
       def current_caches
-        rotate_caches if @compiled.size > CACHE_LIMIT || @mutated.size > CACHE_LIMIT
+        rotate_caches if @kept.size > CACHE_LIMIT
         true
       end
 
       def rotate_caches
-        @compiled_before = @compiled
-        @mutated_before = @mutated
-        @compiled = {}.compare_by_identity
-        @mutated = {}.compare_by_identity
+        @kept_before = @kept
+        @kept = {}.compare_by_identity
+        @facts = {}
       end
 
       # A node's entry in the current generation, or the previous one, whose hit moves into the current.
-      def held(current, before, node)
-        found = current[node]
+      def held(node)
+        found = @kept[node]
         return found unless found.nil?
 
-        found = before[node]
-        current[node] = found unless found.nil?
+        found = @kept_before[node]
+        @kept[node] = found unless found.nil?
         found
       end
       private :current_caches, :rotate_caches, :held
 
-      Location = Struct.new(:node, :mpath, :scopes, :value, :required)
-      Walk = Struct.new(:value, :start, :adjust)
+      # Where a field is: its node, the message path and messages around it, its value in a view, whether the
+      # object it sits in requires it and the key beside it that brings it along through dependentRequired, the
+      # object around it, whether it or one it sits in is excluded, and whether the path names no one value.
+      Location = Struct.new(:node, :mpath, :scopes, :value, :required, :dependent_on, :around, :excluded, :open)
+      # How a view walks: its values, from which step they apply, what applies a node's matching mutations,
+      # and whether it has no values and only applies the mutations that always do.
+      Walk = Struct.new(:value, :start, :adjust, :open)
 
-      # Follows a path from a node, through references, properties, array items
-      # and the values an open object allows. It stops at oneOf, and gives nil for
-      # a path the schema does not describe. In a view, each node on the way, and
-      # each schema it references, has its matching mutations applied for the value there.
-      def self.locate(resolver, root, steps, mpath = [], scopes = [], walk = nil)
+      # Whether an object lists a field.
+      def self.field?(node, key)
+        node[:properties].is_a?(Hash) && node[:properties].key?(key.to_sym)
+      end
+
+      # Follows a path from a node, through references, properties, array items, a nullable object and the
+      # branches one field tells apart, and the values an open object allows. It stops at any other oneOf, and
+      # gives nil for a path the schema does not describe. In a view, each node on the way, and each schema it
+      # references, has its matching mutations applied for the value there.
+      def self.locate(resolver, root, steps, start = nil, walk = nil)
         node = root
-        value = walk&.value
+        value = walk ? walk.value : Values::ABSENT
         required = false
-        mpath = mpath.dup
-        scopes = scopes.dup
+        dependent_on = nil
+        around = nil
+        excluded = false
+        open = walk.nil? || walk.open
+        mpath = (start ? start.mpath : []).dup
+        scopes = (start ? start.scopes : []).dup
         steps.each_with_index do |step, index|
           in_view = walk && index >= walk.start
           adjust = in_view ? walk.adjust : nil
           required = false
+          dependent_on = nil
           # The node's messages, then those of each schema it references, at the same depth.
           seen = []
+          # A nullable branch can lead back to the node it is in, which no path goes through.
+          passed = []
           resolved = adjust ? adjust.call(node, value) : node
           loop do
-            return nil unless resolved.is_a?(Hash)
+            return nil if !resolved.is_a?(Hash) || passed.any? { |each| each.equal?(resolved) }
 
+            passed << resolved
             scopes << Messages::Scope.new(resolved[:messages], mpath.length) if resolved[:messages].is_a?(Hash)
             key = resolved[:schema]
+            variant = key.is_a?(String) ? nil : Variants.variant_for(resolved, value, resolver)
+            if variant && step.kind == :key && !field?(variant, step.key)
+              other = Variants.variant_with(resolved, step.key, resolver)
+              # In a view, a field of a variant the value does not say it is does not apply.
+              if other && field?(other, step.key)
+                variant = other
+                excluded ||= in_view && !open ? true : false
+              end
+            end
+            # An object that can be null has the fields of its other branch.
+            inner = variant || (key.is_a?(String) ? nil : Derived.nullable_of(resolved, resolver))
+            if inner
+              resolved = adjust ? adjust.call(inner, value) : inner
+              next
+            end
+            return nil if resolved[:oneOf].is_a?(Array)
             break unless key.is_a?(String)
             return nil if seen.include?(key)
 
             seen << key
-            target = resolver.node(key)
+            target = Engine.reference_of(resolved, resolver)
             resolved = adjust ? adjust.call(target, value) : target
           end
-          return nil if resolved[:oneOf].is_a?(Array)
 
           case step.kind
           when :key
-            properties = resolved[:properties]
+            fields = Engine.named_fields(resolved[:properties], resolver)
             # A key required lists is required whatever properties holds.
             required = resolved[:required].is_a?(Array) && resolved[:required].include?(step.key)
-            if properties.is_a?(Hash) && properties.key?(step.key.to_sym)
-              node = properties[step.key.to_sym]
+            if !required && resolved[:dependentRequired].is_a?(Hash)
+              keys = Engine.required_keys(resolved, value)
+              required = keys.key?(step.key)
+              dependent_on = keys[step.key]
+            end
+            if fields.key?(step.key)
+              node = fields[step.key]
+              excluded ||= node.is_a?(Hash) && node[:excluded] == true
               mpath << step.key
             elsif resolved[:additionalProperties].is_a?(Hash)
               node = resolved[:additionalProperties]
@@ -312,24 +440,32 @@ module Featurevisor
             else
               return nil
             end
-            value = value.is_a?(Hash) ? value[step.key] : nil if in_view
+            if in_view
+              around = value
+              value = Values.child_of(value, step.key)
+            end
           when :values
             return nil unless resolved[:additionalProperties].is_a?(Hash)
 
             node = resolved[:additionalProperties]
             mpath << "*"
             # * names no one value.
-            value = nil if in_view
+            open = true
+            if in_view
+              around = value
+              value = Values::ABSENT
+            end
           else
             # An index or []: every item of an array is described alike.
             return nil unless resolved[:type] == "array"
 
             node = resolved.key?(:items) ? resolved[:items] : STRING_ITEMS
             mpath << "[]"
-            value = step.kind == :index && value.is_a?(Array) ? value[step.index] : nil if in_view
+            open ||= step.kind == :items
+            value = step.kind == :index && value.is_a?(Array) ? value.fetch(step.index, Values::ABSENT) : Values::ABSENT if in_view
           end
         end
-        Location.new(node, mpath, scopes, value, required)
+        Location.new(node, mpath, scopes, value, required, dependent_on, around, excluded, open)
       end
     end
   end

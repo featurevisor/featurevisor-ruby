@@ -132,6 +132,67 @@ module Featurevisor
       def child(node, key)
         node.is_a?(Hash) ? node[key.to_sym] : nil
       end
+
+      # The key's value in a value being validated, whose keys are text, or ABSENT for anything else.
+      def child_of(value, key)
+        value.is_a?(Hash) && value.key?(key) ? value[key] : ABSENT
+      end
+
+      # The white space JavaScript's \s matches, which no language's own trim agrees on: U+0085 is not
+      # in it, and U+00A0, U+1680 and U+FEFF are.
+      SPACE = "\t\n\v\f\r \u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF"
+      LEADING_SPACE = /\A[#{SPACE}]+/
+      TRAILING_SPACE = /[#{SPACE}]+\z/
+      ONLY_SPACE = /\A[#{SPACE}]*\z/
+      private_constant :LEADING_SPACE, :TRAILING_SPACE, :ONLY_SPACE
+
+      # The text without the white space around it.
+      def trim(text)
+        text.sub(LEADING_SPACE, "").sub(TRAILING_SPACE, "")
+      end
+
+      # Whether text is empty or all white space.
+      def blank_text?(text)
+        ONLY_SPACE.match?(text)
+      end
+
+      # How deep canonical text reads a value. Past it two values are the same, so a hostile one cannot run the stack out.
+      MAX_TEXT_DEPTH = 1024
+
+      # A value as text that two values share when same? calls them the same, so a repeat in a long list is found in one pass.
+      def text_of(value, depth = 0)
+        return "\u2026" if depth > MAX_TEXT_DEPTH
+
+        case value
+        when Array then "[#{value.map { |item| text_of(item, depth + 1) }.join(",")}]"
+        when Hash
+          entries = value.map { |key, item| [key.to_s, item] }.sort_by(&:first)
+          "{#{entries.map { |key, item| "#{JSON.generate(key)}:#{text_of(item, depth + 1)}" }.join(",")}}"
+        when String then JSON.generate(value)
+        when Float, Integer then value.is_a?(Float) && !value.finite? ? value.to_s : number_text(value)
+        when nil then "null"
+        else value.to_s
+        end
+      end
+
+      # Whether two values are the same for the engine, for what compares one a schema holds with one given:
+      # a value that is only its own object, such as the ABSENT marker, equals itself.
+      def same_read?(first, second)
+        return first == second if first.is_a?(String) && second.is_a?(String)
+        return first.equal?(second) if first.is_a?(Hash) || first.is_a?(Array) || second.is_a?(Hash) || second.is_a?(Array)
+
+        first.eql?(second) || (first.is_a?(Float) && second.is_a?(Float) && first.nan? && second.nan?)
+      end
+
+      # A copy that shares nothing with the datafile, for a form to change, with text keys.
+      def copy(value)
+        case value
+        when Hash then value.each_with_object({}) { |(key, item), result| result[key.to_s] = copy(item) }
+        when Array then value.map { |item| copy(item) }
+        when Symbol then value.to_s
+        else value
+        end
+      end
     end
   end
 end

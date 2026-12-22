@@ -6,13 +6,47 @@ module Featurevisor
     # datafile when it is used, so one handle stays right for the life of an
     # application, and handles are safe to share between threads.
     class Handle
-      View = Struct.new(:values, :context, :start)
+      # A view's input and context, from which step of the handle it was made on they sit, and what every
+      # handle of the view shares until the datafile or the context changes.
+      class View
+        attr_reader :values, :context, :start
+
+        def initialize(values, context, start)
+          @values = values
+          @context = context
+          @start = start
+          @shared = nil
+          @mutex = Mutex.new
+        end
+
+        # What every handle of the view shares, made again once the datafile or the context has changed.
+        def shared(entry, version)
+          @mutex.synchronize do
+            @shared = Shared.new(entry, version, {}.compare_by_identity, nil) unless @shared && @shared.entry.equal?(entry) && @shared.version == version
+            @shared
+          end
+        end
+      end
+
+      # The values of a view as the rules read them, once a handle has asked, and the matches of mutations kept per node and value.
+      Shared = Struct.new(:entry, :version, :adjusted, :read)
+      # Where a field sits, and how its value is read there: its validator, node, message lookup, whether the
+      # object around it requires it and which key brings it, the object around it, whether it or one it sits
+      # in is excluded, the value as the rules read it, and the whole input as they read it.
+      Located = Struct.new(:validate, :node, :lookup, :required, :dependent_on, :around, :excluded, :value, :input)
+      # What a handle describes: its node, in a view resolved, and where its field stands.
+      Described = Struct.new(:node, :required, :excluded, :value)
       Check = Struct.new(:key, :message, :kind, :steps, :reads, :callable, :path)
       # Shared by every valid answer, which has no issues to list.
       NO_ISSUES = [].freeze
       # The matcher of a run whose evaluation failed before its block ran, which no condition reaches.
       NO_MATCH = ->(_conditions, _reader) { false }
-      private_constant :NO_ISSUES, :NO_MATCH
+      NO_READ = ->(_source) { Values::ABSENT }
+      NO_PROGRESS = Views::Progress.new([].freeze, [].freeze).freeze
+      # How often defaults are read again under what they gave. Two that depend on each other never settle.
+      MAX_STARTING_ROUNDS = 10
+      ABSENT = Values::ABSENT
+      private_constant :NO_ISSUES, :NO_MATCH, :NO_READ, :NO_PROGRESS, :MAX_STARTING_ROUNDS, :View, :Shared, :Located, :Described
 
       # The schema's key, such as "signUp".
       attr_reader :key
@@ -40,28 +74,30 @@ module Featurevisor
         @steps.empty? ? "" : @steps.last.part
       end
 
-      # Validates a value: hashes with string or symbol keys, arrays and
-      # primitives, or a Struct. Checks in code run in order, after the rules.
+      # Validates a value: hashes with string or symbol keys, arrays and primitives, or a Struct. Checks in
+      # code run in order, after the rules. The result's value is the value as the rules read it, which is
+      # the value given when they read it as it is, and the value given when it has issues.
       def validate(value, context: nil)
         input = Values.plain(value)
         # The rules run in the schema's evaluation, and checks in code after it.
-        run, located = answered(context, input)
+        run, located, read = answered(context, input)
         checks = located ? self.checks : []
-        return Result.new(value, run.issues.freeze) if checks.empty?
+        return result_of(value, input, read, run.issues) if checks.empty?
 
         rule_issues = run.issues.dup
         # In a view from the root, a field's checks see the whole input with the value in its place,
         # as they would validating the schema, and the issues of the fields they read hold them back.
         whole = root_view?
-        check_input = whole ? Views.place(@view.values, @steps, input) : input
+        check_input = located.input
         read_issues = whole ? root_rule_issues(check_input, context) : rule_issues
         info = CheckInfo.new(check_input, run.sources.info.context)
         issues = rule_issues.dup
         checks.each do |check|
           # An issue in a field the check reads holds back every target, so it is looked for once.
-          next if check.reads.any? { |read| read_issues.any? { |issue| Paths.matches_steps?(issue.path, read) } }
+          next if check.reads.any? { |read_path| read_issues.any? { |issue| Paths.matches_steps?(issue.path, read_path) } }
 
-          expand(input, check.steps, [], []).each do |target_path, target|
+          # A check sees what the rules do, so none runs for a field that is excluded or blank.
+          (located.excluded ? [] : expand(located.value, check.steps, [], [])).each do |target_path, target|
             next if rule_issues.any? { |issue| Paths.at_or_inside?(issue.path, target_path) }
 
             code = begin
@@ -76,19 +112,19 @@ module Featurevisor
             issues.concat(report_check(run, located, code, check, target_path)) if code
           end
         end
-        Result.new(value, issues.freeze)
+        result_of(value, input, read, issues)
       end
 
       def valid?(value, context: nil)
         validate(value, context: context).valid?
       end
 
-      # The value, or a ValidationError with the issues found.
+      # The value as the rules read it, or a ValidationError with the issues found.
       def parse(value, context: nil)
         result = validate(value, context: context)
         raise ValidationError.new(@key, result.issues) unless result.valid?
 
-        value
+        result.value
       end
 
       # The handle for a field at a path, such as "address.city", "items[].name" or "labels.*".
@@ -96,35 +132,103 @@ module Featurevisor
         handle(path) { Paths.parse(path) }
       end
 
-      # The handle for one of an object's fields by its key, the same handle at
-      # gives when the key reads as itself, and its own for a key such as "a.b",
-      # "*" or "2024", which a path would read otherwise.
-      def child(key)
-        return field(key) if Paths.reads_as_key?(key)
-
-        handle("\u0000#{key}") { [Paths::Step.new(:key, key, nil)] }
-      end
-
-      # The same handle with an input, such as the values a form has so far: its
-      # members describe the rules with every mutation whose conditions match that
-      # input, and the context, applied at every depth.
+      # The same handle with an input, such as the values a form has so far: its members describe the rules
+      # with every mutation whose conditions match that input, and the context, applied at every depth.
       def with_input(input, context: nil)
-        Handle.new(@schemas, @key, @options, @steps, View.new(Values.plain(input), context, @steps.length))
+        # A view made from a view keeps its context, under what this one is given.
+        merged = @view&.context ? @view.context.merge(context || {}) : context
+        Handle.new(@schemas, @key, @options, @steps, View.new(Values.plain(input), merged, @steps.length))
       end
 
       # The fields, relative to this handle, that its mutations' and issues' conditions read.
       def reads
-        derive(:reads, []) { Views.reads_of(describe(nil)&.first, store) }
+        derive(:reads, [], false) { Views.reads_of(written, store).freeze }
+      end
+
+      # The hash the build wrote for the schema, which names the rules that answer, or nil when the datafile
+      # has no such schema. A field's handle gives its schema's. Named so because Object#hash is a number.
+      def schema_hash
+        store.entry(@key)&.[](:hash)
+      end
+
+      # Text that changes whenever the same value could validate otherwise: with the schema's hash, and with
+      # the context or the sticky values when its keywords or conditions read anything but the value.
+      def version
+        found = store.contextual_version(@key)
+        return store.api[:get_revision].call.to_s unless found.is_a?(String)
+
+        context = @view&.context
+        context && store.follows_context?(@key) ? "#{found} #{Values.text_of(context)}" : found
+      end
+
+      # The fields, relative to this handle, whose rules read the field at path, so a form validates them
+      # again when it changes: where a mutation's or an issue entry's conditions read it, the fields that
+      # mutation changes and the field that entry reports at, matching now or not. A row's path, such as
+      # items.2.room, gives that row's fields, items.2.price.
+      def dependents(path)
+        index = derive(:dependents, nil, false) { Views.dependents_of(written, store) }
+        read, indexes = Views.canonical_read(Paths.parse(path))
+        found = index&.[](read)
+        found ? found.map { |dependent| Views.place_indexes(dependent, read, indexes) } : []
+      end
+
+      # Every field required now, relative to this handle, under the mutations that match its input and
+      # context, inside the objects and rows the input holds, by dots with each row's index, and those of them
+      # without a value. It describes, and validates nothing. Without an input, the fields the value itself
+      # requires, all missing.
+      def progress
+        derive(:progress, NO_PROGRESS, false) do
+          root = store.resolve(@key)
+          next NO_PROGRESS unless root
+
+          store.read(@key, @view&.context) do |_context, match, _read|
+            matching = Views.adjuster(match, store)
+            adjust = @view ? Views.adjust_once(matching, shared_of(@view).adjusted) : matching
+            walk = @view ? Store::Walk.new(values_of(@view, root.first, adjust), @view.start, adjust, false) : nil
+            field = Store.locate(store, root.first, @steps, nil, walk)
+            next NO_PROGRESS unless field
+
+            found = Views.progress_of(field.node, @view ? field.value : {}, adjust, store)
+            Views::Progress.new(found.required.freeze, found.missing.freeze).freeze
+          end
+        end
+      end
+
+      # Whether the field does not apply now, itself or with one it sits in: not judged, and not sent.
+      def excluded?
+        derive(:excluded, false) { |_node, _required, described| described ? described.excluded : false } == true
+      end
+
+      # In a view, its input as the rules read it: without what is excluded or blank, with text trimmed where
+      # rules say. A field's is its part of that, or nil for one that is not there.
+      def payload
+        found = derive(:payload, nil) { |_node, _required, described| described&.value }
+        found.equal?(ABSENT) ? nil : found
+      end
+
+      # The values a form starts with: what a saved record holds, then each field's default for the keys it
+      # lacks. A default can follow what another field starts with, as its mutation says, so they are read
+      # again under the values they gave until they give the same.
+      def starting_values(saved = nil, context: nil)
+        # Nothing says which of a record's keys are the schema's before a datafile has it.
+        return {} unless store.entry(@key)
+
+        above = @path.empty? ? [@key] : []
+        saved = ABSENT if saved.nil?
+        start = ->(values) { with_input(values, context: context).start(saved, above) }
+        values = start.call(saved)
+        (MAX_STARTING_ROUNDS - 1).times do
+          following = start.call(values)
+          break if following.equal?(values) || Values.same?(following, values)
+
+          values = following
+        end
+        values.equal?(ABSENT) ? (render_as == "object" ? {} : nil) : values
       end
 
       # Its annotations, over those of a schema its field references.
       def annotations
         derive(:annotations, {}) { |node| Derived.annotations(node, store) }
-      end
-
-      # The keys of an object's fields, in its order.
-      def field_keys
-        derive(:field_keys, []) { |node| Derived.field_keys(node, store) }
       end
 
       # An object's fields' handles, in its order, or none for any other value.
@@ -158,9 +262,21 @@ module Featurevisor
         options.find { |option| Values.same?(option.value, value) }
       end
 
-      # What the rules say the field renders as, such as "text", "select" or "date-time", or nil for a oneOf of shapes.
+      # What the rules say the field renders as, such as "text", "select" or "date", or nil for a oneOf of shapes.
       def render_as
         derive(:render_as, nil) { |node| Derived.render_as(node, store) }
+      end
+
+      # A value read from what a browser posts, by the types of the fields it fills, as validate takes it:
+      # a hash of names to lists of texts, as CGI.parse gives, or a list of name and text pairs, as
+      # URI.decode_www_form gives, which keeps the order they were posted in.
+      def from_form_data(data)
+        # The data says which variant it is, whatever a view's values do.
+        node = derive(:form, nil, false) do
+          described = describe(@view, store.reads_values?(@key), true)
+          described&.node
+        end
+        FormData.read(node, data, store)
       end
 
       # Whether an option source suggests choices for this field.
@@ -219,44 +335,103 @@ module Featurevisor
         "#<Featurevisor::Schemas::Handle #{@key}#{@path.empty? ? "" : " at #{@path}"}>"
       end
 
+      protected
+
+      # What this field starts with, from its saved value or its default, or ABSENT for neither. above holds
+      # the schemas it sits in, by key. One that comes back to itself, such as a tree, starts one level deep
+      # where nothing is saved, with what a default written in it holds left as it is, and goes no deeper than
+      # validating does where it is saved.
+      def start(saved, above, written = false)
+        references = derive(:references, []) { |node| Views.references_of(node, store) }
+        return saved if (written || saved.equal?(ABSENT)) && references.any? { |reference| above.include?(reference) }
+        return saved if above.length >= Engine::MAX_REFERENCE_DEPTH
+
+        above += references
+        default = annotations.key?(:default) ? Values.copy(annotations[:default]) : ABSENT
+        given = saved.equal?(ABSENT) ? default : saved
+        written ||= saved.equal?(ABSENT)
+        # Saved as nothing, which a form shows as an empty input, and never as the default.
+        return ABSENT if given.nil?
+
+        kind = render_as
+        if kind == "list" && given.is_a?(Array)
+          return given.each_with_index.map { |row, index| row.nil? ? row : field(index.to_s).start(row, above, written) }
+        end
+        return given if kind != "object" || (!given.equal?(ABSENT) && !given.is_a?(Hash))
+
+        values = {}
+        keep = lambda do |name, value|
+          own = value.nil? ? ABSENT : child(name).start(value, above, written)
+          values[name] = own unless own.equal?(ABSENT)
+        end
+        names = field_keys
+        names.each { |name| keep.call(name, given.is_a?(Hash) ? given.fetch(name, ABSENT) : ABSENT) }
+        # Any other key is one the schema allows, or one it would refuse the whole form for.
+        if given.is_a?(Hash) && derive(:open, false) { |node| Derived.allows_other_keys?(node, store) }
+          given.each { |name, value| keep.call(name, value) unless names.include?(name) }
+        end
+        given.is_a?(Hash) || !values.empty? ? values : ABSENT
+      end
+
+      # The handle for one of an object's fields by its key, the same handle at gives when the key reads as
+      # itself, and its own for a key such as "a.b", "*" or "2024", which a path would read otherwise.
+      def child(key)
+        return field(key) if Paths.reads_as_key?(key)
+
+        handle("\u0000#{key}") { [Paths::Step.new(:key, key, nil)] }
+      end
+
       private
 
-      private :child, :field_keys
+      # The keys of an object's fields, in its order.
+      def field_keys
+        derive(:field_keys, []) { |node| Derived.field_keys(node, store) }
+      end
 
       def store
         @schemas.send(:store)
+      end
+
+      def result_of(value, input, read, issues)
+        return Result.new(value, issues.freeze) unless issues.empty?
+
+        # What the rules read as it was is the value as given, and what they changed is what they made.
+        Result.new(read.equal?(input) ? value : (read.equal?(ABSENT) ? nil : read), NO_ISSUES)
       end
 
       # Runs the block with a run in a read of the schema, so modules' before_evaluation sees
       # it and its conditions read the context they leave. A view's context comes first, with
       # one given to the call merged over it.
       def evaluated(given)
-        store.read(@key, context_for(given)) do |context, match|
-          yield new_run(context, match)
+        store.read(@key, context_for(given)) do |context, match, read|
+          yield new_run(context, match, read)
         end
       end
 
-      def new_run(context, match)
+      def new_run(context, match, read)
         info = MessageInfo.new(-> { context })
-        Engine::Run.new(@key, Messages::Sources.new(@form, @schemas.send(:messages), info), @schemas.send(:translate), match)
+        reading = store.reads_input?(@key) ? Reading.new(Views.adjuster(match, store, true), store) : nil
+        Engine::Run.new(@key, Messages::Sources.new(@form, @schemas.send(:messages), info), @schemas.send(:translate), match, read, reading: reading)
       end
 
-      # Validates a value against the schema's rules in the schema's evaluation as an
-      # answer, so modules see the validation through every phase and observers count it,
-      # and answers from what comes back: "valid" drops the rules' issues, and an evaluation
-      # that failed, or "invalid" with no issue to show, fails the value closed, since no
-      # value can be shown to meet rules that could not be read. The schema is resolved once.
+      # Validates a value against the schema's rules in the schema's evaluation as an answer, so modules see
+      # the validation through every phase and observers count it, and answers from what comes back: "valid"
+      # drops the rules' issues, and an evaluation that failed, or "invalid" with no issue to show, fails the
+      # value closed, since no value can be shown to meet rules that could not be read. The schema is resolved
+      # once. read is the value as the rules judged it, which is what a valid one answers with.
       def answered(given, value)
         run = nil
         located = nil
+        read = value
         context = context_for(given)
-        evaluation = store.evaluate(@key, context) do |current, match|
+        evaluation = store.evaluate(@key, context) do |current, match, source|
           root = store.resolve(@key)
-          run = new_run(current, match)
+          run = new_run(current, match, source)
           located = apply_rules(value, run, root)
+          read = run.reading.settled(located.node, located.value) if located && run.reading
           validation_answer(run, root)
         end
-        run ||= new_run(context || {}, NO_MATCH)
+        run ||= new_run(context || {}, NO_MATCH, NO_READ)
         reason = evaluation[:reason]
         if reason == "valid"
           run.issues.clear unless run.issues.empty?
@@ -267,7 +442,7 @@ module Featurevisor
           Engine.report(run, Engine::Position.new([], Engine.lookup([], [])), "refineError", {})
           Engine.translate(run)
         end
-        [run, located]
+        [run, located, read]
       end
 
       # What a validation of the schema's rules answers for modules: its reason, and each
@@ -277,11 +452,11 @@ module Featurevisor
         return node ? valid_answer(node) : { reason: "schema_not_found", details: { valid: true, issues: NO_ISSUES }.freeze } unless run.failed
 
         issues = run.issues.map do |issue|
-          if issue.mutation.nil?
-            { path: issue.path, code: issue.code }.freeze
-          else
-            { path: issue.path, code: issue.code, mutation: issue.mutation }.freeze
-          end
+          item = { path: issue.path, code: issue.code }
+          # An entry's key tells apart entries that report at one path. It is authored text, never a value.
+          item[:refine] = issue.params[:refine] if issue.code == "refine" && issue.params[:refine].is_a?(String)
+          item[:mutation] = issue.mutation unless issue.mutation.nil?
+          item.freeze
         end.freeze
         return { reason: "schema_not_found", details: { valid: false, issues: issues }.freeze } unless node
 
@@ -314,48 +489,69 @@ module Featurevisor
 
       # The context a source's function gets, read as a validation reads it.
       def source_context(given)
-        store.read(@key, context_for(given)) { |context, _match| context }
+        store.read(@key, context_for(given)) { |context, _match, _read| context }
       end
 
-      # Where this handle's field sits in its schema, or nil when the datafile lacks
-      # it. In a view, the fields around it read the view's values, with the value
-      # being validated in the field's place. Its validator is the instance's, kept per node.
-      def field_for(value, run, root)
+      # A value read outside a view: as a field, which can be absent, or as a schema's own value or a list's item.
+      def read_alone(node, value, reading)
+        last = @steps.last
+        return reading.read(node, value) if last.nil? || %i[index items].include?(last.kind)
+
+        Values.child_of(reading.read({ properties: { field: node } }, { "field" => value }), "field")
+      end
+
+      # How a handle outside a view walks: with the mutations that always apply, for a schema that has any.
+      def plain_walk
+        store.always_changes?(@key) ? Store::Walk.new(ABSENT, 0, Views.always(store), true) : nil
+      end
+
+      # A view's values as the rules read them, from the handle with_input was called on.
+      def read_view(root, values, reading)
+        return values unless reading
+
+        from = @view.start
+        start = from.zero? ? Struct.new(:node).new(root) : Store.locate(store, root, @steps[0, from])
+        start ? reading.read(start.node, values) : values
+      end
+
+      # Where this handle's field sits in its schema, or nil when the datafile lacks it. In a view, the fields
+      # around it read the view's values, with the value being validated in the field's place.
+      def locate_field(value, run, root)
         return nil unless root
 
-        node, validate = root
-        return [validate, node, Engine.lookup([], [])] if @steps.empty? && @view.nil?
+        reading = run.reading
+        inside = @view ? @steps[@view.start..] : []
+        values = @view && read_view(root.first, Views.place(@view.values, inside, value), reading)
+        walk = @view ? Store::Walk.new(values, @view.start, Views.adjuster(run.match, store, true), false) : plain_walk
+        field = Store.locate(store, root.first, @steps, nil, walk)
+        return nil unless field
 
-        if @view.nil?
-          # A field's place is kept until its schema changes, and its validator is the instance's.
-          version = store.version(@key)
-          cached = @mutex.synchronize { @located }
-          return [store.compile(cached[1]), cached[1], cached[2]] if cached && cached.first == version
-
-          field = Store.locate(store, node, @steps)
-          return nil unless field
-
-          cached = [version, field.node, Engine.lookup(field.mpath, field.scopes)]
-          @mutex.synchronize { @located = cached }
-          return [store.compile(field.node), field.node, cached[2]]
-        end
-        # A condition that fails stops the walk, so nothing words issues the caller never gets.
-        walk = Store::Walk.new(Views.place(@view.values, @steps[@view.start..], value), @view.start,
-                               Views.adjuster(run.match, store, true))
-        field = Store.locate(store, node, @steps, [], [], walk)
-        field && [store.compile(field.node), field.node, Engine.lookup(field.mpath, field.scopes)]
+        node = field.node
+        # A path that names one place in a view has been read there. Any other is read alone.
+        placed = @view && inside.all? { |step| %i[key index].include?(step.kind) }
+        read = reading.nil? ? value : (placed ? field.value : read_alone(node, value, reading))
+        Located.new(store.compile(node), node, Engine.lookup(field.mpath, field.scopes), field.required, field.dependent_on,
+                    field.around, field.excluded, read, root_view? ? values : read)
       end
 
       def apply_rules(value, run, root)
-        located = field_for(value, run, root)
-        if located
-          located.first.call(value, run, Engine::Position.new([], located.last))
-        else
+        located = locate_field(value, run, root)
+        if located.nil?
           # A field the schema lacks is not a schema the datafile lacks.
           store.report_missing(@key) unless store.entry(@key)
           params = { schema: @key }
           params[:field] = @path unless @steps.empty?
           Engine.report(run, Engine::Position.new([], Engine.lookup([], [])), "schemaNotFound", params)
+        elsif located.excluded
+          # Whatever it holds, what does not apply is not judged.
+        elsif located.value.equal?(ABSENT) && !@steps.empty?
+          # A field validated alone, as form libraries' field validators do, is absent, and fails only if required.
+          if located.required
+            missing = Engine.missing_field([], located.lookup.mpath, located.lookup.scopes, located.node, store)
+            Engine.report(run, missing, "required", Engine.missing_params(name, located.dependent_on))
+          end
+        else
+          located.validate.call(located.value, run, Engine::Position.new([], located.lookup, located.around))
         end
         # Last, once mutations have named their issues.
         Engine.translate(run)
@@ -401,6 +597,7 @@ module Featurevisor
 
       # The concrete paths a check's steps reach in a value, with the value at each.
       def expand(value, steps, path, found)
+        return found if value.equal?(ABSENT)
         return found << [path, value] if steps.empty?
 
         step = steps.first
@@ -431,9 +628,8 @@ module Featurevisor
       end
 
       def report_check(run, located, code, check, path)
-        _validate, node, found = located
-        field = Store.locate(store, node, Paths.steps_of(path), found.mpath, found.scopes)
-        lookup = field ? Engine.lookup(field.mpath, field.scopes, Engine.title_of(field.node, store)) : Engine.lookup(found.mpath + path.map(&:to_s), found.scopes)
+        field = Store.locate(store, located.node, Paths.steps_of(path), located.lookup)
+        lookup = field ? Engine.lookup(field.mpath, field.scopes, Engine.title_of(field.node, store)) : Engine.lookup(located.lookup.mpath + path.map(&:to_s), located.lookup.scopes)
         params = check.kind == :refine ? { refine: check.key } : { optionSource: check.key }
         reporting = Engine::Run.new(run.schema, run.sources, run.translate, run.match)
         Engine.report(reporting, Engine::Position.new(path, lookup), code, params, code == "refineError" ? nil : check.message)
@@ -458,43 +654,86 @@ module Featurevisor
         end
       end
 
-      def describe(view)
+      # The node as the datafile holds it, whose every mutation and issue says what its rules read.
+      def written
+        root = store.resolve(@key)
+        field = root && Store.locate(store, root.first, @steps)
+        field&.node
+      end
+
+      # What a view's handles share, made again once the datafile or the context has changed.
+      def shared_of(view)
+        view.shared(store.entry(@key), "#{store.context_version} #{store.api[:get_revision].call}")
+      end
+
+      # A view's values as its rules read them, read once for all its handles.
+      def values_of(view, root, adjust)
+        return view.values unless store.reads_input?(@key)
+
+        shared = shared_of(view)
+        shared.read ||= [read_view(root, view.values, Reading.new(adjust, store))]
+        shared.read.first
+      end
+
+      # The node this handle describes, in a view with the matching mutations applied at every depth, and
+      # whether the object it sits in requires it. With open, it keeps every variant, whichever one the
+      # view's values say.
+      def describe(view = nil, reads = false, open = false)
         root = store.resolve(@key)
         return nil unless root
 
         unless view
-          field = Store.locate(store, root.first, @steps)
-          return field && [field.node, field.required]
+          walk = plain_walk
+          field = Store.locate(store, root.first, @steps, nil, walk)
+          return nil unless field
+          return Described.new(field.node, field.required, field.excluded, nil) unless reads || walk
+
+          described = lambda do |read|
+            Described.new(Views.resolve_tree(field.node, ABSENT, walk ? walk.adjust : ->(node, _value) { node }, store, read, nil, true),
+                          field.required, field.excluded, nil)
+          end
+          # What its keywords read follows the context around it, with no condition matched.
+          return reads ? store.read(@key, nil) { |_context, _match, read| described.call(read) } : described.call(nil)
         end
-        # A view's mutations match in a read of the schema, with the view's context.
-        store.read(@key, view.context) do |_context, match|
-          adjust = Views.adjuster(match, store)
-          field = Store.locate(store, root.first, @steps, [], [], Store::Walk.new(view.values, view.start, adjust))
-          field && [Views.resolve_tree(field.node, field.value, adjust, store), field.required]
+        # A view's mutations match in the schema's evaluation, with the view's context.
+        store.read(@key, view.context) do |_context, match, read|
+          adjust = Views.adjust_once(Views.adjuster(match, store), shared_of(view).adjusted)
+          field = Store.locate(store, root.first, @steps, nil, Store::Walk.new(values_of(view, root.first, adjust), view.start, adjust, false))
+          next nil unless field
+
+          Described.new(Views.resolve_tree(field.node, field.value, adjust, store, reads ? read : nil, field.around, open || field.open),
+                        field.required, field.excluded, field.value)
         end
       end
 
       # What a member derives from the node, kept until the datafile changes. A view's is kept until the
-      # context or the sticky values change too, since its mutations' conditions read them.
-      def derive(kind, otherwise)
-        return otherwise unless store.entry(@key)
+      # context or the sticky values change too, since its mutations' conditions read them, and so is that of
+      # a schema whose keywords do. The block gets the node as the view describes it, which is worked out once
+      # and only for what reads it, so what reads the schema as written never pays for it.
+      def derive(kind, otherwise, describes = true)
+        entry = store.entry(@key)
+        return otherwise unless entry
 
-        version = store.version(@key)
         revision = store.api[:get_revision].call
-        context = @view && store.context_version
-        memo = nil
-        cached = @mutex.synchronize do
-          unless @memo && @memo[:version] == version && @memo[:revision] == revision && @memo[:context] == context
-            @memo = { version: version, revision: revision, context: context, made: {} }
+        reads = store.reads_values?(@key)
+        context = @view || reads ? store.context_version : nil
+        memo = @mutex.synchronize do
+          unless @memo && @memo[:entry].equal?(entry) && @memo[:revision] == revision && @memo[:context] == context
+            @memo = { entry: entry, revision: revision, context: context, made: {} }
           end
-          memo = @memo
-          memo[:made].key?(kind) ? [memo[:made][kind]] : nil
+          @memo
         end
+        cached = @mutex.synchronize { memo[:made].key?(kind) ? [memo[:made][kind]] : nil }
         return cached.first if cached
 
-        described = describe(@view)
-        made = yield(described&.first, described ? described.last : false)
-        @mutex.synchronize { memo[:made][kind] = made if @memo.equal?(memo) }
+        described = nil
+        if describes
+          known = @mutex.synchronize { memo.key?(:described) ? [memo[:described]] : nil }
+          described = known ? known.first : describe(@view, reads)
+          @mutex.synchronize { memo[:described] = described unless memo.key?(:described) }
+        end
+        made = yield(described&.node, described ? described.required : false, described)
+        @mutex.synchronize { memo[:made][kind] = made }
         made
       end
     end

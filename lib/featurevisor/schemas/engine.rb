@@ -1,20 +1,24 @@
 # frozen_string_literal: true
 
+require "json"
+
 module Featurevisor
   module Schemas
     # Compiles schema nodes, as the datafile holds them, into validators: the port of the JavaScript package's engine.
     module Engine
       # One validation: where issues go and how they are worded.
       class Run
-        attr_reader :schema, :sources, :issues, :match
-        attr_accessor :translate, :failed, :shapes, :trial, :depth
+        attr_reader :schema, :sources, :issues, :match, :read
+        attr_accessor :translate, :failed, :shapes, :trial, :depth, :reading
 
-        # match answers conditions in the schema's package evaluation, with the context its modules leave.
-        def initialize(schema, sources, translate, match, trial: false, depth: 0)
+        # match answers conditions in the schema's package evaluation, with the context its modules leave,
+        # and read what a keyword or an entry's param names, in the same evaluation.
+        def initialize(schema, sources, translate, match, read = nil, trial: false, depth: 0, reading: nil)
           @schema = schema
           @sources = sources
           @translate = translate
           @match = match
+          @read = read
           @issues = []
           @trial = trial
           @failed = false
@@ -22,14 +26,19 @@ module Featurevisor
           @shapes = []
           # How many references the walk follows at this point, which only a value nested as deep can need.
           @depth = depth
+          # How the value is read, for a schema that does not read every value as given.
+          @reading = reading
         end
 
+        # A run that only notes whether a branch fails, without wording anything.
         def trial_run
-          Run.new(schema, sources, translate, match, trial: true, depth: depth)
+          Run.new(schema, sources, translate, match, read, trial: true, depth: depth, reading: reading)
         end
       end
 
-      Position = Struct.new(:path, :lookup)
+      # where is the path of the value, lookup its messages and title, and around the object the field sits in,
+      # whose fields a lookup's key can read.
+      Position = Struct.new(:path, :lookup, :around)
 
       # The nodes a oneOf's branches resolved to, and the branch that takes each kind of value when no two take the same.
       OneOfKinds = Struct.new(:nodes, :by_kind)
@@ -44,11 +53,62 @@ module Featurevisor
       SHAPE_CODES = %w[type required enum const additionalProperties oneOf schemaNotFound format].freeze
       TYPES = %w[string integer number boolean array object].freeze
       NOTHING = ->(_value, _run, _at) {}
+      ABSENT = Values::ABSENT
+      # Where a reference keeps what mutations of the nodes around it change for this use of the schema.
+      OVERRIDES = :"\u0000overrides"
+      # Where a node of a view keeps the schemas whose references it stands in the place of.
+      INLINED = :"\u0000inlined"
+      # What sits beside a reference and belongs to the use, so a path to it stays there.
+      BESIDE_REFERENCE = %w[schema messages annotations excluded].freeze
+      # Stands for a branch of a oneOf in a rule's path, since a value says which one it is, and a path does not.
+      ANY_BRANCH = -1
+
+      # The keys a delivered node may hold in this release: the keywords this package reads, and what sits
+      # beside them. Datafiles carry no authoring keys, so any other key is a keyword from a newer release.
+      KNOWN_KEYS = %i[type schema oneOf format enum const minimum maximum exclusiveMinimum exclusiveMaximum multipleOf
+                      minLength maxLength pattern items minItems maxItems uniqueItems properties required
+                      dependentRequired additionalProperties excluded blank trim messages annotations mutations
+                      issues hash].push(OVERRIDES, INLINED).freeze
+      # The keywords that hold a list, so anything else in one is from a newer release, such as a read.
+      LIST_KEYWORDS = %i[required oneOf mutations issues].freeze
+      # The values each keyword that says how a field is read can hold.
+      READING_KEYWORDS = { excluded: [true, false], trim: [true, false], blank: %w[absent value] }.freeze
 
       module_function
 
       def lookup(mpath, scopes, title = nil, own = nil)
         Messages::Lookup.new(mpath, scopes, title, own)
+      end
+
+      EMPTY_FIELDS = {}.freeze
+
+      # An object's properties by their names as text, the keys of the values validated.
+      def named_fields(properties, resolver)
+        return EMPTY_FIELDS unless properties.is_a?(Hash)
+
+        resolver.kept(properties, :named) { properties.to_h { |key, field| [-key.to_s, field] }.freeze }
+      end
+
+      # The value of a key in a schema node, or nil for anything that is no node.
+      def child(node, key)
+        node.is_a?(Hash) ? node[key] : nil
+      end
+
+      # Deep equality of JSON values, as the engine compares a value with one a schema holds.
+      def same_json?(first, second)
+        Values.same?(first, second)
+      end
+
+      # The index of the first item that repeats an earlier one, or nil, in one pass.
+      def repeated_at(list)
+        seen = {}
+        list.each_with_index do |item, index|
+          text = Values.text_of(item)
+          return index if seen.key?(text)
+
+          seen[text] = true
+        end
+        nil
       end
 
       # Reports an issue at a position, worded by the messages around it. An own message, a check's, wins over every other.
@@ -82,7 +142,50 @@ module Featurevisor
       # Where a missing field's issue sits: at the field, worded by the messages for that field, with its title.
       def missing_field(path, mpath, scopes, field, resolver)
         scopes = own_scopes(field, mpath.length, resolver, scopes.dup)
-        Position.new(path, lookup(mpath, scopes, title_of(field, resolver)))
+        Position.new(path, lookup(mpath, scopes, title_of(field, resolver)), nil)
+      end
+
+      # The schema a reference leads to, as this use of it has it: after the schema's own mutations come the
+      # changes that mutations around the reference make, so the use has the last word, and every other use stays as it is.
+      def reference_of(node, resolver)
+        target = resolver.node(node[:schema])
+        overrides = node[OVERRIDES]
+        return target unless target && overrides.is_a?(Array)
+
+        use = resolver.kept(node, :use) { [target, target.merge(mutations: (target[:mutations] || []) + overrides)] }
+        # The reference leads to another schema now, in a later datafile.
+        use = resolver.keep(node, :use, [target, target.merge(mutations: (target[:mutations] || []) + overrides)]) unless use.first.equal?(target)
+        use.last
+      end
+
+      # How much of an operation's path leads to a reference that the rest goes on past, or nil.
+      def past_reference(rules, path)
+        return nil unless path.is_a?(Array)
+
+        node = rules
+        index = 0
+        while index < path.length
+          part = path[index]
+          return path[0...index] if node.is_a?(Hash) && node[:schema].is_a?(String) && !BESIDE_REFERENCE.include?(part)
+
+          case part
+          when "properties"
+            name = path[index + 1]
+            properties = child(node, :properties)
+            node = name.is_a?(String) && properties.is_a?(Hash) ? properties[name.to_sym] : nil
+            index += 2
+          when "items", "additionalProperties"
+            node = child(node, part.to_sym)
+            index += 1
+          when "oneOf"
+            branches = child(node, :oneOf)
+            position = path[index + 1]
+            node = branches.is_a?(Array) && position.is_a?(Integer) ? branches[position] : nil
+            index += 2
+          else return nil
+          end
+        end
+        nil
       end
 
       # A node's annotations, over those of the schema it references, so the reference's own win.
@@ -93,15 +196,21 @@ module Featurevisor
         key = node[:schema]
         return own unless key.is_a?(String) && !seen.include?(key)
 
-        referenced = annotations_of(resolver.node(key), resolver, seen + [key])
+        referenced = annotations_of(reference_of(node, resolver), resolver, seen + [key])
         return referenced.merge(own) if referenced && own
 
         own || referenced
       end
 
+      # A node's title annotation, through the schema it references.
       def title_of(node, resolver)
-        title = annotations_of(node, resolver)&.[](:title)
-        title.is_a?(String) ? title : nil
+        own_title(annotations_of(node, resolver))
+      end
+
+      # A title, which text that is empty or all white space is not.
+      def own_title(annotations)
+        title = annotations.is_a?(Hash) ? annotations[:title] : nil
+        title.is_a?(String) && !Values.blank_text?(title) ? title : nil
       end
 
       # What an enum's options annotation says about one value, keyed by the value, or its JSON text.
@@ -124,12 +233,28 @@ module Featurevisor
 
         scopes << Messages::Scope.new(node[:messages], base) if node[:messages].is_a?(Hash)
         key = node[:schema]
-        own_scopes(resolver.node(key), base, resolver, scopes, seen + [key]) if key.is_a?(String) && !seen.include?(key)
+        if key.is_a?(String) && !seen.include?(key)
+          own_scopes(reference_of(node, resolver), base, resolver, scopes, seen + [key])
+        end
         scopes
       end
 
-      # The node a reference resolves to, through any chain of references.
-      def resolve_node(node, resolver)
+      # What a node says of a value: the node a reference leads to, and for one with variants, its shared
+      # fields with those of the variant the value says it is. Without a value, the shared fields alone.
+      def resolve_node(node, resolver, value = ABSENT)
+        resolved = follow_node(node, resolver)
+        # A variant can have variants of its own, though never more than a value can nest.
+        MAX_REFERENCE_DEPTH.times do
+          variant = resolved && Variants.variant_for(resolved, value, resolver)
+          break unless variant
+
+          resolved = variant
+        end
+        resolved
+      end
+
+      # The node a reference leads to, through any chain of references.
+      def follow_node(node, resolver)
         # The references followed, kept only for a node that is one.
         seen = nil
         current = node
@@ -139,13 +264,13 @@ module Featurevisor
           return nil if seen&.include?(key)
 
           (seen ||= []) << key
-          current = resolver.node(key)
+          current = reference_of(current, resolver)
         end
         nil
       end
 
       def branch_kinds(resolved)
-        return nil if resolved[:oneOf].is_a?(Array)
+        return nil if resolved.nil? || resolved[:oneOf].is_a?(Array)
 
         type = resolved[:type]
         return [type == "integer" ? "number" : type.to_s] if type && type != ""
@@ -159,6 +284,22 @@ module Featurevisor
       def const_list?(node, resolver)
         branches = node[:oneOf]
         branches.is_a?(Array) && !branches.empty? && branches.all? { |branch| resolve_node(branch, resolver)&.key?(:const) }
+      end
+
+      # The one branch of a oneOf that takes a value's kind, or nil when several do, none does, or a branch
+      # cannot say what it takes.
+      def sole_branch(node, value, resolver)
+        kind = Values.kind_of(value)
+        sole = nil
+        node[:oneOf].each do |branch|
+          kinds = branch_kinds(resolve_node(branch, resolver))
+          return nil unless kinds
+          next unless kinds.include?(kind)
+          return nil if sole
+
+          sole = branch
+        end
+        sole
       end
 
       def compile_const_list(node, resolver)
@@ -189,7 +330,7 @@ module Featurevisor
           by_kind = {}
           disjoint = true
           nodes.each_with_index do |resolved, index|
-            kinds = resolved && branch_kinds(resolved)
+            kinds = branch_kinds(resolved)
             if kinds.nil?
               disjoint = false
             else
@@ -200,6 +341,13 @@ module Featurevisor
           cached = OneOfKinds.new(nodes, disjoint ? by_kind : nil)
         end
         lambda do |value, run, at|
+          # Objects told apart by a field: the one the value names judges it, with the shared fields.
+          variant = Variants.variant_for(node, value, resolver)
+          if variant
+            resolver.compile(variant).call(value, run, at)
+            next
+          end
+
           by_kind = kinds_now.call.by_kind
           if by_kind
             # The value's type selects a branch, whose own issues are the ones reported.
@@ -211,12 +359,25 @@ module Featurevisor
             end
             next
           end
-          matches = branches.count do |branch|
+          matches = 0
+          taken = nil
+          reading = run.reading
+          branches.each_with_index do |branch, index|
             trial = run.trial_run
-            branch.call(value, trial, at)
-            !trial.failed
+            # Each branch can exclude, trim or leave blank other fields than the next.
+            branch_node = branch_nodes[index]
+            read = reading ? reading.read(branch_node, value) : value
+            branch.call(read, trial, at)
+            next if trial.failed
+
+            matches += 1
+            taken = [branch_node, read]
           end
-          report(run, at, "oneOf", { matches: matches }) unless matches == 1
+          if matches != 1
+            report(run, at, "oneOf", { matches: matches })
+          elsif reading
+            reading.took(node, value, taken[0], taken[1])
+          end
         end
       end
 
@@ -224,16 +385,20 @@ module Featurevisor
         Values.number?(node[key]) ? node[key] : nil
       end
 
+      # What a type's rules take from a node, worked out once for the node itself and again for a copy that holds what it read.
+      def of_rules(node)
+        own = yield(node)
+        ->(rules) { rules.equal?(node) ? own : yield(rules) }
+      end
+
       def compile_string(node, resolver)
-        min_length = number_keyword(node, :minLength)
-        max_length = number_keyword(node, :maxLength)
+        lengths = of_rules(node) { |rules| [number_keyword(rules, :minLength), number_keyword(rules, :maxLength)] }
         format = node[:format]
         source = node[:pattern].is_a?(String) ? node[:pattern] : nil
         pattern = source && Patterns.compile(source)
-        lambda do |value, run, at|
-          if format == "date-time" ? Featurevisor::Conditions.portable_timestamp(value).nil? : format == "semver" && !Featurevisor.valid_version?(value)
-            report(run, at, "format", { format: format })
-          end
+        lambda do |value, run, at, rules|
+          report(run, at, "format", { format: format }) if format && !Formats.matches?(format, value)
+          min_length, max_length = lengths.call(rules)
           if min_length || max_length
             length = value.length
             report(run, at, "minLength", { minLength: min_length, length: length }) if min_length && length < min_length
@@ -247,30 +412,39 @@ module Featurevisor
         end
       end
 
+      # The keywords a number's rules hold, each only when it is a number, in the order of numbers' names.
+      def numbers_of(node)
+        %i[minimum maximum exclusiveMinimum exclusiveMaximum multipleOf].map { |name| number_keyword(node, name) }
+      end
+
       def compile_number(node)
-        minimum = number_keyword(node, :minimum)
-        maximum = number_keyword(node, :maximum)
-        lambda do |value, run, at|
-          report(run, at, "minimum", { minimum: minimum, value: value }) if minimum && value.to_f < minimum.to_f
-          report(run, at, "maximum", { maximum: maximum, value: value }) if maximum && value.to_f > maximum.to_f
+        numbers = of_rules(node) { |rules| numbers_of(rules) }
+        lambda do |value, run, at, rules|
+          minimum, maximum, above, below, multiple = numbers.call(rules)
+          number = value.to_f
+          report(run, at, "minimum", { minimum: minimum, value: value }) if minimum && number < minimum.to_f
+          report(run, at, "maximum", { maximum: maximum, value: value }) if maximum && number > maximum.to_f
+          report(run, at, "exclusiveMinimum", { exclusiveMinimum: above, value: value }) if above && number <= above.to_f
+          report(run, at, "exclusiveMaximum", { exclusiveMaximum: below, value: value }) if below && number >= below.to_f
+          report(run, at, "multipleOf", { multipleOf: multiple, value: value }) if multiple && !(number % multiple.to_f).zero?
         end
       end
 
       def compile_array(node, resolver)
-        min_items = number_keyword(node, :minItems)
-        max_items = number_keyword(node, :maxItems)
+        counts = of_rules(node) { |rules| [number_keyword(rules, :minItems), number_keyword(rules, :maxItems)] }
         items = node.key?(:items) ? compile_node(node[:items], resolver) : nil
         unique = node[:uniqueItems] == true
-        lambda do |value, run, at|
+        lambda do |value, run, at, rules|
+          min_items, max_items = counts.call(rules)
           report(run, at, "minItems", { minItems: min_items, count: value.length }) if min_items && value.length < min_items
           report(run, at, "maxItems", { maxItems: max_items, count: value.length }) if max_items && value.length > max_items
           if unique
-            repeated = (1...value.length).find { |index| (0...index).any? { |earlier| Values.same?(value[earlier], value[index]) } }
+            repeated = repeated_at(value)
             report(run, at, "uniqueItems", { index: repeated }) if repeated
           end
           mpath = at.lookup.mpath + ["[]"]
           value.each_with_index do |item, index|
-            position = Position.new(at.path + [index], lookup(mpath, at.lookup.scopes))
+            position = Position.new(at.path + [index], lookup(mpath, at.lookup.scopes), at.around)
             if items
               items.call(item, run, position)
             elsif !item.is_a?(String)
@@ -281,31 +455,58 @@ module Featurevisor
         end
       end
 
+      # The keys an object requires for a value, in order, each with the key that asks for it, or nil for one
+      # required lists: those, then for each key of dependentRequired the value has, the ones it brings.
+      # Each comes once.
+      def required_keys(node, value)
+        keys = {}
+        node[:required].each { |key| keys[key] = nil if key.is_a?(String) } if node[:required].is_a?(Array)
+        dependent = node[:dependentRequired]
+        if dependent.is_a?(Hash)
+          # In name order, so a key two others bring names the same one in every SDK.
+          dependent.map { |trigger, brings| [-trigger.to_s, brings] }.sort_by(&:first).each do |trigger, brings|
+            next if !brings.is_a?(Array) || Values.child_of(value, trigger).equal?(ABSENT)
+
+            brings.each { |key| keys[key] = trigger if key.is_a?(String) && !keys.key?(key) }
+          end
+        end
+        keys
+      end
+
+      # The params of a missing key's issue, naming the key that asks for it when another does.
+      def missing_params(key, depended)
+        depended.nil? ? { key: key } : { key: key, dependentOn: depended }
+      end
+
       def compile_object(node, resolver)
         properties = node[:properties].is_a?(Hash) ? node[:properties] : nil
         # Fields by their names as strings, the keys of the values validated.
         fields = (properties || {}).to_h { |key, property| [key.to_s, property] }
         compiled = fields.transform_values { |property| compile_node(property, resolver) }
-        # Frozen, since a missing key's issue path holds it.
-        required = node[:required].is_a?(Array) ? node[:required].grep(String).map { |key| -key } : []
+        # Without dependentRequired, what an object requires is the same for every value.
+        required = node[:dependentRequired].is_a?(Hash) ? nil : required_keys(node, {}).map { |key, trigger| [-key, trigger] }
         has_additional = node.key?(:additionalProperties)
         additional = node[:additionalProperties]
         compiled_additional = additional.is_a?(Hash) ? compile_node(additional, resolver) : nil
         lambda do |value, run, at|
           # Each key required lists must be there, whatever properties holds.
-          required.each do |key|
+          (required || required_keys(node, value)).each do |key, trigger|
             next if value.key?(key)
 
-            missing = missing_field(at.path + [key], at.lookup.mpath + [key], at.lookup.scopes, fields[key], resolver)
-            report(run, missing, "required", { key: key })
+            field = fields[key]
+            # What does not apply is never asked for.
+            next if field.is_a?(Hash) && field[:excluded] == true
+
+            missing = missing_field(at.path + [key], at.lookup.mpath + [key], at.lookup.scopes, field, resolver)
+            report(run, missing, "required", missing_params(key, trigger))
           end
           value.each do |key, child|
             if compiled.key?(key)
-              compiled[key].call(child, run, Position.new(at.path + [key], lookup(at.lookup.mpath + [key], at.lookup.scopes)))
+              compiled[key].call(child, run, Position.new(at.path + [key], lookup(at.lookup.mpath + [key], at.lookup.scopes), value))
             elsif additional == true
               next
             elsif compiled_additional
-              compiled_additional.call(child, run, Position.new(at.path + [key], lookup(at.lookup.mpath + ["*"], at.lookup.scopes)))
+              compiled_additional.call(child, run, Position.new(at.path + [key], lookup(at.lookup.mpath + ["*"], at.lookup.scopes), value))
             elsif properties || has_additional
               # Anything but true or a schema, false included, takes no key beyond properties. An extra key
               # has no field of its own, so the object that rejects it words its issue, without a title.
@@ -320,7 +521,7 @@ module Featurevisor
 
       # Where a key an object has no field for sits, worded by the object's messages, without a title of its own.
       def untitled(at, key)
-        Position.new(at.path + [key], lookup(at.lookup.mpath, at.lookup.scopes))
+        Position.new(at.path + [key], lookup(at.lookup.mpath, at.lookup.scopes), nil)
       end
 
       def type_matches?(type, value)
@@ -336,28 +537,13 @@ module Featurevisor
       end
 
       def compile_rules(node, resolver)
-        reference = node[:schema]
-        if reference.is_a?(String)
-          return lambda do |value, run, at|
-            if run.depth >= MAX_REFERENCE_DEPTH
-              resolver.reference_too_deep(run.schema)
-              next report(run, at, "refineError", {})
-            end
-            target = resolver.resolve(reference)
-            next report(run, at, "schemaNotFound", { schema: reference }) unless target
-
-            run.depth += 1
-            begin
-              target.last.call(value, run, at)
-            ensure
-              run.depth -= 1
-            end
-          end
-        end
+        return compile_reference(node, resolver) if node[:schema].is_a?(String)
         return compile_one_of(node, resolver) if node[:oneOf].is_a?(Array)
 
+        of_type = compile_typed(node, resolver)
+        own = ->(value, run, at) { of_type.call(value, run, at, node) }
         # A listed timestamp must still be one, so its typed rules run after the value matches.
-        typed = node[:format] == "date-time" ? compile_typed(node, resolver) : nil
+        typed = node[:format] == "date-time" ? own : nil
         if node.key?(:const)
           constant = node[:const]
           return lambda do |value, run, at|
@@ -368,19 +554,67 @@ module Featurevisor
             end
           end
         end
-        if node[:enum].is_a?(Array)
-          options = node[:enum]
-          return lambda do |value, run, at|
-            if options.any? { |option| Values.same?(value, option) }
-              typed&.call(value, run, at)
-              next
-            end
+        listed = lambda do |options, value, run, at|
+          if options.any? { |option| Values.same?(value, option) }
+            typed&.call(value, run, at)
+          else
             params = { options: options }
             put_titles(params, options.map { |option| option_entry(node, option) })
             report(run, at, "enum", params)
           end
         end
-        compile_typed(node, resolver)
+        names = Keywords.read_keywords(node)
+        unless names.empty?
+          return lambda do |value, run, at|
+            # An SDK whose evaluations read nothing for a package cannot say what a source holds,
+            # while a table written in place, with a key from a field beside it, needs none of it.
+            unread = false
+            reader = run.read || lambda { |_source|
+              unread = true
+              ABSENT
+            }
+            found = Keywords.resolve(node, names, reader, at.around)
+            if unread || found.problem
+              if found.problem && !unread
+                resolver.fail_read(run.schema, found.problem)
+              else
+                resolver.unsupported_keyword(run.schema, names.first.to_s)
+              end
+              next report(run, at, "refineError", {})
+            end
+            found.skipped.each { |skipped| resolver.read_skipped(run.schema, skipped) }
+            rules = found.rules
+            if rules[:enum].is_a?(Array)
+              listed.call(rules[:enum], value, run, at)
+            else
+              of_type.call(value, run, at, rules)
+            end
+          end
+        end
+        if node[:enum].is_a?(Array)
+          options = node[:enum]
+          return ->(value, run, at) { listed.call(options, value, run, at) }
+        end
+        own
+      end
+
+      def compile_reference(node, resolver)
+        key = node[:schema]
+        lambda do |value, run, at|
+          if run.depth >= MAX_REFERENCE_DEPTH
+            resolver.reference_too_deep(run.schema)
+            next report(run, at, "refineError", {})
+          end
+          target = reference_of(node, resolver)
+          next report(run, at, "schemaNotFound", { schema: key }) unless target
+
+          run.depth += 1
+          begin
+            resolver.compile(target).call(value, run, at)
+          ensure
+            run.depth -= 1
+          end
+        end
       end
 
       # A node's rules by its type: the type itself, then the keywords that type takes.
@@ -393,36 +627,36 @@ module Featurevisor
         number = type.nil? || type == "integer" || type == "number" ? compile_number(node) : nil
         array = type.nil? || type == "array" ? compile_array(node, resolver) : nil
         object = type.nil? || type == "object" ? compile_object(node, resolver) : nil
-        lambda do |value, run, at|
+        lambda do |value, run, at, rules|
           if unknown || (type && !type_matches?(type, value))
             report(run, at, "type", { type: node[:type], received: Values.kind_of(value) })
             next
           end
           case value
-          when String then string&.call(value, run, at)
-          when Integer, Float then number&.call(value, run, at)
-          when Array then array&.call(value, run, at)
+          when String then string&.call(value, run, at, rules)
+          when Integer, Float then number&.call(value, run, at, rules)
+          when Array then array&.call(value, run, at, rules)
           when Hash then object&.call(value, run, at)
           end
         end
       end
 
-      # The value at a dot path inside a value, for input leaves, or Values::ABSENT.
+      # The value at a dot path inside a value, through own keys only, for input leaves and reads, or ABSENT.
       def read_input(value, path)
         path.to_s.split(".", -1).reduce(value) do |current, part|
           case current
           when Hash
-            return Values::ABSENT unless current.key?(part)
+            return ABSENT unless current.key?(part)
 
             current[part]
           when Array
             # A list's own keys are its indexes and its length, as JavaScript reads items.0.name.
             next current.length if part == "length"
-            return Values::ABSENT unless Paths::INDEX.match?(part) && part.to_i < current.length
+            return ABSENT unless Paths::INDEX.match?(part) && part.to_i < current.length
 
             current[part.to_i]
           else
-            return Values::ABSENT
+            return ABSENT
           end
         end
       end
@@ -432,10 +666,14 @@ module Featurevisor
         ->(path) { read_input(value, path) }
       end
 
-      # Where the rule an issue reports sits in a node's rules, such as
-      # properties.taxId.pattern, and whether the walk reached it, which it does
-      # not through a reference or a oneOf.
-      def rule_of(rules, path, code)
+      # The first branch of a node's oneOf written in place that passes a test.
+      def branch_with(node, &test)
+        node[:oneOf].is_a?(Array) ? node[:oneOf].find(&test) : nil
+      end
+
+      # Where the rule an issue reports sits in a node's rules, such as properties.taxId.pattern, and
+      # whether the walk reached it, which it does not through a reference.
+      def rule_of(rules, path, code, params, resolver)
         # A missing or an extra key is a rule of the object around it.
         steps = %w[required additionalProperties].include?(code) ? path[0...-1] : path
         at = []
@@ -453,22 +691,58 @@ module Featurevisor
             at << "additionalProperties"
             current = node[:additionalProperties]
           else
-            return [at, false]
+            branch = branch_with(node) { |each| !child(child(each, :properties), step.to_s.to_sym).nil? }
+            return [at, false] unless branch
+
+            at.push("oneOf", ANY_BRANCH, "properties", step)
+            current = branch[:properties][step.to_s.to_sym]
           end
         end
+        # A reference's rules are the schema's it leads to, where a change to this use names itself.
+        return [at, false] if current.is_a?(Hash) && current[:schema].is_a?(String)
+
         case code
-        when "required" then at << "required"
+        when "required"
+          key = params[:key]
+          trigger = params[:dependentOn]
+          list = trigger.nil? ? [:required] : [:dependentRequired, trigger.to_sym]
+          asks = lambda do |holder|
+            keys = list.reduce(holder) { |held, name| child(held, name) }
+            keys.is_a?(Array) && keys.include?(key)
+          end
+          holder = current.is_a?(Hash) ? current : {}
+          texts = list.map(&:to_s)
+          # Which variant it is, is always asked for, and a variant can ask for its own fields.
+          if Variants.variants_of(holder, resolver)&.key == key
+            at << "oneOf"
+          elsif !asks.call(holder) && branch_with(holder, &asks)
+            at.push("oneOf", ANY_BRANCH, *texts)
+          else
+            at.push(*texts)
+          end
         when "additionalProperties" then at.push("properties", path.last.to_s)
         else at << code
         end
         [at, true]
       end
 
+      # Whether an operation that reaches what an object requires has to do with the key an issue is about:
+      # one that adds a key to the list, or takes one out, is about that key alone, while one that sets the
+      # list is about all of it.
+      def asks_for?(operation, rule, code, params)
+        return true unless code == "required"
+
+        own = operation[:own]
+        return own.include?(params[:dependentOn] || params[:key]) if own
+
+        operation[:path].length < rule.length || operation[:op] == "set" || operation[:value] == params[:key]
+      end
+
       # Whether an operation's path reaches a rule, as a prefix of it or, when the rule was reached, beyond it.
       def reaches?(operation, rule, whole)
         operation.zip(rule).first([operation.length, rule.length].min).all? do |part, step|
           # A selector picks an item by its fields, as any item can.
-          part.is_a?(Hash) || part == step
+          part.is_a?(Hash) || step == ANY_BRANCH || part == step
         end && (operation.length <= rule.length || whole)
       end
 
@@ -490,24 +764,57 @@ module Featurevisor
         id.split(",").map(&:to_i)
       end
 
+      # The value a path of keys and indexes leads to in a node's rules, or nil.
+      def value_at(rules, path)
+        path.reduce(rules) do |current, part|
+          if current.is_a?(Array) && part.is_a?(Integer) then current[part]
+          elsif part.is_a?(String) then child(current, part.to_sym)
+          else return nil
+          end
+        end
+      end
+
+      # Applies one mutation's operations, as the SDK does. A change past a reference stays with the reference
+      # instead, since the schema it leads to belongs to every other use too, and can change on its own.
+      def apply_mutation(rules, mutation)
+        operations = mutation[:operations]
+        return Featurevisor.apply_variable_operations(rules, operations) unless operations.is_a?(Array) &&
+                                                                                 operations.any? { |operation| operation.is_a?(Hash) && past_reference(rules, operation[:path]) }
+
+        operations.each do |operation|
+          applied = operation
+          owner = past_reference(rules, operation[:path])
+          if owner
+            reference = value_at(rules, owner)
+            change = operation.merge(path: operation[:path][owner.length..])
+            held = reference[OVERRIDES]
+            value = reference.merge(OVERRIDES => (held.is_a?(Array) ? held : []) + [{ key: mutation[:key], conditions: "*", operations: [change] }])
+            if owner.empty?
+              rules = value
+              next
+            end
+            applied = { op: "set", path: owner, value: value }
+          end
+          rules = Featurevisor.apply_variable_operations(rules, [applied])
+        end
+        rules
+      end
+
       # A node's rules with the mutations an id names applied in order, without mutations. The store keeps
       # them, so a view's nodes are the same object for the same mutations and their validators are kept.
       def mutated_rules(node, id, resolver)
         resolver.mutated(node, id) do
           rules = node.reject { |key, _| key == :mutations }
-          matched_of(id).each do |index|
-            rules = Featurevisor.apply_variable_operations(rules, node[:mutations][index][:operations])
-          end
+          matched_of(id).each { |index| rules = apply_mutation(rules, node[:mutations][index]) }
           raise ArgumentError, "Mutations of a schema node must keep it an object" unless rules.is_a?(Hash)
 
           rules
         end
       end
 
-      # A node whose rules change under conditions: each value is validated
-      # against the node with every mutation whose conditions match applied, in
-      # order. Each combination of matches compiles once and is kept for the node.
-      # An issue whose rule a matching mutation set or changed names the last such mutation.
+      # A node whose rules change under conditions: each value is validated against the node with every
+      # mutation whose conditions match applied, in order. Each combination of matches compiles once and is
+      # kept for the node. An issue whose rule a matching mutation set or changed names the last such mutation.
       def compile_mutations(node, resolver)
         mutations = node[:mutations]
         # Each mutation's name, frozen, since the issues it names carry it to modules.
@@ -545,16 +852,18 @@ module Featurevisor
             next unless issue.mutation.nil?
 
             # An issue entry's issue sits at its own path, so the mutation is one that changed issues.
-            sets = if issue.code == "refine"
-                     ->(path) { path.include?("issues") }
-                   else
-                     rule, whole = rule_of(rules, issue.path[at.path.length..] || [], issue.code)
-                     ->(path) { reaches?(path, rule, whole) }
-                   end
+            refine = issue.code == "refine"
+            rule, whole = refine ? [nil, nil] : rule_of(rules, issue.path[at.path.length..] || [], issue.code, issue.params, resolver)
             matched.reverse_each do |index|
-              mutation = mutations[index]
-              paths = (mutation[:operations] || []).map { |operation| operation.is_a?(Hash) ? operation[:path] || [] : [] }
-              next unless paths.any?(&sets)
+              named = (mutations[index][:operations] || []).any? do |operation|
+                path = operation.is_a?(Hash) ? operation[:path] : nil
+                next false unless path.is_a?(Array)
+
+                if refine then path.include?("issues")
+                else reaches?(path, rule, whole) && asks_for?(operation, rule, issue.code, issue.params)
+                end
+              end
+              next unless named
 
               run.issues[position] = issue.with(mutation: names[index])
               break
@@ -563,11 +872,58 @@ module Featurevisor
         end
       end
 
-      # An object's issues: after its own rules, each entry whose conditions match
-      # reports its issue at its path, with that field's title and the messages
-      # around it. An entry waits while an issue of shape sits at or inside its
-      # path, or anywhere in the object for an entry without one, as a check in
-      # code does, or at or inside a field its conditions read.
+      # Conditions as a tree, since datafiles can carry them as JSON text, as features' are.
+      def condition_tree(conditions)
+        # As the SDK reads it, white space may come first.
+        return conditions unless conditions.is_a?(String) && /\A\s*[{\["]/.match?(conditions)
+
+        JSON.parse(conditions, symbolize_names: true)
+      rescue JSON::ParserError
+        nil
+      end
+
+      # Whether conditions read anything but the value validated: a segment, an attribute, a variable or a feature.
+      def reads_outside?(conditions)
+        tree = condition_tree(conditions)
+        return tree.any? { |item| reads_outside?(item) } if tree.is_a?(Array)
+        return tree.is_a?(String) && tree != "*" unless tree.is_a?(Hash)
+
+        groups = %i[and or not].select { |group| tree.key?(group) }
+        return groups.any? { |group| reads_outside?(tree[group]) } unless groups.empty?
+
+        from = tree[:valueFrom]
+        tree[:input].nil? || (from.is_a?(Hash) && from[:input].nil?)
+      end
+
+      # Calls back with the input paths conditions read, in input and valueFrom, through every group.
+      def inputs_of(conditions, &found)
+        conditions = condition_tree(conditions)
+        conditions.each { |item| inputs_of(item, &found) } if conditions.is_a?(Array)
+        return unless conditions.is_a?(Hash)
+
+        found.call(conditions[:input]) if conditions[:input].is_a?(String)
+        from = conditions[:valueFrom]
+        found.call(from[:input]) if from.is_a?(Hash) && from[:input].is_a?(String)
+        %i[and or not].each { |group| inputs_of(conditions[group], &found) }
+      end
+
+      # An entry's params for its message: each literal as written, and each read answered, an input from
+      # the value at the entry's node. One with no value is left out, so the message fills it with nothing.
+      def entry_params(params, value, read)
+        resolved = {}
+        params.each do |name, param|
+          next if name == :refine || name == :title
+
+          found = param.is_a?(Hash) ? Keywords.read_source(param, read || ->(_source) { ABSENT }, value) : param
+          resolved[name] = found unless found.equal?(ABSENT)
+        end
+        resolved
+      end
+
+      # An object's issues: after its own rules, each entry whose conditions match reports its issue at its
+      # path, with that field's title and the messages around it. An entry waits while an issue of shape sits
+      # at or inside its path, or anywhere in the object for an entry without one, as a check in code does,
+      # or at or inside a field its conditions read, whose value it could not trust.
       def compile_issues(node, rules, resolver)
         entries = node[:issues]
         waits = entries.map do |entry|
@@ -575,7 +931,7 @@ module Featurevisor
 
           # Frozen, since the entry's issue path holds its own path's keys.
           own = [entry[:path].is_a?(String) && !entry[:path].empty? ? entry[:path].split(".").map { |part| -part } : []]
-          Views.inputs_of(entry[:conditions]) { |path| own << path.split(".") }
+          inputs_of(entry[:conditions]) { |path| own << path.split(".") }
           own
         end
         lambda do |value, run, at|
@@ -591,37 +947,78 @@ module Featurevisor
 
             # The entry's own path, read once with the fields it waits for.
             parts = waits[index].first
+            next if run.reading&.excludes?(node, parts, value)
+
             scopes = at.lookup.scopes.dup
             field = node
+            held = value
             parts.each_with_index do |part, depth|
-              field = resolve_node(field, resolver)&.dig(:properties, part.to_sym)
+              field = child(child(resolve_node(field, resolver, held), :properties), part.to_sym)
+              held = Values.child_of(held, part)
               own_scopes(field, at.lookup.mpath.length + depth + 1, resolver, scopes)
             end
             title = parts.empty? ? at.lookup.title : title_of(field, resolver)
             target = Position.new(at.path + parts, lookup(at.lookup.mpath + parts, scopes, title,
-                                                          entry[:message].is_a?(String) ? entry[:message] : nil))
-            report(run, target, "refine", { refine: entry[:key] })
+                                                          entry[:message].is_a?(String) ? entry[:message] : nil), nil)
+            # The entry's own params, read only now that it reports, never over refine or title.
+            params = entry[:params].is_a?(Hash) ? entry_params(entry[:params], value, run.read) : {}
+            report(run, target, "refine", params.merge(refine: entry[:key]))
           end
         end
+      end
+
+      # A keyword that holds a list, dependentRequired, whose fields each do, or one that says how a field is
+      # read, when it holds anything else.
+      def unknown_shape(node)
+        LIST_KEYWORDS.each { |keyword| return keyword.to_s if node.key?(keyword) && !node[keyword].is_a?(Array) }
+        READING_KEYWORDS.each do |keyword, allowed|
+          return keyword.to_s if node.key?(keyword) && !allowed.include?(node[keyword])
+        end
+        return nil unless node.key?(:dependentRequired)
+
+        dependent = node[:dependentRequired]
+        return "dependentRequired" unless dependent.is_a?(Hash)
+
+        other = dependent.keys.find { |key| !dependent[key].is_a?(Array) }
+        other ? "dependentRequired.#{other}" : nil
+      end
+
+      # What a node holds that this release cannot read, a key or a format, as [keyword, format], or nil.
+      # Keys under annotations and messages are not keywords, so a newer annotation never fails a schema.
+      def unsupported_in(node)
+        node.each_key { |key| return [key.to_s, nil] unless KNOWN_KEYS.include?(key) }
+        read = unknown_shape(node) || Keywords.unsupported_read(node)
+        return [read, nil] if read
+        return ["format", node[:format].to_s] if node.key?(:format) && !Formats::NAMES.include?(node[:format])
+
+        nil
       end
 
       # Compiles a schema node into a validator, with its messages and title in scope.
       def compile_node(node, resolver)
         return NOTHING unless node.is_a?(Hash)
+
+        # A keyword from a newer release fails the node closed, rather than letting through what its rule would refuse.
+        keyword, format = unsupported_in(node)
+        if keyword
+          return lambda do |_value, run, at|
+            resolver.unsupported_keyword(run.schema, keyword, format)
+            report(run, at, "refineError", {})
+          end
+        end
         return compile_mutations(node, resolver) if mutations?(node)
 
         rules = compile_rules(node, resolver)
         rules = compile_issues(node, rules, resolver) if node[:issues].is_a?(Array) && !node[:issues].empty?
         messages = node[:messages].is_a?(Hash) ? node[:messages] : nil
-        title = node.dig(:annotations, :title)
-        title = nil unless title.is_a?(String)
+        title = own_title(node[:annotations])
         return rules if messages.nil? && title.nil?
 
         lambda do |value, run, at|
           scopes = messages ? at.lookup.scopes + [Messages::Scope.new(messages, at.lookup.mpath.length)] : at.lookup.scopes
           # A reference's own title wins over the title of the schema it references.
           found = lookup(at.lookup.mpath, scopes, at.lookup.title.nil? ? title : at.lookup.title, at.lookup.own)
-          rules.call(value, run, Position.new(at.path, found))
+          rules.call(value, run, Position.new(at.path, found, at.around))
         end
       end
     end

@@ -221,6 +221,34 @@ module Featurevisor
       end
     end
 
+    # Issues in the order a person reads the form, for an error summary or for focusing the first field with
+    # an issue: issues about the whole value first, then by the handle's fields in their order, depth first,
+    # rows by index, with a key the schema does not describe after those it does. Give it the handle with_input
+    # makes for the value, when mutations or a choice bring some of the fields. Issues at one place keep the
+    # order they came in. Validation itself promises no order, since each platform walks a value in its own.
+    # The issues can be any that respond to path, such as findings of a server's own.
+    def self.order_issues(issues, handle)
+      names = {}.compare_by_identity
+      names_of = ->(at) { names[at] ||= at.fields.map(&:name) }
+      beyond = 2**53 - 1
+      rank_of = lambda do |issue|
+        at = handle
+        issue.path.map do |step|
+          if step.is_a?(Integer)
+            at = at&.field(step.to_s)
+            next step
+          end
+          position = at && names_of.call(at).index(step)
+          # Past every field the schema describes, and nothing below it is ordered.
+          at = position ? at.fields[position] : nil
+          position || beyond
+        end
+      end
+      ranked = issues.each_with_index.map { |issue, index| [issue, index, rank_of.call(issue)] }
+      # Arrays compare by their first difference, a place before the places inside it, and then by the order they came in.
+      ranked.sort_by { |_issue, index, rank| [rank, index] }.map(&:first)
+    end
+
     # Schemas for the instance create_featurevisor returns. Pass a child's context to validate instead of a child.
     def self.create(f, messages: nil, translate: nil)
       Instance.new(f, messages: messages, translate: translate)
@@ -230,13 +258,20 @@ end
 
 require_relative "schemas/values"
 require_relative "schemas/support"
+require_relative "schemas/formats"
+require_relative "schemas/keywords"
+require_relative "schemas/variants"
 require_relative "schemas/engine"
+require_relative "schemas/reading"
+require_relative "schemas/views"
 require_relative "schemas/store"
 require_relative "schemas/derived"
+require_relative "schemas/form_data"
 require_relative "schemas/handle"
 
 module Featurevisor
   module Schemas
-    private_constant :Derived, :Engine, :Messages, :Paths, :Patterns, :Store, :Values, :Views
+    private_constant :Derived, :Engine, :FormData, :Formats, :Keywords, :Messages, :Paths, :Patterns, :Reading, :Store,
+                     :Values, :Variants, :Views
   end
 end

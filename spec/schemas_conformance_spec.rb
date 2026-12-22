@@ -19,6 +19,25 @@ module SchemasSpecHelpers
     fields.merge!("message" => issue.message, "schema" => issue.schema) if message
     canonical(fields)
   end
+
+  # What a handle's constraints are as the fixtures write them.
+  def constraints_of(value)
+    { "required" => value.required || nil, "minLength" => value.min_length, "maxLength" => value.max_length,
+      "min" => value.min, "max" => value.max, "step" => value.step, "multiple" => value.multiple || nil }.compact
+  end
+
+  # A handle's members as the fixtures record them: constraints and options by field for an object, and its own otherwise.
+  def members_of(handle)
+    object = handle.render_as == "object"
+    progress = handle.progress
+    { "path" => handle.path, "fieldKeys" => handle.fields.map(&:name),
+      "constraints" => object ? handle.field_constraints.transform_values { |value| constraints_of(value) } : constraints_of(handle.constraints),
+      "options" => object ? handle.field_options.transform_values { |list| list.map(&:fields) } : handle.options.map(&:fields),
+      "renderAs" => handle.render_as, "reads" => handle.reads, "annotations" => handle.annotations, "hash" => handle.schema_hash,
+      "excluded" => handle.excluded?, "startingValues" => handle.starting_values, "payload" => handle.payload,
+      "dependents" => handle.reads.to_h { |read| [read, handle.dependents(read).sort] },
+      "progress" => { "required" => progress.required, "missing" => progress.missing } }
+  end
 end
 
 # Runs conformance/schemas-validation.json, the cases every schemas package passes.
@@ -29,13 +48,14 @@ RSpec.describe "Featurevisor::Schemas validation conformance" do
 
   it "is the version this runner knows" do
     expect(fixture["kind"]).to eq("featurevisor.schemas-validation")
-    expect(fixture["schemaVersion"]).to eq(2)
+    expect(fixture["schemaVersion"]).to eq(3)
+    expect(fixture["cases"]).not_to be_empty
   end
 
   fixture["cases"].each do |test_case|
     it test_case["name"] do
-      datafile = { schemaVersion: "4", revision: "1", segments: test_case["segments"] || {}, features: {}, variables: {},
-                   schemas: test_case["schemas"] }
+      datafile = { schemaVersion: "4", revision: "1", segments: test_case["segments"] || {}, features: {},
+                   variables: test_case["variables"] || {}, schemas: test_case["schemas"] }
       diagnostics = []
       # Errors reach on_diagnostic only at their own level or below.
       f = Featurevisor.create_featurevisor(datafile: JSON.generate(datafile),
@@ -43,10 +63,16 @@ RSpec.describe "Featurevisor::Schemas validation conformance" do
                                            on_diagnostic: ->(diagnostic) { diagnostics << diagnostic[:code] })
       schemas = Featurevisor::Schemas.create(f)
       expected = test_case["issues"].map { |issue| canonical(issue.slice("code", "path", "params", "mutation")) }.sort
+      # What validating answers with: the value as the rules read it, which a case can say.
+      validated = test_case.fetch("validated") { test_case.fetch("payload") { test_case["value"] } }
       # Twice, so a compiled schema answers as a fresh one does.
       2.times do
-        actual = schemas.validate(test_case["schema"], test_case["value"]).issues.map { |issue| portable(issue) }.sort
-        expect(actual).to eq(expected)
+        result = schemas.validate(test_case["schema"], test_case["value"])
+        expect(result.issues.map { |issue| portable(issue) }.sort).to eq(expected)
+        expect(canonical(result.value)).to eq(canonical(validated)) if result.valid?
+      end
+      if test_case.key?("payload")
+        expect(canonical(schemas.get(test_case["schema"]).with_input(test_case["value"]).payload)).to eq(canonical(test_case["payload"]))
       end
       # The error diagnostics the case reports, each once, when it gives them.
       expect(diagnostics.sort).to eq(test_case["diagnostics"].sort) if test_case.key?("diagnostics")
@@ -81,35 +107,115 @@ RSpec.describe "Featurevisor::Schemas on a built datafile" do
     end
   end
 
+  it "starts a form as JavaScript does" do
+    expected["starts"].each_with_index do |start, index|
+      saved = start["saved"]
+      given = Marshal.load(Marshal.dump(saved))
+      handle = schemas_for(datafile).get(start["schema"])
+      expect(canonical(handle.starting_values(given, context: (start["context"] || {}).transform_keys(&:to_sym)))).to eq(canonical(start["startingValues"])), "start #{index}"
+      # What it is given stays as it was.
+      expect(given).to eq(saved)
+    end
+  end
+
+  it "reads form data as JavaScript does" do
+    expected["forms"].each_with_index do |form, index|
+      handle = schemas_for(datafile).get(form["schema"])
+      expect(canonical(handle.from_form_data(form["data"]))).to eq(canonical(form["value"])), "form #{index}"
+      # Also as a hash of names to lists of texts, which keeps the texts of a name in order.
+      by_name = form["data"].each_with_object({}) { |(name, text), names| (names[name] ||= []) << text }
+      if by_name.length == form["data"].length
+        expect(canonical(handle.from_form_data(by_name))).to eq(canonical(form["value"])), "form #{index} by name"
+      end
+    end
+  end
+
   it "describes fields as JavaScript does" do
     schemas = schemas_for(datafile)
     sign_up = schemas.get("signUp")
     business = sign_up.with_input({ "accountType" => "business" })
-    handles = { "signUp" => sign_up, "accountType" => sign_up.field("accountType"), "displayName" => sign_up.field("displayName"),
-                "taxId" => sign_up.field("taxId"), "businessTaxId" => business.field("taxId"), "business" => business,
-                "newsletter" => sign_up.field("newsletter"), "businessNewsletter" => business.field("newsletter"),
-                "checkout" => schemas.get("checkout"), "register" => schemas.get("register"),
-                "profile" => schemas.get("profile") }
-    constraints = lambda do |value|
-      { "required" => value.required || nil, "minLength" => value.min_length, "maxLength" => value.max_length,
-        "min" => value.min, "max" => value.max, "step" => value.step, "multiple" => value.multiple || nil }.compact
-    end
+    order = schemas.get("order")
+    dutch_order = order.with_input({ "country" => "nl", "payment" => "giftCard" }, context: { country: "nl", depositLimit: 500 })
+    bank = schemas.get("payment").with_input({ "method" => "bank", "amount" => 5000, "cardToken" => "a" })
+    moving = schemas.get("household").with_input({ "moving" => true })
+    membership = schemas.get("membership").with_input({ "accountType" => "personal", "companyName" => "Acme", "nickname" => "", "seats" => nil,
+                                                        "password" => "", "billing" => { "city" => 5 }, "guests" => [{ "email" => " " }] })
+    member_business = schemas.get("membership").with_input({ "accountType" => "business", "companyName" => " Acme ", "nickname" => "  ",
+                                                             "billing" => { "country" => "nl" }, "guests" => [{ "email" => " " }] })
+    booking = schemas.get("booking")
+    booking_street = booking.with_input({ "street" => "Markt", "guests" => [{ "idType" => "passport" }, {}] })
+    handles = {
+      "signUp" => sign_up, "accountType" => sign_up.field("accountType"), "displayName" => sign_up.field("displayName"),
+      "taxId" => sign_up.field("taxId"), "businessTaxId" => business.field("taxId"), "business" => business,
+      "newsletter" => sign_up.field("newsletter"), "businessNewsletter" => business.field("newsletter"),
+      "checkout" => schemas.get("checkout"), "register" => schemas.get("register"), "profile" => schemas.get("profile"),
+      "delivery" => schemas.get("delivery"), "deliveryExpress" => schemas.get("delivery").with_input({ "country" => "nl", "express" => true }),
+      "payment" => schemas.get("payment"), "paymentIban" => schemas.get("payment").field("iban"), "paymentBank" => bank,
+      "paymentBankMethod" => bank.field("method"), "household" => schemas.get("household"),
+      "householdHoliday" => schemas.get("household").field("holiday"), "householdMoving" => moving, "membership" => membership,
+      "membershipCompany" => membership.field("companyName"), "membershipBusiness" => member_business,
+      "membershipBusinessCompany" => member_business.field("companyName"), "membershipGuest" => member_business.field("guests.0"),
+      "booking" => booking, "bookingCheckIn" => booking.field("checkIn"), "bookingStreet" => booking_street,
+      "bookingStreetCity" => booking_street.field("city"), "bookingStreetGuest" => booking_street.field("guests.0"),
+      "subscription" => schemas.get("subscription"), "subscriptionReader" => schemas.get("subscription").field("readers[]"),
+      "subscriptionNotify" => schemas.get("subscription").field("notify"), "order" => order, "dutchOrder" => dutch_order,
+      "dutchOrderKind" => dutch_order.field("documentKind")
+    }
+    expect(handles.keys.sort).to eq(expected["members"].keys.sort)
     handles.each do |name, handle|
       wanted = expected["members"][name]
-      expect(handle.path).to eq(wanted["path"]), name
-      expect(handle.fields.map(&:name)).to eq(wanted["fieldKeys"]), name
-      expect(handle.render_as).to eq(wanted["renderAs"]), name
-      expect(handle.reads).to eq(wanted["reads"]), name
-      expect(canonical(handle.annotations)).to eq(canonical(wanted["annotations"])), name
-      if handle.render_as == "object"
-        actual_constraints = handle.field_constraints.transform_values { |value| constraints.call(value) }
-        actual_options = handle.field_options.transform_values { |options| options.map(&:fields) }
-      else
-        actual_constraints = constraints.call(handle.constraints)
-        actual_options = handle.options.map(&:fields)
+      found = members_of(handle)
+      wanted["dependents"] = wanted["dependents"].transform_values(&:sort)
+      found.each do |member, value|
+        expect(canonical(value)).to eq(canonical(wanted[member])), "#{name} #{member}"
       end
-      expect(canonical(actual_constraints)).to eq(canonical(wanted["constraints"])), name
-      expect(canonical(actual_options)).to eq(canonical(wanted["options"])), name
+    end
+  end
+end
+
+# conformance/schemas-agreement.json: random schemas and values with the answers of the JavaScript package.
+# Point FEATUREVISOR_SCHEMAS_AGREEMENT at a longer file, from scripts/generate-schemas-agreement-conformance.mjs,
+# to run it instead.
+RSpec.describe "Featurevisor::Schemas agreement with JavaScript" do
+  include SchemasSpecHelpers
+
+  file = ENV["FEATUREVISOR_SCHEMAS_AGREEMENT"] || File.expand_path("../conformance/schemas-agreement.json", __dir__)
+  fixture = JSON.parse(File.read(file, encoding: "UTF-8"), max_nesting: false)
+
+  it "is the version this runner knows" do
+    expect(fixture["kind"]).to eq("featurevisor.schemas-agreement")
+    expect(fixture["schemaVersion"]).to eq(1)
+    expect(fixture["cases"]).not_to be_empty
+  end
+
+  fixture["cases"].each_with_index do |test_case, index|
+    it "case #{index}" do
+      datafile = { schemaVersion: "4", revision: "1", segments: {}, features: {}, variables: {}, schemas: test_case["schemas"] }
+      f = Featurevisor.create_featurevisor(datafile: JSON.generate(datafile), log_level: "fatal")
+      handle = Featurevisor::Schemas.create(f).get("form")
+      expect(handle.reads.sort).to eq(test_case["reads"].sort)
+      test_case["values"].each_with_index do |expected, position|
+        where = "value #{position}: #{JSON.generate(test_case["schemas"])} #{JSON.generate(expected["value"])}"
+        result = handle.validate(expected["value"])
+        wanted = expected["issues"].map { |issue| canonical(issue.merge("schema" => "form")) }.sort
+        expect(result.issues.map { |issue| portable(issue, message: true) }.sort).to eq(wanted), "#{where} issues"
+        expect(canonical(result.value)).to eq(canonical(expected["validated"])), "#{where} validated" if result.valid?
+        view = handle.with_input(expected["value"])
+        expect(canonical(view.payload)).to eq(canonical(expected["payload"])), "#{where} payload"
+        expect(canonical("required" => view.progress.required, "missing" => view.progress.missing)).to eq(canonical(expected["progress"])), "#{where} progress"
+        expect(canonical(handle.starting_values(expected["value"]))).to eq(canonical(expected["startingValues"])), "#{where} starting values"
+        expected["fields"].each do |path, wanted_field|
+          field = view.field(path)
+          object = field.render_as == "object"
+          got = { "constraints" => object ? field.field_constraints.transform_values { |value| constraints_of(value) } : constraints_of(field.constraints),
+                  "options" => object ? field.field_options.transform_values { |list| list.map(&:fields) } : field.options.map(&:fields),
+                  "renderAs" => field.render_as, "excluded" => field.excluded? }
+          %w[constraints options renderAs excluded].each do |name|
+            expect(canonical(got[name])).to eq(canonical(wanted_field[name])), "#{where} field #{path} #{name}"
+          end
+          expect(view.dependents(path).sort).to eq(wanted_field["dependents"].sort), "#{where} field #{path} dependents"
+        end
+      end
     end
   end
 end

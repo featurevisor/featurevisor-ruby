@@ -78,7 +78,7 @@ RSpec.describe "Featurevisor::Schemas release review" do
     _f, schemas = build(subject: { hash: "s1", type: "object", required: %w[name ghost],
                                    properties: { name: { type: "string", annotations: { title: "Name" } } } })
     issues = schemas.validate("subject", {}).issues
-    expect(issues.map(&:message)).to eq(["Value at \"name\" is required.", "Value at \"ghost\" is required."])
+    expect(issues.map(&:message)).to eq(["Name is required.", "Value at \"ghost\" is required."])
     expect(issues.first.params).to eq({ key: "name", title: "Name" })
   end
 
