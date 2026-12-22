@@ -40,6 +40,14 @@
 - `version` is the schema's hash and a digest of what its rules read in the handle's context, never the context in clear. An `enum` issue of a list of consts names the mutation that changed one of its branches.
 - Schema specs in `featurevisor test` also read `expectedExcluded`, and `expectedConstraints` may name `minItems` and `maxItems`.
 - `featurevisor test` fails every case of a spec lint refuses, listed with `_test.refusal`, with one error per refusal worded with the spec's source and the path in it, builds nothing for it, runs the other specs and fails the run.
+- Every path the package writes quotes a key a path would read otherwise, such as `labels["member.joined"]`, and `field` reads it back, escaped quotes and a `]` inside quotes included. `Featurevisor::Schemas.format_path` writes one, and `field` takes a whole number as a row's index.
+- Form data reads each row and open value under the mutations its own value brings, a field several variants share by the variant the value chooses, keeps an all empty row of nullable objects, leaves out an optional object nothing was posted for, reads the keys of an object that allows any value as text, and reads only a box as `false`. It stops at the first reading seen before.
+- `readOnly` on an object reaches its fields, a saved optional object that holds no value starts as nothing saved, an open object's value issue carries its `key`, a missing discriminator names only a mutation that changes which branches there are, and `progress` counts a choice a lookup took away as missing.
+- A lookup whose key field has no value waits silently, unless `ifMissing` gives a `value`.
+- `version` follows a datafile that keeps its revision, and `subscribe` follows `version`, so a context or a sticky value its rules read is heard too.
+- Checks and lookups run only for a field the value's rules have now, a check's params that are not JSON values fail it closed with `schema_check_error`, a field a check reads across rows lists the other rows among its dependents, `dependents` gives the same frozen list while it says the same, and an error raised while an issue is worded reaches the caller.
+- The main SDK's module API names the first unknown key of a condition construct in order of code points, so the words of `comparison` and `valueFrom` diagnostics list keys sorted.
+- `featurevisor test` fails each case of a refused spec with the refusals of its own `_case.refusal`, and reaches the fields of `expectedConstraints` and `expectedExcluded` without joining keys by dots.
 - Schema specs in `featurevisor test` read `stickyFeatures` and `stickyVariables`, and compare `expectedConstraints`.
 
 ## 4.3.0
