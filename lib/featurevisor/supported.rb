@@ -114,13 +114,13 @@ module Featurevisor
                 elsif conditions.key?(:not) then :not
                 end
         # A group here has something beside it, as one alone returned above.
-        conditions.each_key { |key| return "key #{key}" unless key == group } if group
+        sorted_keys(conditions).each { |key| return "key #{key}" unless key == group } if group
         own = reader_key(conditions, readers)
-        return "comparison #{conditions.keys.join(",")}" unless own
+        return "comparison #{sorted_keys(conditions).join(",")}" unless own
 
         known = READER_KEYS
       end
-      conditions.each_key { |key| return "key #{key}" unless known.include?(key) || key == own } unless counted
+      sorted_keys(conditions).each { |key| return "key #{key}" unless known.include?(key) || key == own } unless counted
       operator = conditions[:operator]
       return "operator #{operator}" if operator.is_a?(String) && !OPERATORS.key?(operator)
       return nil unless conditions.key?(:valueFrom)
@@ -156,10 +156,15 @@ module Featurevisor
     end
 
     def self.source_keys(read)
-      read.is_a?(Hash) ? read.keys.join(",") : ""
+      read.is_a?(Hash) ? sorted_keys(read).join(",") : ""
     end
 
-    private_class_method :reader_key, :source_is_known?, :source_keys
+    # A construct's keys in order of code points, since several languages keep no written order.
+    def self.sorted_keys(hash)
+      hash.keys.sort_by(&:to_s)
+    end
+
+    private_class_method :reader_key, :source_is_known?, :source_keys, :sorted_keys
 
     # The warning for conditions with a construct this SDK does not know. The entity's
     # key is left out when a package gives none, and the release when the datafile has none.
