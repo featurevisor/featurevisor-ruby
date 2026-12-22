@@ -856,7 +856,7 @@ A handle is stable and reads the current datafile whenever it is used. Keep one 
 
 `field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references, and goes into a nullable object and the [branches one field tells apart](https://featurevisor.com/docs/schemas/#tell-objects-apart). It stops at any other `oneOf`. A field's handle reports issues with paths relative to the field, and a path the schema lacks fails closed with `schemaNotFound`.
 
-Ruby has no absent value for a field handle, since `nil` is JSON null, which is a value. `sign_up.field('displayName').validate(nil)` checks null, where a form library in JavaScript passes `undefined` for a missing field.
+Form libraries validate an empty field by passing no value, and Ruby has none apart from `nil`. So a field's handle reads `nil` as the rules read it, as missing, as [Count an empty input as missing](https://featurevisor.com/docs/schemas/#count-an-empty-input-as-missing) says, unless the field says `blank: value`. `sign_up.field('taxId').validate(nil)` passes, `sign_up.field('displayName').validate(nil)` reports `required`, since `signUp` requires a display name, and `sign_up.field('password').validate(nil)` reports `type`, since its `blank: value` keeps null as a value, which is not text.
 
 Before the datafile has arrived, or when its target does not deliver the schema, `schema_hash` is `nil`, so a form can wait for it. It is not named `hash`, since every Ruby object has a `hash` that must be a number.
 
