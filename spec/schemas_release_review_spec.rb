@@ -78,7 +78,7 @@ RSpec.describe "Featurevisor::Schemas release review" do
     _f, schemas = build(subject: { hash: "s1", type: "object", required: %w[name ghost],
                                    properties: { name: { type: "string", annotations: { title: "Name" } } } })
     issues = schemas.validate("subject", {}).issues
-    expect(issues.map(&:message)).to eq(["Value at \"name\" is required.", "Value at \"ghost\" is required."])
+    expect(issues.map(&:message)).to eq(["Name is required.", "Value at \"ghost\" is required."])
     expect(issues.first.params).to eq({ key: "name", title: "Name" })
   end
 
@@ -143,7 +143,7 @@ RSpec.describe "Featurevisor::Schemas release review" do
       3.times { expect(schemas.validate("tree", nested(129)).issues.map(&:code)).to eq(["refineError"]) }
       expect(diagnostics.map { |diagnostic| diagnostic.slice(:level, :code, :message, :details) }).to eq([{
         level: "error", code: "schema_reference_depth", details: { schemaKey: "tree" },
-        message: 'Schema "tree" fails the value closed, since the value is nested more than 128 references deep.'
+        message: 'Schema "tree" fails the value closed, since its references nest more than 128 deep in the value, or come back to it at the same value.'
       }])
       f.set_datafile(datafile(tree, "2"))
       schemas.validate("tree", nested(129))
@@ -191,7 +191,7 @@ RSpec.describe "Featurevisor::Schemas release review" do
 
   describe "a view" do
     let(:content) do
-      { signUp: { hash: "s1", type: "object", properties: { taxId: { type: "string" } },
+      { signUp: { hash: "s1", type: "object", properties: { taxId: { type: "string" } }, required: [],
                   mutations: [{ key: "dutch", conditions: [{ attribute: "country", operator: "equals", value: "nl" }],
                                 operations: [{ op: "appendUnique", path: ["required"], value: "taxId" }] }] } }
     end

@@ -164,6 +164,141 @@ RSpec.describe FeaturevisorCLI::Commands::Test do
     end
   end
 
+  describe "specs lint refuses" do
+    it "fails every case of a refused spec with an error for each refusal, builds nothing for it and runs the rest" do
+      command = described_class.new(options)
+      refusal = [{ path: ["assertions", 0, "description"], message: 'Unknown matrix value "row.plan"' },
+                 { path: [], message: "Nothing to test" }]
+      own = [{ path: ["assertions", 1], message: "Not run, since lint refuses this spec at assertions.0.description" }]
+      refused = { segment: "paid", assertions: [{ description: "The ${{ row.plan }} plan", _case: { id: "a", refusal: [refusal.first] } },
+                                                { description: "Another", _case: { id: "b", refusal: own } },
+                                                { description: "Listed before cases carried theirs", _case: { id: "c" } }],
+                  _test: { source: "tests/segments/paidMatrix.spec.yml", set: nil, entityType: "segment", refusal: refusal } }
+      empty = { segment: "free", assertions: [], _test: { source: "tests/segments/free.spec.yml", set: nil, entityType: "segment", refusal: refusal } }
+      other = { segment: "ghost", assertions: [{ description: "Runs as usual", context: {}, expectedToMatch: true, _case: { id: "c" } }],
+                _test: { source: "tests/segments/ghost.spec.yml", set: nil, entityType: "segment" } }
+      expect(command).not_to receive(:execute_assertion).with(refused, any_args)
+      expect(command).not_to receive(:create_tester_instance)
+      report = command.send(:run_tests, [refused, empty, other], {}, {}, "error", nil, nil)
+      by_source = report[:results].to_h { |result| [result[:source], result] }
+
+      cases = by_source["tests/segments/paidMatrix.spec.yml"][:cases]
+      expect(cases.map { |entry| entry[:passed] }).to eq([false, false, false])
+      # A case carries its own refusals, and one from a listing from before that has every one of the spec's.
+      expect(cases[0][:errors].map { |error| error[:message] }).to eq(['tests/segments/paidMatrix.spec.yml, assertions.0.description: Unknown matrix value "row.plan"'])
+      expect(cases[1][:errors].map { |error| error[:message] }).to eq(["tests/segments/paidMatrix.spec.yml, assertions.1: Not run, since lint refuses this spec at assertions.0.description"])
+      messages = cases[2][:errors].map { |error| error[:message] }
+      expect(messages).to eq(['tests/segments/paidMatrix.spec.yml, assertions.0.description: Unknown matrix value "row.plan"',
+                              "tests/segments/paidMatrix.spec.yml: Nothing to test"])
+      expect(cases.first[:errors].map { |error| error[:type] }.uniq).to eq(["spec"])
+      expect(cases.first[:errors].first[:details][:code]).to eq("invalid_test_spec")
+      # A spec without an expanded assertion fails as one case.
+      expect(by_source["tests/segments/free.spec.yml"][:cases].length).to eq(1)
+      expect(by_source["tests/segments/free.spec.yml"][:passed]).to be(false)
+      # The other spec runs as usual, and the run fails.
+      ran = by_source["tests/segments/ghost.spec.yml"][:cases].first
+      expect(ran[:passed]).to be(false)
+      expect(ran[:errors].map { |error| error[:details].is_a?(Hash) ? error[:details][:code] : nil }).not_to include("invalid_test_spec")
+      expect(report[:passed]).to be(false)
+    end
+  end
+
+  describe "schema assertions" do
+    let(:datafile) do
+      { schemaVersion: "4", revision: "1", segments: {}, features: {}, variables: { longestName: { type: "integer", defaultValue: 5 } },
+        schemas: { team: { hash: "t1", type: "object", required: ["name"],
+                           properties: { name: { type: "string", maxLength: { variable: "longestName" }, trim: true },
+                                         members: { type: "array", items: { type: "object", required: ["email"],
+                                                                             properties: { email: { type: "string" }, phone: { type: "string" } },
+                                                                             mutations: [{ key: "owner", conditions: "*",
+                                                                                           operations: [{ op: "appendUnique", path: ["required"], value: "phone" }] }] } } } } } }
+    end
+
+    def run(assertion)
+      described_class.new(options).send(:run_test_schema, "team", assertion, datafile)
+    end
+
+    it "reads the sticky variables an assertion gives, and the constraints of each field it expects some for" do
+      passing = run(value: { name: "  Ada  " }, expectedToBeValid: true,
+                    expectedConstraints: [{ path: ["name"], required: true, maxLength: 5 }, { path: ["members", 0, "email"], required: true }])
+      expect(passing[:has_error]).to be(false)
+      sticky = run(stickyVariables: { longestName: 2 }, value: { name: "Ada" },
+                   expectedIssues: [{ path: ["name"], code: "maxLength", params: { maxLength: 2 } }])
+      expect(sticky[:has_error]).to be(false)
+    end
+
+    it "says how the constraints differ, with undefined for one the field does not have" do
+      failing = run(value: {}, expectedConstraints: [{ path: ["name"], required: false, maxLength: 4, step: 1 }])
+      expect(failing[:errors].first[:message]).to eq(
+        "The constraints differ from expectedConstraints:\n" \
+        "       [\"name\"] required: expected false, found true\n" \
+        "       [\"name\"] maxLength: expected 4, found 5\n" \
+        "       [\"name\"] step: expected 1, found undefined"
+      )
+    end
+
+    it "fails a constraints path that names no field" do
+      card = { type: "object", properties: { method: { const: "card" }, cardToken: { type: "string" } } }
+      bank = { type: "object", properties: { method: { const: "bank" }, iban: { type: "string" } } }
+      order = { schemaVersion: "4", revision: "1", segments: {}, features: {}, variables: {}, schemas: { order: {
+        hash: "o1", type: "object", properties: {
+          name: { type: "string" },
+          items: { type: "array", items: { type: "object", properties: { note: { type: "string" } } } },
+          labels: { type: "object", additionalProperties: { type: "string" } },
+          extras: { type: "object", additionalProperties: true },
+          payment: { type: "object", oneOf: [card, bank] }
+        }
+      } } }
+      value = { name: "Ada", extras: { colour: "red" }, payment: { method: "card" } }
+      check = lambda do |paths|
+        described_class.new(options).send(:run_test_schema, "order",
+                                          { value: JSON.parse(JSON.generate(value)),
+                                            expectedConstraints: paths.map { |path| { path: path, required: false } } }, order)
+      end
+
+      # The last is another variant's field, which is excluded now and still a field.
+      named = check.call([[], ["name"], ["items", 7, "note"], ["labels", "any"], ["extras", "colour"],
+                          %w[payment cardToken], %w[payment iban]])
+      expect(named[:errors]).to eq("")
+      unnamed = check.call([["nmae"], ["items", 7, "nte"], ["name", 0], %w[name first], %w[items note],
+                            %w[extras size], %w[payment nope]])
+      expect(unnamed[:errors].first[:message]).to eq([
+        "The constraints differ from expectedConstraints:",
+        '       ["nmae"] names no field',
+        '       ["items",7,"nte"] names no field',
+        '       ["name",0] names no field',
+        '       ["name","first"] names no field',
+        '       ["items","note"] names no field',
+        '       ["extras","size"] names no field',
+        '       ["payment","nope"] names no field'
+      ].join("\n"))
+    end
+
+    it "walks the excluded fields of a schema that is a list by row" do
+      guests = { schemaVersion: "4", revision: "1", segments: {}, features: {}, variables: {}, schemas: { guests: {
+        hash: "g1", type: "array",
+        items: { type: "object", properties: { kind: { type: "string" }, age: { type: "integer", excluded: true } } }
+      } } }
+      check = lambda do |value, excluded|
+        described_class.new(options).send(:run_test_schema, "guests", { value: value, expectedExcluded: excluded }, guests)
+      end
+
+      expect(check.call([{ "kind" => "child", "age" => 7 }, { "kind" => "adult" }], [[0, "age"], [1, "age"]])[:errors]).to eq("")
+      expect(check.call([{ "kind" => "adult" }], [])[:errors].first[:message])
+        .to eq("The excluded fields differ from expectedExcluded:\n       unexpected: [0,\"age\"]")
+    end
+
+    it "says why a datafile lacks the schema, for each way it can" do
+      command = described_class.new(options)
+      expect(command.send(:undelivered_schema_message, "team", "production", "forms", { schemaVersion: "4" }))
+        .to eq('Target "forms" does not deliver schema "team". Tag the schema for it, or list it in its includeSchemas.')
+      expect(command.send(:undelivered_schema_message, "team", "production", "web", { schemaVersion: "2" }))
+        .to start_with('Target "web" builds datafiles with schema "2", which carry no schemas.')
+      expect(command.send(:undelivered_schema_message, "team", "production", nil, { schemaVersion: "4" }))
+        .to eq('The datafile for environment "production" lacks schema "team", since its file could not be read. Run lint to see why.')
+    end
+  end
+
   describe "test execution behavior" do
     it "executes every shared check fixture case with a fresh native instance" do
       fixture = JSON.parse(File.read(File.expand_path("../conformance/test-checks.json", __dir__), encoding: "UTF-8"), symbolize_names: true)

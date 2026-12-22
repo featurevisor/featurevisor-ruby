@@ -17,6 +17,32 @@ module Featurevisor
         end
       end
 
+      # The steps a path or a form name can take into a value, far deeper than any form.
+      MAX_STEPS = 256
+
+      # Concrete paths, for asking whether any is at or inside a place without comparing each with each.
+      class Tree
+        def initialize
+          @root = {}
+          @any = false
+        end
+
+        def add(path)
+          @any = true
+          path.reduce(@root) { |part, step| part[step.to_s] ||= {} }
+        end
+
+        # Whether a path added is path, or one inside it.
+        def reaches?(path)
+          part = @root
+          path.each do |step|
+            part = part[step.to_s]
+            return false unless part
+          end
+          @any
+        end
+      end
+
       INDEX = /\A(?:0|[1-9][0-9]{0,8})\z/
       ITEMS = Step.new(:items, nil, nil).freeze
       VALUES = Step.new(:values, nil, nil).freeze
@@ -37,14 +63,53 @@ module Featurevisor
         !key.empty? && key != "*" && !INDEX.match?(key) && !key.match?(/[.\[\]]/)
       end
 
-      # A number after a dot or in brackets is an index, so items.0 and items[0] are the same.
-      def parse(path)
+      # The text of a key quoted in brackets, from the quote at start, and where the bracket after it closes, or nil
+      # where no bracket follows the closing quote. A backslash escapes the next character, and double quotes read
+      # as JSON reads them.
+      def read_quoted(chars, start)
+        quote = chars[start]
+        index = start + 1
+        while index < chars.length
+          char = chars[index]
+          if char == "\\"
+            index += 2
+            next
+          end
+          if char == quote
+            return nil unless chars[index + 1] == "]"
+
+            inside = chars[(start + 1)...index].join
+            key = inside.gsub(/\\(.)/m) { Regexp.last_match(1) }
+            if quote == '"'
+              key = begin
+                JSON.parse("\"#{inside}\"")
+              rescue JSON::ParserError
+                # An escape JSON does not know stands for the character after it.
+                key
+              end
+            end
+            return [key, index + 1]
+          end
+          index += 1
+        end
+        nil
+      end
+
+      # A number after a dot or in brackets is an index, so items.0 and items[0] are the same. A key in quotes in
+      # brackets is that key, whatever it holds, so labels["member.joined"] and labels["2024"] are keys, as
+      # format_steps writes them. Read once, in time that grows with the length of the path whatever its
+      # characters, and with a limit, it stops as soon as it has more steps than the limit, so a long name from a
+      # request is refused early.
+      def parse(path, limit = nil)
+        # A request's name can hold bytes that are no UTF-8, which no issue's path may.
+        chars = Values.text(path.to_s).chars
         steps = []
         key = +""
         index = 0
-        path = path.to_s
-        while index < path.length
-          character = path[index]
+        length = chars.length
+        closes = true
+        while index < length
+          character = chars[index]
           if character == "."
             steps << step(key) unless key.empty?
             key = +""
@@ -52,26 +117,92 @@ module Featurevisor
           elsif character == "["
             steps << step(key) unless key.empty?
             key = +""
-            finish = path.index("]", index)
-            inside = finish ? path[(index + 1)...finish] : path[(index + 1)..]
-            steps << (inside.empty? ? ITEMS : step(inside, inside.delete_prefix('"').delete_prefix("'").delete_suffix('"').delete_suffix("'")))
-            index = finish ? finish + 1 : path.length
+            quoted = chars[index + 1] == '"' || chars[index + 1] == "'" ? read_quoted(chars, index + 1) : nil
+            if quoted
+              steps << Step.new(:key, -quoted[0], nil)
+              index = quoted[1] + 1
+              return steps if limit && steps.length > limit
+
+              next
+            end
+            finish = nil
+            if closes
+              scan = index + 1
+              scan += 1 while scan < length && chars[scan] != "]"
+              scan < length ? finish = scan : closes = false
+            end
+            inside = chars[(index + 1)...(finish || length)].join
+            # One quote goes at each end, of either kind, as JavaScript's /^["']|["']$/g takes them.
+            steps << (inside.empty? ? ITEMS : step(inside, inside.sub(/\A["']/, "").sub(/["']\z/, "")))
+            index = finish ? finish + 1 : length
           else
             key << character
             index += 1
           end
+          return steps if limit && steps.length > limit
         end
         steps << step(key) unless key.empty?
         steps
       end
 
-      def format_steps(steps)
-        format_path(steps.map(&:part)).gsub(".[]", "[]")
+      PARSED_LIMIT = 1024
+      @parsed = {}
+      private_constant :PARSED_LIMIT
+
+      # parse for names a request repeats, such as the names of a form: kept up to a bound, and never changed.
+      # Read without a lock, as a hit is one lookup, and what a thread stores is whole before it is stored.
+      def parse_known(path, limit = nil)
+        found = @parsed[path]
+        return found if found
+
+        steps = parse(path, limit).freeze
+        # A long name is read and not kept, since what is kept is bounded by count and not by size.
+        return steps if path.to_s.length > 256
+
+        @parsed = {} if @parsed.size >= PARSED_LIMIT
+        @parsed[-path.to_s] = steps
       end
 
-      # The keys and indexes of a path joined with dots.
+      # A key in brackets, quoted as JSON quotes text, for a key parse would read otherwise: one with a dot, a
+      # bracket or nothing in it, *, or digits that read as an index.
+      def quoted_key(key)
+        "[#{JSON.generate(key)}]"
+      end
+
+      # A path with a key after it: by a dot, or quoted in brackets where a path would read the key otherwise.
+      def join_key(at, key)
+        key = key.to_s
+        return at + quoted_key(key) unless reads_as_key?(key)
+
+        at.empty? ? key : "#{at}.#{key}"
+      end
+
+      # A path as a handle writes it, the one writer of paths: keys by dots, each quoted in brackets where a path
+      # would read it otherwise, such as labels["member.joined"], indexes by dots, [] for every item and * for
+      # every value.
+      def format_steps(steps)
+        text = +""
+        steps.each do |step|
+          case step.kind
+          when :key then text = join_key(text, step.key)
+          when :index then text = text.empty? ? step.index.to_s : "#{text}.#{step.index}"
+          when :items then text += "[]"
+          else text = text.empty? ? "*" : "#{text}.*"
+          end
+        end
+        text
+      end
+
+      # A path of keys and indexes as a field name with dots, such as items.0.name, the names forms give their
+      # inputs: indexes by dots, and keys as format_steps writes them, quoted where a path would read them otherwise.
       def format_path(path)
-        path.map(&:to_s).join(".")
+        return path[0].to_s if path.length == 1 && path[0].is_a?(String) && reads_as_key?(path[0])
+
+        text = +""
+        path.each do |part|
+          text = part.is_a?(Integer) ? (text.empty? ? part.to_s : "#{text}.#{part}") : join_key(text, part)
+        end
+        text
       end
 
       # A field's message path: keys, [] for items and * for an open object's values.
@@ -95,6 +226,16 @@ module Featurevisor
         end
       end
 
+      # Whether steps start with the given ones, each the same: the same key, the same index, or [] with [].
+      def starts_with?(steps, start)
+        return false if steps.length < start.length
+
+        start.each_with_index.all? do |step, at|
+          other = steps[at]
+          step.kind == other.kind && step.key == other.key && step.index == other.index
+        end
+      end
+
       def steps_of(path)
         path.map { |part| part.is_a?(Integer) ? Step.new(:index, nil, part) : Step.new(:key, part.to_s, nil) }
       end
@@ -103,7 +244,7 @@ module Featurevisor
     # How issues are worded: the form's messages, then the schema's, then the application's, then the default.
     module Messages
       Scope = Struct.new(:messages, :base)
-      Lookup = Struct.new(:mpath, :scopes, :title, :own)
+      Lookup = Struct.new(:mpath, :scopes, :title, :own, :list_title, :value_key)
       Sources = Struct.new(:form, :app, :info)
       SEPARATOR = "\u001f"
       PLACEHOLDER = /\{\{|\}\}|\{([^{}]*)\}/
@@ -115,10 +256,22 @@ module Featurevisor
 
       module_function
 
+      # A form's messages by field, as a schema's messages are written: a key that holds a message is an issue
+      # code, and a key that holds a map is a field path, read as field reads one. So "address.city" written out
+      # and address with city inside it word the same field, and an item is [] at any index.
       def form_messages(messages)
-        (messages || {}).each_with_object({}) do |(field, codes), by_path|
-          (by_path[Paths.message_path(field.to_s).join(SEPARATOR)] ||= {}).merge!(codes.transform_keys(&:to_s))
+        by_path = {}
+        add = lambda do |prefix, map|
+          map.each do |name, entry|
+            if entry.is_a?(Hash)
+              add.call(prefix + Paths.message_path(name.to_s), entry)
+            else
+              (by_path[prefix.join(SEPARATOR)] ||= {})[name.to_s] = entry
+            end
+          end
         end
+        add.call([], messages || {})
+        by_path
       end
 
       def navigate(messages, steps, from)
@@ -126,7 +279,7 @@ module Featurevisor
         steps[from..].each do |step|
           return nil unless node.is_a?(Hash)
 
-          node = Values.child(node, step)
+          node = node[step.to_sym]
         end
         node.is_a?(Hash) ? node : nil
       end
@@ -154,8 +307,12 @@ module Featurevisor
         end
       end
 
+      # What a message says, or nil for a function that answers no text, which the next message then words.
       def apply(message, params, info)
-        message.respond_to?(:call) ? message.call(params, info) : fill(message.to_s, params)
+        return fill(message.to_s, params) unless message.respond_to?(:call)
+
+        said = message.call(params, info)
+        said.is_a?(String) ? said : nil
       end
 
       def param(params, name)
@@ -166,27 +323,83 @@ module Featurevisor
         path.empty? ? "Value" : "Value at #{JSON.generate(Paths.format_path(path))}"
       end
 
-      # The default wording of each issue, in lint's English.
-      def default_message(code, params, path)
+      FORMATS = {
+        "date" => "a date such as 2026-01-31", "date-time" => "a timestamp such as 2026-01-31T09:00:00Z",
+        "semver" => "a version such as 1.2.3"
+      }.freeze
+      # What a value of each type is to someone filling in a form.
+      KINDS = { "string" => "text", "integer" => "a whole number", "number" => "a number", "boolean" => "yes or no" }.freeze
+
+      def characters(count)
+        count == 1 ? "character" : "characters"
+      end
+
+      def items(count)
+        count == 1 ? "item" : "items"
+      end
+
+      # The choices an enum names, or nil for none, as for an option source or a list read from a table with
+      # no entry: their titles when every one has one, since those are what a person picks from.
+      def choices(params)
+        listed = params.key?(:titles) ? params[:titles] : params[:options]
+        return nil unless listed.is_a?(Array) && !listed.empty?
+
+        listed.map { |option| option.is_a?(String) ? option : Values.stringify(option) }.join(", ")
+      end
+
+      # The default wording for a field that has a title: what is wrong, in the words of the form it is in.
+      # What was found stays in the issue's params, since whoever typed it can see it.
+      def titled_message(title, code, params)
+        case code
+        when "type"
+          kind = KINDS[params[:type].to_s]
+          kind ? "#{title} must be #{kind}." : "#{title} is not valid."
+        when "const"
+          # A box that has to be ticked.
+          params[:const] == true ? "#{title} is required." : "#{title} must be #{format_param(params[:const])}."
+        when "enum" then choices(params) ? "#{title} must be one of #{choices(params)}." : "#{title} is not one of its choices."
+        when "minimum" then "#{title} must be at least #{param(params, :minimum)}."
+        when "maximum" then "#{title} must be at most #{param(params, :maximum)}."
+        when "exclusiveMinimum" then "#{title} must be more than #{param(params, :exclusiveMinimum)}."
+        when "exclusiveMaximum" then "#{title} must be less than #{param(params, :exclusiveMaximum)}."
+        when "multipleOf" then "#{title} must be a multiple of #{param(params, :multipleOf)}."
+        when "minLength" then "#{title} must be at least #{param(params, :minLength)} #{characters(params[:minLength])} long."
+        when "maxLength" then "#{title} must be at most #{param(params, :maxLength)} #{characters(params[:maxLength])} long."
+        when "pattern" then "#{title} is not in the expected format."
+        when "format" then "#{title} must be #{FORMATS[params[:format].to_s]}."
+        when "minItems" then "#{title} must have at least #{param(params, :minItems)} #{items(params[:minItems])}."
+        when "maxItems" then "#{title} must have at most #{param(params, :maxItems)} #{items(params[:maxItems])}."
+        when "uniqueItems" then "#{title} must not have the same item twice."
+        when "required" then "#{title} is required."
+        when "oneOf", "refine" then "#{title} is not valid."
+        when "refineError" then "#{title} could not be checked."
+        end
+      end
+
+      # The default wording of each issue: a titled field's own, or else lint's English, which names the path
+      # and what was found for whoever wrote the code.
+      def default_message(code, params, path, mpath)
+        # A schema's own title names the whole form, not a field in it.
+        title = params[:title]
+        titled = !mpath.empty? && title.is_a?(String) ? titled_message(title, code, params) : nil
+        return titled if titled
+
         at = subject(path)
         case code
-        when "type" then "#{at} must be #{TYPE_NAMES.fetch(params[:type].to_s) { format_param(params[:type]) }} (got #{param(params, :received)})."
+        when "type" then "#{at} must be #{TYPE_NAMES[params[:type].to_s] || format_param(params[:type])} (got #{param(params, :received)})."
         when "const" then "#{at} must equal #{Values.stringify(params[:const])}."
-        when "enum"
-          listed = params.key?(:titles) ? params[:titles] : params[:options]
-          # An option source's lookup knows no list to name.
-          return "#{at} is not one of its choices." unless listed.is_a?(Array)
-
-          "#{at} must be one of #{listed.map { |option| option.is_a?(String) ? option : Values.stringify(option) }.join(", ")}."
+        when "enum" then choices(params) ? "#{at} must be one of #{choices(params)}." : "#{at} is not one of its choices."
         when "minimum" then "#{at} must be at least #{param(params, :minimum)} (got #{param(params, :value)})."
         when "maximum" then "#{at} must be at most #{param(params, :maximum)} (got #{param(params, :value)})."
-        when "minLength" then "#{at} must be at least #{param(params, :minLength)} characters long (got #{param(params, :length)})."
-        when "maxLength" then "#{at} must be at most #{param(params, :maxLength)} characters long (got #{param(params, :length)})."
+        when "exclusiveMinimum" then "#{at} must be more than #{param(params, :exclusiveMinimum)} (got #{param(params, :value)})."
+        when "exclusiveMaximum" then "#{at} must be less than #{param(params, :exclusiveMaximum)} (got #{param(params, :value)})."
+        when "multipleOf" then "#{at} must be a multiple of #{param(params, :multipleOf)} (got #{param(params, :value)})."
+        when "minLength" then "#{at} must be at least #{param(params, :minLength)} #{characters(params[:minLength])} long (got #{param(params, :length)})."
+        when "maxLength" then "#{at} must be at most #{param(params, :maxLength)} #{characters(params[:maxLength])} long (got #{param(params, :length)})."
         when "pattern" then "#{at} does not match the expected pattern."
-        when "format"
-          params[:format] == "date-time" ? "#{at} must be a timestamp such as 2026-01-31T09:00:00Z." : "#{at} must be a version such as 1.2.3."
-        when "minItems" then "#{at} must have at least #{param(params, :minItems)} #{params[:minItems] == 1 ? "item" : "items"} (got #{param(params, :count)})."
-        when "maxItems" then "#{at} must have at most #{param(params, :maxItems)} #{params[:maxItems] == 1 ? "item" : "items"} (got #{param(params, :count)})."
+        when "format" then "#{at} must be #{FORMATS[params[:format].to_s]}."
+        when "minItems" then "#{at} must have at least #{param(params, :minItems)} #{items(params[:minItems])} (got #{param(params, :count)})."
+        when "maxItems" then "#{at} must have at most #{param(params, :maxItems)} #{items(params[:maxItems])} (got #{param(params, :count)})."
         when "uniqueItems" then "#{at} must not repeat items (item #{param(params, :index)} repeats an earlier one)."
         when "required" then "#{at} is required."
         when "additionalProperties" then "#{at} is not allowed."
@@ -223,7 +436,10 @@ module Featurevisor
         # An option source's enum names no list, so a wording that fills one in is passed over.
         listless = code == "enum" && !params.key?(:options) && !params.key?(:titles)
         form = sources.form.dig(lookup.mpath.join(SEPARATOR), code)
-        return apply(form, params, sources.info) if wording?(form) && fits?(form, listless)
+        if wording?(form) && fits?(form, listless)
+          said = apply(form, params, sources.info)
+          return said unless said.nil?
+        end
 
         lookup.scopes.each do |scope|
           next if scope.base > lookup.mpath.length
@@ -234,9 +450,12 @@ module Featurevisor
         return fill(lookup.own, params) if lookup.own.is_a?(String) && fits?(lookup.own, listless)
 
         app = sources.app[code]
-        return apply(app, params, sources.info) if wording?(app) && fits?(app, listless)
+        if wording?(app) && fits?(app, listless)
+          said = apply(app, params, sources.info)
+          return said unless said.nil?
+        end
 
-        default_message(code, params, path)
+        default_message(code, params, path, lookup.mpath)
       end
     end
 
@@ -438,6 +657,9 @@ module Featurevisor
       end
 
       def match?(regex, text)
+        # A value with an invalid byte matches no pattern.
+        return false if text.include?(Values::INVALID)
+
         regex.match?(text)
       rescue ArgumentError, Encoding::CompatibilityError
         false

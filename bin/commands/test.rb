@@ -323,7 +323,13 @@ module FeaturevisorCLI
           elsif type == :scenario && assertions.empty?
             assertions = [{ description: "malformed scenario spec", __missing_assertions: true }]
           end
-          if !invalid_discriminator && %i[feature variable scenario schema].include?(type) && !@options.targets.empty?
+          refusal = test.dig(:_test, :refusal)
+          refusal = nil unless refusal.is_a?(Array) && !refusal.empty?
+          if refusal && assertions.empty?
+            # A spec without an expanded assertion fails as one case.
+            assertions = [{ description: "refused test spec" }]
+          end
+          if !refusal && !invalid_discriminator && %i[feature variable scenario schema].include?(type) && !@options.targets.empty?
             assertions = assertions.select { |assertion| assertion[:target].nil? || @options.targets.include?(assertion[:target]) }
             next if assertions.empty?
           end
@@ -339,9 +345,15 @@ module FeaturevisorCLI
 
           assertions.each do |assertion|
             next unless assertion.is_a?(Hash)
-            test_result = execute_assertion(test, type, assertion, datafiles_by_key, segments_by_key, level, set)
+
+            # A spec lint refuses fails every case with one error per refusal, building nothing for it.
+            # Each case carries the refusals that belong to it, and a listing from before that has the spec's.
+            case_refusal = assertion.dig(:_case, :refusal)
+            case_refusal = refusal unless case_refusal.is_a?(Array) && !case_refusal.empty?
+            test_result = refusal ? refused_result(result[:source], case_refusal) : nil
+            test_result ||= execute_assertion(test, type, assertion, datafiles_by_key, segments_by_key, level, set)
             test_result ||= { has_error: true, errors: "      ✘ test assertion could not be evaluated\n", duration: 0 }
-            errors = error_objects(test_result[:errors], type: type, assertion: assertion)
+            errors = error_objects(test_result[:errors], type: refusal ? nil : type, assertion: assertion)
             case_result = {
               id: assertion.dig(:_case, :id),
               description: assertion[:description],
@@ -362,6 +374,17 @@ module FeaturevisorCLI
 
         finalize_report!(report)
         report
+      end
+
+      # The result of a case of a spec lint refuses: an error for each thing lint said, worded with the spec's
+      # source and the path in the spec, which is left out when it is empty.
+      def refused_result(source, refusal)
+        errors = refusal.map do |entry|
+          path = entry[:path].is_a?(Array) ? entry[:path] : []
+          where = path.empty? ? source.to_s : "#{source}, #{path.join(".")}"
+          { type: "spec", message: "#{where}: #{entry[:message]}", path: path, details: { code: "invalid_test_spec" } }
+        end
+        { has_error: true, errors: errors, duration: 0 }
       end
 
       def execute_assertion(test, type, assertion, datafiles_by_key, segments_by_key, level, set)
@@ -449,11 +472,11 @@ module FeaturevisorCLI
                     end
           record.call(message, "datafile", nil)
         elsif !(datafile[:schemas].is_a?(Hash) && datafile[:schemas].key?(schema.to_sym))
-          record.call(%(Target "#{target || "undefined"}" does not deliver schema "#{schema}". Tag the schema for it, or list it in its includeSchemas.), schema, nil)
+          record.call(undelivered_schema_message(schema, environment, target, datafile), schema, nil)
         elsif !schemas_gem?
           record.call("Schema specs need the featurevisor-schemas gem. Add it beside featurevisor.", "featurevisor-schemas", nil)
         else
-          issues = validate_schema(schema, assertion, datafile)
+          issues, constraints, excluded = validate_schema(schema, assertion, datafile)
           valid = issues.empty?
           if [true, false].include?(assertion[:expectedToBeValid]) && assertion[:expectedToBeValid] != valid
             message = if valid
@@ -478,6 +501,19 @@ module FeaturevisorCLI
               record.call("The issues differ from expectedIssues:\n" + lines.join("\n"), assertion[:expectedIssues], issues)
             end
           end
+          if assertion.key?(:expectedExcluded)
+            # Every field listed, and no other, in any order.
+            expected = (assertion[:expectedExcluded].is_a?(Array) ? assertion[:expectedExcluded] : []).map { |path| JSON.generate(path) }
+            found = excluded.map { |path| JSON.generate(path) }
+            lines = (expected - found).map { |path| "       missing: #{path}" } + (found - expected).map { |path| "       unexpected: #{path}" }
+            unless lines.empty?
+              record.call("The excluded fields differ from expectedExcluded:\n" + lines.join("\n"), assertion[:expectedExcluded], excluded)
+            end
+          end
+          lines = constraint_lines(assertion[:expectedConstraints], constraints)
+          unless lines.empty?
+            record.call("The constraints differ from expectedConstraints:\n" + lines.join("\n"), assertion[:expectedConstraints], constraints)
+          end
         end
         duration = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
         { has_error: !errors.empty?, errors: errors.empty? ? "" : errors, duration: duration }
@@ -495,18 +531,149 @@ module FeaturevisorCLI
         end
       end
 
-      # The issues a value has, as a test result shows them, without the schema key every issue repeats.
+      # Why an assertion's datafile lacks the schema it tests, for each way it can.
+      def undelivered_schema_message(schema, environment, target, datafile)
+        if target && datafile[:schemaVersion] == "2"
+          %(Target "#{target}" builds datafiles with schema "2", which carry no schemas. Test schema "#{schema}" without a target, or with one that builds schema "4".)
+        elsif target
+          %(Target "#{target}" does not deliver schema "#{schema}". Tag the schema for it, or list it in its includeSchemas.)
+        else
+          # A datafile without a target carries every schema, so this one could not be read.
+          %(The datafile#{environment.is_a?(String) && !environment.empty? ? %( for environment "#{environment}") : ""} lacks schema "#{schema}", since its file could not be read. Run lint to see why.)
+        end
+      end
+
+      # The issues a value has, as a test result shows them, without the schema key every issue repeats,
+      # and what a form reads at each field the assertion expects constraints for, under its context
+      # and sticky values.
       def validate_schema(schema, assertion, datafile)
-        instance = Featurevisor.create_featurevisor(datafile: datafile, context: assertion[:context] || {}, log_level: "fatal")
+        instance = Featurevisor.create_featurevisor(datafile: datafile, context: assertion[:context] || {},
+                                                    sticky_features: parse_sticky(assertion[:stickyFeatures]),
+                                                    sticky_variables: assertion[:stickyVariables].is_a?(Hash) ? assertion[:stickyVariables] : {},
+                                                    log_level: "fatal")
         schemas = Featurevisor::Schemas.create(instance)
-        schemas.validate(schema, assertion[:value]).issues.map do |issue|
+        issues = schemas.validate(schema, assertion[:value]).issues.map do |issue|
           described = { path: issue.path, code: issue.code }
           described[:mutation] = issue.mutation unless issue.mutation.nil?
           described.merge(message: issue.message, params: issue.params)
         end
+        constraints = []
+        excluded = []
+        if assertion[:expectedConstraints].is_a?(Array) || assertion.key?(:expectedExcluded)
+          view = schemas.get(schema).with_input(assertion[:value])
+          if assertion[:expectedConstraints].is_a?(Array)
+            constraints = assertion[:expectedConstraints].map do |expected|
+              path = expected[:path]
+              # Nil marks a path that names no field, which the comparison says.
+              next nil if path.is_a?(Array) && !names_field?(view, assertion[:value], path)
+
+              constraints_at(view, path)
+            end
+          end
+          excluded = excluded_in(view, JSON.parse(JSON.generate(assertion[:value]))) if assertion.key?(:expectedExcluded)
+        end
+        [issues, constraints, excluded]
       ensure
         schemas&.close
         instance&.close
+      end
+
+      # The fields a view leaves out, as expectedExcluded lists them: for a plain object, or the root, the handle's
+      # fields in order and then the value's own keys besides them, in the value's order, each one excluded listed
+      # and nothing inside it, and what is not excluded walked when the value holds an object or a list there. A
+      # list whose handle renders as one has each row that is not null walked by its index.
+      def excluded_in(handle, value, path = [], found = [])
+        object = value.is_a?(Hash)
+        if value.is_a?(Array) && handle.render_as == "list"
+          value.each_with_index do |row, index|
+            excluded_in(handle.field(index.to_s), row, path + [index], found) if row.is_a?(Hash) || row.is_a?(Array)
+          end
+        elsif object || path.empty?
+          keys = handle.fields.map(&:name)
+          value.each_key { |key| keys << key unless keys.include?(key) } if object
+          keys.each do |key|
+            child = handle.send(:child, key)
+            own = object ? value[key] : nil
+            if child.excluded? then found << (path + [key])
+            elsif own.is_a?(Hash) || own.is_a?(Array) then excluded_in(child, own, path + [key], found)
+            end
+          end
+        end
+        found
+      end
+
+      # Whether each step of a path leads somewhere, so a misspelt one does not read as a field with no
+      # constraints. Text is a key the value holds, a field the object lists, or a key whose values the schema
+      # describes. A number is a row the value holds, or any row of a list, since a form can add it.
+      def names_field?(view, value, path)
+        at = view
+        held = value.is_a?(Hash) || value.is_a?(Array) ? JSON.parse(JSON.generate(value)) : value
+        path.each do |step|
+          if step.is_a?(Numeric)
+            row = step >= 0 && step == step.to_i
+            holds = row && held.is_a?(Array) && step < held.length
+            return false unless holds || (row && %w[list multiselect].include?(at.render_as))
+
+            held = holds ? held[step.to_i] : nil
+            at = at.field(step.to_i.to_s)
+          else
+            key = step.to_s
+            holds = held.is_a?(Hash) && held.key?(key)
+            following = at.send(:child, key)
+            return false unless holds || at.send(:field_keys).include?(key) || !following.render_as.nil?
+
+            held = holds ? held[key] : nil
+            at = following
+          end
+        end
+        true
+      end
+
+      # A field's constraints as a form reads them from a view: the object holding it lists them by key, so
+      # a row's field reads its row's, and the value itself has its own.
+      def constraints_at(view, path)
+        raise ArgumentError, "A `path` in expectedConstraints is a list, such as [address, city], not #{JSON.generate(path)}." unless path.is_a?(Array)
+
+        found = if path.empty?
+                  view.render_as == "object" ? nil : view.constraints
+                elsif !path.last.is_a?(Integer)
+                  parent = path.length > 1 ? view.field(Featurevisor::Schemas::Issue.of(path[0...-1], '', '').field) : view
+                  parent.render_as == "object" ? parent.field_constraints[path.last.to_s] : nil
+                end
+        return {} unless found
+
+        { required: found.required || nil, minLength: found.min_length, maxLength: found.max_length, min: found.min, max: found.max,
+          step: found.step, multiple: found.multiple || nil, minItems: found.min_items, maxItems: found.max_items }.compact
+      end
+
+      CONSTRAINT_MEMBERS = %i[required minLength maxLength min max step multiple minItems maxItems].freeze
+
+      # How each constraint an assertion expects differs from what a form reads, one line each, with
+      # undefined for one the field does not have.
+      def constraint_lines(expected, found)
+        return [] unless expected.is_a?(Array)
+
+        expected.each_with_index.flat_map do |entry, index|
+          next "       #{JSON.generate(entry[:path])} names no field" unless found[index]
+
+          actual = found[index]
+          # In the order the contract lists them, which a spec's own order is not kept in.
+          CONSTRAINT_MEMBERS.filter_map do |member|
+            next unless entry.key?(member)
+
+            want = entry[member]
+            got = actual[member]
+            got = false if member == :required && got.nil?
+            next if got == want
+
+            "       #{JSON.generate(entry[:path])} #{member}: expected #{javascript_json(want)}, found #{got.nil? ? "undefined" : javascript_json(got)}"
+          end
+        end
+      end
+
+      # JSON as JavaScript writes it, where a number that is whole has no fraction.
+      def javascript_json(value)
+        value.is_a?(Float) && value.finite? && value == value.floor ? value.to_i.to_s : JSON.generate(value)
       end
 
       # Whether an issue has every field an expected issue gives, params by JSON equality.

@@ -596,6 +596,11 @@ module Featurevisor
 
     private
 
+    # The modules a package's evaluation runs, for deciding what it must make before a module can ask for it.
+    def package_modules_manager
+      @modules_manager
+    end
+
     BULK = { __featurevisor_bulk: true }.freeze
     private_constant :BULK
 
@@ -998,6 +1003,9 @@ module Featurevisor
       instance = self
       {
         get_revision: -> { instance.get_revision },
+        # A number that grows with every new datafile, context, sticky value and module, before any listener
+        # hears of the change, so what a package keeps can be told to be older than what a listener sees.
+        get_generation: -> { @evaluation_generation },
         on_diagnostic: lambda do |handler, options = {}|
           next -> {} if @closed
 
@@ -1025,6 +1033,19 @@ module Featurevisor
         # Featurevisor::Conditions.missing_value for no value.
         match_conditions: lambda do |conditions, context = {}, options = {}|
           PackageConditions.match(instance, conditions, context, options, mod)
+        end,
+        # The first construct in conditions this SDK does not know, such as an operator from a newer release, in
+        # words, or nil when it knows them all, with the leaves the readers name known too. Conditions given as
+        # text are parsed. match_conditions answers such conditions as not matching, so a package whose
+        # conditions tighten what it accepts asks this first, to fail closed instead.
+        find_unsupported_condition: lambda do |conditions, options = {}|
+          parsed = conditions
+          if conditions.is_a?(String)
+            # Text that is no JSON, such as a segment key, is a construct every SDK knows.
+            parsed = conditions.lstrip.start_with?("{", "[", "\"") ? (JSON.parse(conditions, symbolize_names: true) rescue nil) : nil
+          end
+          readers = (options || {})[:readers] || {}
+          parsed.is_a?(Hash) || parsed.is_a?(Array) ? Supported.find_unsupported_condition(parsed, readers.transform_keys(&:to_sym)) : nil
         end,
         # Answers for a package's own entry as a getter answers for a flag, through every
         # phase: every module's before_evaluation, with type and key naming the entry, then

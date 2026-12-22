@@ -44,7 +44,7 @@ RSpec.describe Featurevisor::Schemas do
     sign_up = {
       signUp: {
         hash: "s1", type: "object",
-        properties: { taxId: { type: "string" }, name: { type: "string" } },
+        properties: { taxId: { type: "string" }, name: { type: "string" } }, required: [],
         mutations: [{ key: "dutch", conditions: dutch, operations: [{ op: "appendUnique", path: ["required"], value: "taxId" }] }],
         issues: [{ key: "noAda", conditions: ["dutch", { input: "name", operator: "equals", value: "Ada" }], path: "name", message: "Pick another name" }]
       }
@@ -81,10 +81,10 @@ RSpec.describe Featurevisor::Schemas do
   it "raises from parse with the issues and flattens them" do
     schemas = described_class.create(f)
     expect(schemas.parse("signUp", valid)).to equal(valid)
-    expect { schemas.parse("signUp", { "password" => "x" }) }.to raise_error(Featurevisor::Schemas::ValidationError) { |error|
+    expect { schemas.parse("signUp", { "password" => "x" }) }.to raise_error(Featurevisor::Schemas::Error) { |error|
       expect(error.schema).to eq("signUp")
-      expect(error.message).to eq('signUp: 2 issues. Value at "username" is required.')
-      expect(error.flatten.field_errors["password"]).to eq(['Value at "password" must be at least 8 characters long (got 1).'])
+      expect(error.message).to eq('signUp: 2 issues. Username is required.')
+      expect(error.flattened.field_errors["password"]).to eq(['Value at "password" must be at least 8 characters long (got 1).'])
     }
   end
 
@@ -132,8 +132,8 @@ RSpec.describe Featurevisor::Schemas do
     )
     sign_up = described_class.create(f).get("signUp", option_sources: [source])
     city = sign_up.field("city")
-    expect(city.searchable?).to be(true)
-    expect(sign_up.field("username").searchable?).to be(false)
+    expect(city.can_search?).to be(true)
+    expect(sign_up.field("username").can_search?).to be(false)
     suggestions = city.search("ut")
     expect(suggestions.map(&:value)).to eq(["utrecht"])
     expect(suggestions.first.title).to eq("Utrecht")
@@ -213,7 +213,8 @@ RSpec.describe Featurevisor::Schemas do
     JSON
     expect(schemas.valid?("list", ["a", ["b", ["c"]]])).to be(true)
     expect(schemas.validate("list", [1]).issues.map(&:code)).to eq(["oneOf"])
-    expect(schemas.valid?("tree", "a")).to be(true)
+    # A reference back to its schema at the same value fails closed at once, so the branch that is the schema never passes.
+    expect(schemas.validate("tree", "a").issues.map(&:code)).to eq(["oneOf"])
     expect(schemas.validate("tree", 1).issues.map(&:code)).to eq(["oneOf"])
     expect(diagnostics.count("schema_reference_depth")).to eq(1)
   end
@@ -233,7 +234,7 @@ RSpec.describe Featurevisor::Schemas do
   it "passes over an application or form message that is neither text nor a function" do
     odd = described_class.create(f, messages: { required: 5, minLength: { text: "no" }, type: [], enum: false })
     expect(odd.validate("signUp", { "password" => "x" }).issues.map(&:message))
-      .to eq(['Value at "username" is required.', 'Value at "password" must be at least 8 characters long (got 1).'])
+      .to eq(['Username is required.', 'Value at "password" must be at least 8 characters long (got 1).'])
     form = odd.get("signUp", messages: { "password" => { minLength: 3 } })
     expect(form.validate({ "username" => "ada", "password" => "x" }).issues.map(&:message))
       .to eq(['Value at "password" must be at least 8 characters long (got 1).'])
@@ -253,7 +254,7 @@ RSpec.describe Featurevisor::Schemas do
     schemas = described_class.create(instance('{"closed":{"hash":"c1","type":"object","properties":{"name":{"type":"string"}},"additionalProperties":false}}'))
     names = %w[constructor __proto__ to_s hash class default]
     result = schemas.validate("closed", names.to_h { |name| [name, 1] })
-    flattened = result.flatten
+    flattened = result.flattened
     expect(flattened.field_errors.keys).to eq(names)
     expect(flattened.field_errors.values.map(&:length)).to all(eq(1))
     expect(flattened.field_errors["__proto__"]).to eq(['Value at "__proto__" is not allowed.'])

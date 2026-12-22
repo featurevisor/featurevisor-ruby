@@ -58,7 +58,7 @@ RSpec.describe "conditions this SDK does not know" do
     it "names the first construct it does not know" do
       [
         [unknown_operator, "operator equalsIgnoringCase"],
-        [{ session: "pages", operator: "greaterThan", value: 3 }, "comparison session,operator,value"],
+        [{ session: "pages", operator: "greaterThan", value: 3 }, "comparison operator,session,value"],
         [dutch.merge(caseInsensitive: true), "key caseInsensitive"],
         # A comparison is found before a group, so the group's key is the one named.
         [{ and: [dutch], attribute: "x" }, "key and"],
@@ -68,7 +68,7 @@ RSpec.describe "conditions this SDK does not know" do
         [{ feature: "f", valueFrom: { attribute: "x" } }, "key valueFrom"],
         [dutch.merge(valueFrom: { session: "x" }), "valueFrom session"],
         [dutch.merge(valueFrom: { attribute: "x", path: ["a"] }), "valueFrom attribute,path"],
-        [dutch.merge(valueFrom: { variable: "v", scale: 2 }), "valueFrom variable,scale"],
+        [dutch.merge(valueFrom: { variable: "v", scale: 2 }), "valueFrom scale,variable"],
         # A feature's source always names its variable, as text.
         [dutch.merge(valueFrom: { feature: "f" }), "valueFrom feature"],
         [dutch.merge(valueFrom: { feature: "f", variable: 1 }), "valueFrom feature,variable"],

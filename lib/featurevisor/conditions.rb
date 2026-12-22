@@ -152,8 +152,8 @@ module Featurevisor
       when "notEquals"
         !attribute_exists || !strict_equal?(context_value_from_path, value)
       when "before", "after"
-        date_in_context = portable_date(context_value_from_path)
-        date_in_condition = portable_date(value)
+        date_in_context = portable_date(context_value_from_path, true)
+        date_in_condition = portable_date(value, true)
         return false unless date_in_context && date_in_condition
 
         if operator == "before"
@@ -259,8 +259,11 @@ module Featurevisor
 
     private_class_method :compare
 
-    def self.portable_date(value)
+    # With dates, as before and after read both sides, a date alone such as
+    # 2026-12-24 is midnight UTC of that day.
+    def self.portable_date(value, dates = false)
       if value.is_a?(String)
+        value = "#{value}T00:00:00Z" if dates && value.length == 10
         match = /\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|([+\-])([0-9]{2}):([0-9]{2}))\z/.match(value)
         return nil unless match
         return nil if value.start_with?("0000-")
