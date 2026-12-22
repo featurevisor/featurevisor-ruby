@@ -284,7 +284,7 @@ module Featurevisor
       end
 
       # Whether an option source suggests choices for this field.
-      def searchable?
+      def can_search?
         !source(:search).nil?
       end
 

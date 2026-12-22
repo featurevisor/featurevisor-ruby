@@ -15,6 +15,11 @@
 - Handles gain `starting_values(saved, context:)`, `from_form_data(data)`, `payload`, `excluded?`, `progress`, `dependents(path)`, `version` and `schema_hash`. `Featurevisor::Schemas.order_issues(issues, handle)` puts issues in the order of the form. `from_form_data` takes a hash of names to arrays of texts, as `CGI.parse` gives, or an array of name and text pairs, as `URI.decode_www_form` gives. It reads the names as posted, so it is not for the nested hashes Rack builds from names with brackets.
 - A mutation's path can go on past a `schema` reference, as `properties.guests.items.properties.contact.enum` does, and changes that use of the schema alone.
 - The scope a package's evaluation gets has `read(source)`, which answers an attribute, a global variable or a feature's variable as a condition's `valueFrom` does.
+- Issues, flattened issues, constraints, choices and progress write JSON as JavaScript's do, through `as_json` and `to_json`, so `render json: result.flatten` sends `formErrors` and `fieldErrors`. Readers stay snake case and `to_h` is as it was.
+- `Featurevisor::Schemas.flatten_issues(issues)` flattens any list of issues, and `Featurevisor::Schemas::Issue.of(path, code, message)` builds one of your own, to order with `order_issues` and flatten with the schema's.
+- `Featurevisor::Schemas::IssueCode` and `Featurevisor::Schemas::RenderAs` hold the codes and render names as constants. The strings on the wire are the same.
+- A handle's `searchable?` is now `can_search?`, as `canSearch` is in JavaScript.
+- A key the datafile does not have leaves nothing behind in what a Schemas instance keeps.
 - Schema specs in `featurevisor test` read `stickyFeatures` and `stickyVariables`, and compare `expectedConstraints`.
 
 ## 4.3.0

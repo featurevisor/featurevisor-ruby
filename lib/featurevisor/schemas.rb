@@ -10,8 +10,68 @@ module Featurevisor
   #   result = schemas.validate("signUp", params)
   #   render json: result.flatten, status: :unprocessable_entity unless result.valid?
   module Schemas
+    # The codes of issues, the names of the keywords that failed, as the strings issues carry.
+    module IssueCode
+      TYPE = "type"
+      CONST = "const"
+      ENUM = "enum"
+      MINIMUM = "minimum"
+      MAXIMUM = "maximum"
+      EXCLUSIVE_MINIMUM = "exclusiveMinimum"
+      EXCLUSIVE_MAXIMUM = "exclusiveMaximum"
+      MULTIPLE_OF = "multipleOf"
+      MIN_LENGTH = "minLength"
+      MAX_LENGTH = "maxLength"
+      PATTERN = "pattern"
+      FORMAT = "format"
+      MIN_ITEMS = "minItems"
+      MAX_ITEMS = "maxItems"
+      UNIQUE_ITEMS = "uniqueItems"
+      REQUIRED = "required"
+      ADDITIONAL_PROPERTIES = "additionalProperties"
+      ONE_OF = "oneOf"
+      REFINE = "refine"
+      REFINE_ERROR = "refineError"
+      SCHEMA_NOT_FOUND = "schemaNotFound"
+      ALL = constants.map { |name| const_get(name) }.freeze
+    end
+
+    # What a field renders as, as the strings `render_as` gives.
+    module RenderAs
+      TEXT = "text"
+      DATE = "date"
+      DATE_TIME = "date-time"
+      VERSION = "version"
+      NUMBER = "number"
+      BOOLEAN = "boolean"
+      SELECT = "select"
+      MULTISELECT = "multiselect"
+      OBJECT = "object"
+      LIST = "list"
+      ALL = constants.map { |name| const_get(name) }.freeze
+    end
+
     # One problem with a value, with what an application needs to word it.
     Issue = Struct.new(:message, :path, :code, :params, :schema, :mutation) do
+      # An issue of your own, such as "That email is registered" from a unique index, to flatten and order with
+      # the schema's. The path is a list of keys and indexes, or text such as "address.city", and the schema and
+      # params are empty.
+      def self.of(path, code, message)
+        steps = path.is_a?(String) ? Paths.parse(path).map { |step| step.kind == :index ? step.index : step.key } : path.to_a
+        new(message, steps.freeze, code, {}.freeze, "", nil)
+      end
+
+      # The issue as JavaScript's SchemaIssue has it, the mutation left out when there is none.
+      def as_json(*)
+        json = { "message" => message, "path" => path, "code" => code, "params" => params, "schema" => schema }
+        json["mutation"] = mutation unless mutation.nil?
+        json
+      end
+
+      def to_json(*args)
+        as_json.to_json(*args)
+      end
+
       # The path as a field name with dots, such as "items.0.name".
       def field
         Paths.format_path(path)
@@ -27,14 +87,33 @@ module Featurevisor
     end
 
     # Issues' messages grouped by field, in the shape of Zod's flattenError.
-    Flattened = Struct.new(:form_errors, :field_errors)
+    Flattened = Struct.new(:form_errors, :field_errors) do
+      # JavaScript's { formErrors, fieldErrors }, so render json: result.flatten sends what a client expects.
+      def as_json(*)
+        { "formErrors" => form_errors, "fieldErrors" => field_errors }
+      end
 
-    FLATTEN = lambda do |issues|
-      form = []
-      fields = Hash.new { |hash, key| hash[key] = [] }
-      issues.each { |issue| issue.path.empty? ? form << issue.message : fields[issue.field] << issue.message }
-      Flattened.new(form, Hash[fields])
+      def to_json(*args)
+        as_json.to_json(*args)
+      end
     end
+
+    # The issues' messages by field, for any list of issues that respond to path and message, such as the
+    # schema's together with those of your own. Issues about the whole value go in form_errors.
+    def self.flatten_issues(issues)
+      form = []
+      fields = {}
+      issues.each do |issue|
+        if issue.path.empty?
+          form << issue.message
+        else
+          (fields[Paths.format_path(issue.path)] ||= []) << issue.message
+        end
+      end
+      Flattened.new(form, fields)
+    end
+
+    FLATTEN = ->(issues) { Schemas.flatten_issues(issues) }
     private_constant :FLATTEN
 
     # What validating a value found: its issues, empty when it passes, and its value. A value the rules read as
@@ -123,6 +202,16 @@ module Featurevisor
         super
       end
 
+      # JavaScript's FieldConstraints: required, minLength, maxLength, min, max, step and multiple, what is unset left out.
+      def as_json(*)
+        { "required" => (required ? true : nil), "minLength" => min_length, "maxLength" => max_length, "min" => min,
+          "max" => max, "step" => step, "multiple" => (multiple ? true : nil) }.compact
+      end
+
+      def to_json(*args)
+        as_json.to_json(*args)
+      end
+
       # The constraints as HTML attributes, only those set.
       def attributes
         { required: required || nil, minlength: min_length, maxlength: max_length, min: min, max: max, step: step,
@@ -140,6 +229,15 @@ module Featurevisor
 
       def title
         fields["title"].is_a?(String) ? fields["title"] : nil
+      end
+
+      # JavaScript's option: its value, its title and what else the schema says of it.
+      def as_json(*)
+        fields
+      end
+
+      def to_json(*args)
+        fields.to_json(*args)
       end
 
       def [](name)

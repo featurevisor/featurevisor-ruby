@@ -775,7 +775,19 @@ ordered.first.field
 
 It returns a new list, and issues at one place keep the order they came in. Give it the handle `with_input` makes for the value when mutations or a choice bring some of the fields. It takes any objects that have a `path`, so a server's own findings can be placed with the rest.
 
-`result.flatten` groups the messages by field, in the shape of Zod's `flattenError`, and so does `flatten` on a `ValidationError`, for an error response.
+`result.flatten` groups the messages by field, in the shape of Zod's `flattenError`, and so does `flatten` on a `ValidationError`, for an error response. Issues, flattened issues, constraints, choices and progress write JSON as JavaScript's do, with `as_json` and `to_json`, so `render json: result.flatten` sends `formErrors` and `fieldErrors`, and an issue sends `message`, `path`, `code`, `params`, `schema` and `mutation` when it has one. Readers stay snake case, and `to_h` is as it was.
+
+A server often has issues of its own, such as an email a unique index refuses. Build one with `Featurevisor::Schemas::Issue.of(path, code, message)`, where the path is a list or text such as `address.city`, then merge, order and flatten the lot:
+
+```ruby
+taken = Featurevisor::Schemas::Issue.of(['email'], Featurevisor::Schemas::IssueCode::REFINE, 'That email is registered')
+
+issues = Featurevisor::Schemas.order_issues(result.issues + [taken], s.get('signUp'))
+
+render json: Featurevisor::Schemas.flatten_issues(issues), status: :unprocessable_entity
+```
+
+`Featurevisor::Schemas::IssueCode` holds a constant for each code, such as `IssueCode::REQUIRED`, and `Featurevisor::Schemas::RenderAs` one for each answer of `render_as`, such as `RenderAs::SELECT`. They are the same strings the issues and handles carry, and each module lists them in `ALL`.
 
 ### Get a handle
 
@@ -1020,7 +1032,7 @@ city.search('am')
 # Amsterdam and Amersfoort
 ```
 
-- `search` returns choices shaped like `options`, or values alone. A handle's `search` passes it the values given to `with_input`, so the cities follow the country. `searchable?` says whether a field has one.
+- `search` returns choices shaped like `options`, or values alone. A handle's `search` passes it the values given to `with_input`, so the cities follow the country. `can_search?` says whether a field has one.
 - `lookup` returns the choice for a value, `true` when it carries nothing more, or `nil` when there is none. A handle's `lookup(value)` returns the schema's own choice first, then the source's.
 - Validation runs `lookup` as a [check in code](#check-in-code), after the schema's rules, only for a value that is there, and not while a field `reads` names has an issue. A value it cannot find has code `enum`, worded by `message`.
 

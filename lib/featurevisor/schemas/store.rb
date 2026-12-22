@@ -147,8 +147,9 @@ module Featurevisor
         found = by_key[key]
         return found unless found.nil?
 
+        # A key the datafile lacks leaves nothing behind, since a request can name any key.
         node = entry(key)
-        by_key[key] = node ? yield(node) : false
+        node ? (by_key[key] = yield(node)) : false
       end
 
       # Whether a schema's keywords read values, at any node and through references, so its description follows the context.
