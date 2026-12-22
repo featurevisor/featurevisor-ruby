@@ -20,7 +20,6 @@ module Featurevisor
       # itself as far as its length allows.
       MAX_DEPTH = 1024
       # How many steps a name can have. A request chooses its names, and none of a form's goes deeper.
-      MAX_STEPS = 256
       ABSENT = Values::ABSENT
       # Where a name leads, with its node as a form reads its text.
       Found = Struct.new(:node)
@@ -95,6 +94,8 @@ module Featurevisor
         if %w[integer number].include?(type)
           trimmed = Values.trim(raw)
           return raw unless (type == "integer" ? INTEGER : NUMBER).match?(trimmed)
+          # Turning digits into a number takes time with the square of their count, and no number that fits has more.
+          return raw if type == "integer" && trimmed.sub(/\A[+-]?0*/, "").length > 16
 
           number = type == "integer" ? trimmed.to_i : trimmed.to_f
           # One a number cannot hold stays the text it was, which its rules refuse, rather than another number.
@@ -327,8 +328,8 @@ module Featurevisor
           found && Found.new(described(found.node, read, found.around))
         end
         entries.each do |name, raw|
-          steps = Paths.parse_known(name, MAX_STEPS)
-          next if steps.empty? || steps.length > MAX_STEPS || steps.any? { |step| step.kind == :key && UNSAFE_KEYS.include?(step.key) }
+          steps = Paths.parse_known(name, Paths::MAX_STEPS)
+          next if steps.empty? || steps.length > Paths::MAX_STEPS || steps.any? { |step| step.kind == :key && UNSAFE_KEYS.include?(step.key) }
 
           field = find.call(steps)
           next unless field

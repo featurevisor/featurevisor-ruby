@@ -1003,6 +1003,9 @@ module Featurevisor
       instance = self
       {
         get_revision: -> { instance.get_revision },
+        # A number that grows with every new datafile, context, sticky value and module, before any listener
+        # hears of the change, so what a package keeps can be told to be older than what a listener sees.
+        get_generation: -> { @evaluation_generation },
         on_diagnostic: lambda do |handler, options = {}|
           next -> {} if @closed
 

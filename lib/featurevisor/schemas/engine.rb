@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "delegate"
 require "json"
 
 module Featurevisor
@@ -10,6 +11,11 @@ module Featurevisor
       class Run
         attr_reader :schema, :sources, :issues, :match, :read, :matches
         attr_accessor :translate, :failed, :trial, :depth, :reading, :entries_above
+        # What each branch of a oneOf tried said of an object or a list: whether it failed, and the value as it
+        # read it, beside what the answer is named by, which keeps those objects and so their identities.
+        attr_accessor :trials
+        # With it, a validation only notes where an issue entry reports, without wording anything.
+        attr_accessor :entries
         attr_writer :following
 
         # match answers conditions in the schema's package evaluation, with the context its modules leave,
@@ -33,6 +39,8 @@ module Featurevisor
           # Reports only the issue entries of the objects above this depth, for a field of a view, which judges the
           # entries around it on the whole input and its own below it.
           @entries_above = nil
+          @trials = nil
+          @entries = nil
         end
 
         # The paths of the issues of shape found so far, which hold back the issues entries that read them.
@@ -49,6 +57,7 @@ module Featurevisor
         def trial_run
           trial = Run.new(schema, sources, translate, match, read, trial: true, depth: depth, reading: reading, matches: @matches)
           trial.following = @following
+          trial.trials = (@trials ||= {})
           trial
         end
       end
@@ -217,6 +226,10 @@ module Featurevisor
         run.shapes << path if SHAPE_CODES.include?(code)
         return if run.trial
 
+        if run.entries
+          run.entries.add(path) if code == "refine"
+          return
+        end
         # The field's title, so a message can say {title} is required.
         title = found.title || found.list_title
         params = params.merge(title: title) unless title.nil?
@@ -435,7 +448,7 @@ module Featurevisor
 
       def compile_one_of_branches(node, resolver)
         branch_nodes = node[:oneOf]
-        branches = branch_nodes.map { |branch| compile_node(branch, resolver) }
+        branches = branch_nodes.map { |branch| resolver.compile(branch) }
         cached = nil
         # Branches written in place resolve to the same nodes whatever the datafile.
         static = branch_nodes.none? { |branch| branch.is_a?(Hash) && branch[:schema].is_a?(String) }
@@ -483,12 +496,30 @@ module Featurevisor
           matches = 0
           taken = nil
           reading = run.reading
+          # Branches that lead to the same schema again, as a filter's or a tree's do, would try what is inside
+          # the value once for each branch around it, twice as often with every level. So a branch tries an
+          # object or a list once, and answers the same from then on. Only a oneOf inside a branch can be asked
+          # again, so the outermost remembers nothing.
+          where = run.trial && (value.is_a?(Hash) || value.is_a?(Array)) ? tried_at(value, run, at) : nil
           branches.each_with_index do |branch, index|
+            branch_node = branch_nodes[index]
+            if where
+              # What is beside the value counts only where the branch can read it.
+              around = looks_beside?(branch_node, resolver) ? at.around : nil
+              named = [branch_node.object_id, around.object_id, *where]
+              if (kept = run.trials[named])
+                unless kept[0]
+                  matches += 1
+                  taken = [branch_node, kept[1]]
+                end
+                next
+              end
+            end
             trial = run.trial_run
             # Each branch can exclude, trim or leave blank other fields than the next.
-            branch_node = branch_nodes[index]
             read = reading ? reading.read(branch_node, value) : value
             branch.call(read, trial, at)
+            run.trials[named] = [trial.failed, read, value, around, branch_node] if where
             next if trial.failed
 
             matches += 1
@@ -500,6 +531,25 @@ module Featurevisor
             reading.took(node, value, taken[0], taken[1])
           end
         end
+      end
+
+      # Where a value is tried: itself, how deep it is, how many references led there, and those followed at
+      # this very value, which a branch cannot come back to.
+      def tried_at(value, run, at)
+        following = run.following
+        index = following.length - 2
+        followed = []
+        while index >= 0 && following[index + 1] == at.level
+          followed << following[index]
+          index -= 2
+        end
+        [value.object_id, at.level, run.depth, *followed]
+      end
+
+      # Whether a branch can read what is beside its value, as a limit looked up by a field there does.
+      def looks_beside?(branch, resolver)
+        node = resolve_node(branch, resolver)
+        !node.nil? && (node[:oneOf].is_a?(Array) || !node[:mutations].nil? || !Keywords.read_keywords(node).empty?)
       end
 
       def number_keyword(node, key)
@@ -624,7 +674,7 @@ module Featurevisor
       def compile_array(node, resolver, checked = false)
         counts = ->(rules) { [number_keyword(rules, :minItems), number_keyword(rules, :maxItems)] }
         own_counts = counts.call(node)
-        items = node.key?(:items) ? compile_node(node[:items], resolver) : nil
+        items = node.key?(:items) ? resolver.compile(node[:items]) : nil
         unique = node[:uniqueItems] == true
         lambda do |value, run, at, rules = nil|
           if checked && !value.is_a?(Array)
@@ -683,7 +733,7 @@ module Featurevisor
         properties = node[:properties].is_a?(Hash) ? node[:properties] : nil
         # Fields by their names as strings, the keys of the values validated.
         fields = (properties || {}).to_h { |key, property| [key.to_s, property] }
-        compiled = fields.transform_values { |property| compile_node(property, resolver) }
+        compiled = fields.transform_values { |property| resolver.compile(property) }
         # Without dependentRequired, what an object requires is the same for every value, less what does not apply.
         required = if node[:dependentRequired].is_a?(Hash)
                      nil
@@ -693,7 +743,7 @@ module Featurevisor
                    end
         has_additional = node.key?(:additionalProperties)
         additional = node[:additionalProperties]
-        compiled_additional = additional.is_a?(Hash) ? compile_node(additional, resolver) : nil
+        compiled_additional = additional.is_a?(Hash) ? resolver.compile(additional) : nil
         # Anything but true or a schema, false included, takes no key beyond properties.
         closed = additional != true && compiled_additional.nil? && (properties || has_additional)
         missing_key = lambda do |run, at, key, trigger|
@@ -1145,15 +1195,53 @@ module Featurevisor
         end
       end
 
+      # How many combinations of matching mutations a node keeps, since values choose them and their number
+      # doubles with each mutation. Another one starts again, and shares the validators of every field its
+      # mutations leave alone.
+      MAX_COMBINATIONS = 256
+
+      # The hashes and arrays of a node that known lacks, by identity, without looking inside one it holds.
+      def parts_of(node, known = {})
+        found = {}.compare_by_identity
+        stack = [node]
+        until stack.empty?
+          each = stack.pop
+          next unless each.is_a?(Hash) || each.is_a?(Array)
+          next if known.key?(each) || found.key?(each)
+
+          found[each] = true
+          stack.concat(each.is_a?(Hash) ? each.values : each)
+        end
+        found
+      end
+
+      # What compiles one combination of a node's mutations. The nodes the mutations made are compiled here, so
+      # they go when the combination does, and every other one by the store, which all of them share.
+      class Combination < SimpleDelegator
+        def initialize(resolver, made)
+          super(resolver)
+          @made = made
+          @compiled = {}.compare_by_identity
+        end
+
+        def compile(node)
+          return __getobj__.compile(node) unless @made.key?(node)
+
+          @compiled[node] ||= Engine.compile_node(node, self)
+        end
+      end
+
       # A node whose rules change under conditions: each value is validated against the node with every
-      # mutation whose conditions match applied, in order. Each combination of matches compiles once and is
-      # kept for the node. An issue whose rule a matching mutation set or changed names the last such mutation.
+      # mutation whose conditions match applied, in order. Each combination of matches compiles once while the
+      # node keeps it. An issue whose rule a matching mutation set or changed names the last such mutation.
       def compile_mutations(node, resolver)
         mutations = node[:mutations]
         # Each mutation's name, frozen, since the issues it names carry it to modules.
         names = mutations.map { |mutation| mutation.is_a?(Hash) && mutation[:key].is_a?(String) ? -mutation[:key] : mutation.is_a?(Hash) ? mutation[:key] : nil }
         variants = {}
         mutex = Mutex.new
+        # The hashes and arrays of the node as written, found when a combination first compiles.
+        written = nil
         lambda do |value, run, at|
           id = matching_mutations(node, value, run.match, run.matches)
           variant = mutex.synchronize { variants[id] }
@@ -1161,11 +1249,15 @@ module Featurevisor
             matched = matched_of(id)
             variant = begin
               rules = mutated_rules(node, id, resolver)
-              [compile_node(rules, resolver), rules, matched, nil]
+              made = parts_of(rules, written ||= parts_of(node))
+              [compile_node(rules, Combination.new(resolver, made)), rules, matched, nil]
             rescue StandardError => error
               [nil, {}, [], error]
             end
-            mutex.synchronize { variants[id] = variant }
+            mutex.synchronize do
+              variants.clear if variants.size >= MAX_COMBINATIONS
+              variants[id] = variant
+            end
           end
           validate, rules, matched, failure = variant
           if validate.nil?

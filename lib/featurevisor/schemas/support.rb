@@ -17,6 +17,32 @@ module Featurevisor
         end
       end
 
+      # The steps a path or a form name can take into a value, far deeper than any form.
+      MAX_STEPS = 256
+
+      # Concrete paths, for asking whether any is at or inside a place without comparing each with each.
+      class Tree
+        def initialize
+          @root = {}
+          @any = false
+        end
+
+        def add(path)
+          @any = true
+          path.reduce(@root) { |part, step| part[step.to_s] ||= {} }
+        end
+
+        # Whether a path added is path, or one inside it.
+        def reaches?(path)
+          part = @root
+          path.each do |step|
+            part = part[step.to_s]
+            return false unless part
+          end
+          @any
+        end
+      end
+
       INDEX = /\A(?:0|[1-9][0-9]{0,8})\z/
       ITEMS = Step.new(:items, nil, nil).freeze
       VALUES = Step.new(:values, nil, nil).freeze

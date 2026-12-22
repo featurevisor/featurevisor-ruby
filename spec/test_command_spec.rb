@@ -237,6 +237,57 @@ RSpec.describe FeaturevisorCLI::Commands::Test do
       )
     end
 
+    it "fails a constraints path that names no field" do
+      card = { type: "object", properties: { method: { const: "card" }, cardToken: { type: "string" } } }
+      bank = { type: "object", properties: { method: { const: "bank" }, iban: { type: "string" } } }
+      order = { schemaVersion: "4", revision: "1", segments: {}, features: {}, variables: {}, schemas: { order: {
+        hash: "o1", type: "object", properties: {
+          name: { type: "string" },
+          items: { type: "array", items: { type: "object", properties: { note: { type: "string" } } } },
+          labels: { type: "object", additionalProperties: { type: "string" } },
+          extras: { type: "object", additionalProperties: true },
+          payment: { type: "object", oneOf: [card, bank] }
+        }
+      } } }
+      value = { name: "Ada", extras: { colour: "red" }, payment: { method: "card" } }
+      check = lambda do |paths|
+        described_class.new(options).send(:run_test_schema, "order",
+                                          { value: JSON.parse(JSON.generate(value)),
+                                            expectedConstraints: paths.map { |path| { path: path, required: false } } }, order)
+      end
+
+      # The last is another variant's field, which is excluded now and still a field.
+      named = check.call([[], ["name"], ["items", 7, "note"], ["labels", "any"], ["extras", "colour"],
+                          %w[payment cardToken], %w[payment iban]])
+      expect(named[:errors]).to eq("")
+      unnamed = check.call([["nmae"], ["items", 7, "nte"], ["name", 0], %w[name first], %w[items note],
+                            %w[extras size], %w[payment nope]])
+      expect(unnamed[:errors].first[:message]).to eq([
+        "The constraints differ from expectedConstraints:",
+        '       ["nmae"] names no field',
+        '       ["items",7,"nte"] names no field',
+        '       ["name",0] names no field',
+        '       ["name","first"] names no field',
+        '       ["items","note"] names no field',
+        '       ["extras","size"] names no field',
+        '       ["payment","nope"] names no field'
+      ].join("\n"))
+    end
+
+    it "walks the excluded fields of a schema that is a list by row" do
+      guests = { schemaVersion: "4", revision: "1", segments: {}, features: {}, variables: {}, schemas: { guests: {
+        hash: "g1", type: "array",
+        items: { type: "object", properties: { kind: { type: "string" }, age: { type: "integer", excluded: true } } }
+      } } }
+      check = lambda do |value, excluded|
+        described_class.new(options).send(:run_test_schema, "guests", { value: value, expectedExcluded: excluded }, guests)
+      end
+
+      expect(check.call([{ "kind" => "child", "age" => 7 }, { "kind" => "adult" }], [[0, "age"], [1, "age"]])[:errors]).to eq("")
+      expect(check.call([{ "kind" => "adult" }], [])[:errors].first[:message])
+        .to eq("The excluded fields differ from expectedExcluded:\n       unexpected: [0,\"age\"]")
+    end
+
     it "says why a datafile lacks the schema, for each way it can" do
       command = described_class.new(options)
       expect(command.send(:undelivered_schema_message, "team", "production", "forms", { schemaVersion: "4" }))

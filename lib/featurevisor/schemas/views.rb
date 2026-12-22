@@ -307,16 +307,22 @@ module Featurevisor
         rest = steps[1..]
         case step.kind
         when :key
+          child = Values.child_of(values, step.key)
+          held = place(child, rest, value)
+          # Values that hold it already stay as they are, so what is kept of them serves this field too.
+          return values if values.is_a?(Hash) && Values.held?(held, child) && values.key?(step.key) != held.equal?(ABSENT)
+
           copy = values.is_a?(Hash) ? values.dup : {}
-          held = place(Values.child_of(values, step.key), rest, value)
           # A field with no value is not there, as it is not in a form's state.
           held.equal?(ABSENT) ? copy.delete(step.key) : copy[step.key] = held
           copy
         when :index
+          length = values.is_a?(Array) ? values.length : 0
+          child = values.is_a?(Array) ? values.fetch(step.index, ABSENT) : ABSENT
+          held = place(child, rest, value)
+          return values if step.index < length && Values.held?(held, child)
+
           list = values.is_a?(Array) ? values.dup : []
-          # An index from a request names no row beyond a small way past the end, so nothing is placed there.
-          return values if step.index > list.length + MAX_GAP
-          held = place(list.fetch(step.index, ABSENT), rest, value)
           list[step.index] = held.equal?(ABSENT) ? nil : held
           list
         else values
@@ -326,8 +332,11 @@ module Featurevisor
       # The rows a path may name past the end of a list, since a form adds rows one at a time.
       MAX_GAP = 1024
 
-      # Whether a path names a row too far past the end of a list in values to be placed, which is then validated alone.
+      # Whether a path is too long, or names a row too far past the end of a list in values, to be placed. Its field
+      # is then validated alone. An index from a request can name any row.
       def beyond?(values, steps)
+        return true if steps.length > Paths::MAX_STEPS
+
         steps.each do |step|
           case step.kind
           when :key then values = Values.child_of(values, step.key)
@@ -366,8 +375,8 @@ module Featurevisor
       # keyword looks up its value by, at any depth and through references, as field takes paths:
       # accountType, address.country or items[].room.
       def reads_of(node, resolver)
-        reads = []
-        add = ->(read) { reads << read unless reads.include?(read) }
+        reads = {}
+        add = ->(read) { reads[read] = true }
         visit = lambda do |current, at, seen, owner|
           next unless current.is_a?(Hash)
 
@@ -399,7 +408,7 @@ module Featurevisor
           end
         end
         visit.call(node, "", [], nil)
-        reads
+        reads.keys
       end
 
       # Follows an operation's path through properties, items and references to the field it writes into.
@@ -513,12 +522,12 @@ module Featurevisor
         hides = []
         # The places whose required a mutation writes, and those it writes whole, which can change what an
         # object always requires.
-        rewritten = []
+        rewritten = {}
+        # Each list of targets is a hash, an ordered set, since a large group reads each of its fields from every other.
         add = lambda do |read, target|
           next if target.empty? || target == read
 
-          list = (index[read] ||= [])
-          list << target unless list.include?(target)
+          (index[read] ||= {})[target] = true
         end
         visit = lambda do |current, at, seen, owner|
           next unless current.is_a?(Hash)
@@ -534,7 +543,7 @@ module Featurevisor
             fields = changed_fields(write.operation, write.written, listed, resolver)
             # A field written whole is excluded, or not, as what is written says.
             excludes = write.written.rest.empty? || (write.written.part.is_a?(Hash) && write.written.part.key?(:excluded))
-            rewritten << join_read(at, write.written.at) if write.written.rest.empty? || write.written.rest.first == "required"
+            rewritten[join_read(at, write.written.at)] = true if write.written.rest.empty? || write.written.rest.first == "required"
             Engine.inputs_of(write.mutation[:conditions]) do |path|
               fields.each do |field|
                 add.call(join_dots(at, path), join_read(at, field))
@@ -588,13 +597,13 @@ module Featurevisor
           target.is_a?(Hash) && (target[:type] == "object" || target[:properties].is_a?(Hash) || target[:oneOf].is_a?(Array))
         end
         child_path = ->(at, name, many) { name ? join_key(at, name) : many == "[]" ? "#{at}[]" : many ? join_read(at, many) : at }
-        own_fields = lambda do |current, seen, found = []|
+        own_fields = lambda do |current, seen, found = {}|
           next found unless current.is_a?(Hash)
 
           key = current[:schema]
           next(seen.include?(key) ? found : own_fields.call(Engine.reference_of(current, resolver), seen + [key], found)) if key.is_a?(String)
 
-          current[:properties].each_key { |name| found << name.to_s unless found.include?(name.to_s) } if current[:properties].is_a?(Hash)
+          current[:properties].each_key { |name| found[name.to_s] = true } if current[:properties].is_a?(Hash)
           current[:oneOf].each { |branch| own_fields.call(branch, seen, found) } if current[:oneOf].is_a?(Array)
           found
         end
@@ -608,7 +617,7 @@ module Featurevisor
           end
           map_children(current) do |child, name, many|
             path = child_path.call(at, name, many)
-            found << path if (name || many) && !found.include?(path)
+            found[path] = true if name || many
             inside.call(child, path, seen, found)
             child
           end
@@ -625,13 +634,13 @@ module Featurevisor
             path = child_path.call(at, name, many)
             # An object the parent always requires is there whatever its fields hold, so they decide nothing about
             # it, unless a mutation can change what the parent requires.
-            always = current[:required].is_a?(Array) && current[:required].include?(name.to_s) && !rewritten.include?(at) &&
+            always = current[:required].is_a?(Array) && current[:required].include?(name.to_s) && !rewritten.key?(at) &&
                      !Derived.takes_null?(child, resolver)
             if name && !always && holds.call(child)
-              fields = own_fields.call(child, seen).map { |field| join_key(path, field) }
-              found = []
+              fields = own_fields.call(child, seen).keys.map { |field| join_key(path, field) }
+              found = {}
               inside.call(child, path, seen, found)
-              found.each { |read| fields.each { |field| add.call(read, field) } }
+              found.each_key { |read| fields.each { |field| add.call(read, field) } }
             end
             optionals.call(child, path, seen)
             child
@@ -639,7 +648,7 @@ module Featurevisor
         end
         optionals.call(node, "", [])
         # Entries judge no shape themselves, so one pass over what the rest can change is enough.
-        shaped = index.to_a.map { |changed, fields| [changed, fields.dup] }
+        shaped = index.map { |changed, fields| [changed, fields.keys] }
         entries.each do |reads, target|
           reads.each { |read| add.call(read, target) }
           shaped.each { |changed, fields| add.call(changed, target) if fields.any? { |field| reads.include?(field) } }
@@ -654,11 +663,11 @@ module Featurevisor
             index.to_a.each do |read, fields|
               next unless read == field || read.start_with?("#{field}.") || read.start_with?("#{field}[]")
 
-              fields.dup.each { |target| add.call(by, target) }
+              fields.keys.each { |target| add.call(by, target) }
             end
           end
         end
-        index
+        index.transform_values!(&:keys)
       end
 
       # A path as reads_of writes it, with [] for every index, and the indexes it held in order.

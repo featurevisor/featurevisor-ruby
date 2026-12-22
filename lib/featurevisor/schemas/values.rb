@@ -1,5 +1,8 @@
 # frozen_string_literal: true
 
+# Fiber.current is not built in before Ruby 3.1.
+require "fiber"
+
 require "json"
 
 module Featurevisor
@@ -12,6 +15,8 @@ module Featurevisor
 
       # How deep two values are compared and read as text. Past it they are the same.
       MAX_TEXT_DEPTH = 1024
+      # How deep objects, lists and paths go before a fiber walks them on a thread.
+      ON_STACK_DEPTH = 32
 
       module_function
 
@@ -47,13 +52,21 @@ module Featurevisor
 
         case first
         when String then second.is_a?(String) && first == second
+        # Loops rather than blocks, which take several times the stack a level.
         when Array
-          second.is_a?(Array) && first.length == second.length && first.each_with_index.all? { |item, index| same?(item, second[index], depth + 1) }
+          return false unless second.is_a?(Array) && first.length == second.length
+
+          index = 0
+          index += 1 while index < first.length && same?(first[index], second[index], depth + 1)
+          index == first.length
         when Hash
           return false unless second.is_a?(Hash) && first.length == second.length
 
           other = second.transform_keys(&:to_s)
-          first.all? { |key, item| other.key?(key.to_s) && same?(item, other[key.to_s], depth + 1) }
+          keys = first.keys
+          index = 0
+          index += 1 while index < keys.length && other.key?(keys[index].to_s) && same?(first[keys[index]], other[keys[index].to_s], depth + 1)
+          index == keys.length
         else false
         end
       end
@@ -73,6 +86,65 @@ module Featurevisor
           number.nan? ? "NaN" : (number.positive? ? "Infinity" : "-Infinity")
         else value.class.name.to_s.split("::").last.downcase
         end
+      end
+
+      # Whether a value given is the very one held: the same object, or text or a number that cannot be told from
+      # it, as -0.0 can from 0.0 and 1 from 1.0.
+      def held?(given, held)
+        return true if given.equal?(held)
+
+        case given
+        when String then held.instance_of?(String) && given == held
+        when Integer then held.is_a?(Integer) && given == held
+        when Float
+          held.is_a?(Float) && (given.nan? ? held.nan? : given == held && (!given.zero? || (1 / given) == (1 / held)))
+        else false
+        end
+      end
+
+      # Whether a value nests deeper than is walked on the stack at hand.
+      def deep?(value, depth = 0)
+        case value
+        when Hash
+          return true if depth > ON_STACK_DEPTH
+
+          value.each_value { |item| return true if deep?(item, depth + 1) }
+        when Array, Struct
+          return true if depth > ON_STACK_DEPTH
+
+          value.each { |item| return true if deep?(item, depth + 1) }
+        end
+        false
+      end
+
+      # Whether what is about to be walked calls for a thread: a fiber's stack is a fraction of a thread's, so a deep
+      # value or a long path would run it out. A thread's own fiber has its whole stack, and a thread of its own would
+      # lose what the application keeps per thread. A fiber made with blocking: true counts as one too, so validating
+      # in it fails closed with stack_too_deep.
+      def needs_stack?(value, steps, view, long = false)
+        (long || steps.length > ON_STACK_DEPTH || view&.deep? || deep?(value)) && !Fiber.current.blocking?
+      end
+
+      # Runs the block on a new thread, under what the caller keeps per fiber and per thread, which a module may
+      # read a request's user from.
+      def on_full_stack
+        caller = Thread.current
+        locals = caller.keys.map { |key| [key, caller[key]] }
+        variables = caller.thread_variables.map { |key| [key, caller.thread_variable_get(key)] }
+        # Rails keeps its current attributes here, by thread or by fiber as the application says.
+        state = defined?(ActiveSupport::IsolatedExecutionState) && ActiveSupport::IsolatedExecutionState
+        owner = state && (state.isolation_level == :fiber ? Fiber.current : Thread.current)
+        Thread.new do
+          Thread.current.report_on_exception = false
+          locals.each { |key, value| Thread.current[key] = value }
+          variables.each { |key, value| Thread.current.thread_variable_set(key, value) }
+          next yield unless state
+
+          # Rails 8.1 shares the state while a block runs, and earlier releases for good, ignoring the block.
+          answer = nil
+          state.share_with(owner) { answer = [yield] }
+          (answer || [yield]).first
+        end.value
       end
 
       # A value as JSON decodes it, with string keys at every depth. Symbols are
@@ -106,11 +178,11 @@ module Featurevisor
       private_constant :UTF8
 
       # Whether a value is plain already: hashes with text keys, arrays, valid UTF-8 text and numbers, nothing nested
-      # deeper than plain reads. Such a value is read as it is, and needs no copy.
+      # deeper than is walked where it is. Such a value is read as it is, and needs no copy.
       def plain?(value, depth = 0)
         case value
         when Hash
-          return false if depth > 64 || !value.instance_of?(Hash) || value.compare_by_identity?
+          return false if depth > ON_STACK_DEPTH || !value.instance_of?(Hash) || value.compare_by_identity?
 
           value.each do |key, item|
             return false unless key.instance_of?(String) && (key.ascii_only? || (key.encoding.equal?(UTF8) && key.valid_encoding?))
@@ -123,7 +195,7 @@ module Featurevisor
           end
           true
         when Array
-          return false if depth > 64 || !value.instance_of?(Array)
+          return false if depth > ON_STACK_DEPTH || !value.instance_of?(Array)
 
           value.each do |item|
             case item
@@ -236,10 +308,19 @@ module Featurevisor
         return "\u2026" if depth > MAX_TEXT_DEPTH
 
         case value
-        when Array then "[#{value.map { |item| text_of(item, depth + 1) }.join(",")}]"
+        # Loops rather than blocks, so a thread's stack holds every level read.
+        when Array
+          texts = []
+          texts << text_of(value[texts.length], depth + 1) while texts.length < value.length
+          "[#{texts.join(",")}]"
         when Hash
           entries = value.map { |key, item| [key.to_s, item] }.sort_by(&:first)
-          "{#{entries.map { |key, item| "#{JSON.generate(key)}:#{text_of(item, depth + 1)}" }.join(",")}}"
+          texts = []
+          while texts.length < entries.length
+            key, item = entries[texts.length]
+            texts << "#{JSON.generate(key)}:#{text_of(item, depth + 1)}"
+          end
+          "{#{texts.join(",")}}"
         when String then JSON.generate(value)
         when Float, Integer then number_text(value)
         when nil then "null"

@@ -561,7 +561,15 @@ module FeaturevisorCLI
         excluded = []
         if assertion[:expectedConstraints].is_a?(Array) || assertion.key?(:expectedExcluded)
           view = schemas.get(schema).with_input(assertion[:value])
-          constraints = assertion[:expectedConstraints].map { |expected| constraints_at(view, expected[:path]) } if assertion[:expectedConstraints].is_a?(Array)
+          if assertion[:expectedConstraints].is_a?(Array)
+            constraints = assertion[:expectedConstraints].map do |expected|
+              path = expected[:path]
+              # Nil marks a path that names no field, which the comparison says.
+              next nil if path.is_a?(Array) && !names_field?(view, assertion[:value], path)
+
+              constraints_at(view, path)
+            end
+          end
           excluded = excluded_in(view, JSON.parse(JSON.generate(assertion[:value]))) if assertion.key?(:expectedExcluded)
         end
         [issues, constraints, excluded]
@@ -576,7 +584,11 @@ module FeaturevisorCLI
       # list whose handle renders as one has each row that is not null walked by its index.
       def excluded_in(handle, value, path = [], found = [])
         object = value.is_a?(Hash)
-        if object || path.empty?
+        if value.is_a?(Array) && handle.render_as == "list"
+          value.each_with_index do |row, index|
+            excluded_in(handle.field(index.to_s), row, path + [index], found) if row.is_a?(Hash) || row.is_a?(Array)
+          end
+        elsif object || path.empty?
           keys = handle.fields.map(&:name)
           value.each_key { |key| keys << key unless keys.include?(key) } if object
           keys.each do |key|
@@ -586,12 +598,35 @@ module FeaturevisorCLI
             elsif own.is_a?(Hash) || own.is_a?(Array) then excluded_in(child, own, path + [key], found)
             end
           end
-        elsif value.is_a?(Array) && handle.render_as == "list"
-          value.each_with_index do |row, index|
-            excluded_in(handle.field(index.to_s), row, path + [index], found) if row.is_a?(Hash) || row.is_a?(Array)
-          end
         end
         found
+      end
+
+      # Whether each step of a path leads somewhere, so a misspelt one does not read as a field with no
+      # constraints. Text is a key the value holds, a field the object lists, or a key whose values the schema
+      # describes. A number is a row the value holds, or any row of a list, since a form can add it.
+      def names_field?(view, value, path)
+        at = view
+        held = value.is_a?(Hash) || value.is_a?(Array) ? JSON.parse(JSON.generate(value)) : value
+        path.each do |step|
+          if step.is_a?(Numeric)
+            row = step >= 0 && step == step.to_i
+            holds = row && held.is_a?(Array) && step < held.length
+            return false unless holds || (row && %w[list multiselect].include?(at.render_as))
+
+            held = holds ? held[step.to_i] : nil
+            at = at.field(step.to_i.to_s)
+          else
+            key = step.to_s
+            holds = held.is_a?(Hash) && held.key?(key)
+            following = at.send(:child, key)
+            return false unless holds || at.send(:field_keys).include?(key) || !following.render_as.nil?
+
+            held = holds ? held[key] : nil
+            at = following
+          end
+        end
+        true
       end
 
       # A field's constraints as a form reads them from a view: the object holding it lists them by key, so
@@ -619,7 +654,9 @@ module FeaturevisorCLI
         return [] unless expected.is_a?(Array)
 
         expected.each_with_index.flat_map do |entry, index|
-          actual = found[index] || {}
+          next "       #{JSON.generate(entry[:path])} names no field" unless found[index]
+
+          actual = found[index]
           # In the order the contract lists them, which a spec's own order is not kept in.
           CONSTRAINT_MEMBERS.filter_map do |member|
             next unless entry.key?(member)

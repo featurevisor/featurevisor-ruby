@@ -672,6 +672,7 @@ f.remove_module('audit')
 
 A package, such as [schemas](#schemas), reads the datafile through the API `setup` receives:
 
+- `api[:get_generation].call` counts what evaluations read: the number grows with every new datafile, context, sticky value and module, before any listener hears of the change. A package that keeps what it worked out keeps this number beside it, and works it out again once the number is another.
 - `api[:get_entry].call(section, key)` returns an entry of a section, a top level key besides Featurevisor's own whose value is an object, such as `schemas`, with symbol keys. Treat it as read only. `api[:get_entry_keys]` lists a section's keys.
 - `api[:match_conditions].call(conditions, context, options)` answers the package's own conditions with the instance's engine, segments and feature leaves included. `options[:readers]` answer leaves only the package knows, such as `input`, returning `Featurevisor::Conditions.missing_value` for no value. [`valueFrom`](https://featurevisor.com/docs/conditions/#compare-with-another-value) reads either side from them, `{ input: 'email' }`, or from the context and variables as any comparison does, so an attribute compares with a field, and a field with a global variable. A condition that cannot be answered does not match and reports `condition_match_error` or `evaluation_error`, and one the SDK does not know reports `condition_unsupported`.
 - `api[:evaluate].call({ type: ..., key: ..., context: ... }) { |scope| ... }` answers for the package's own entry as a getter answers for a flag, through every phase. Every module's `before_evaluation` runs first, with `type` and `key` naming the entry, and the conditions the block answers with `scope.match_conditions(conditions, readers)` read the context the modules leave, in one dependency session. The block returns `{ reason: ..., details: ... }`. The SDK builds the evaluation `{ type:, key:, reason:, details: }`, named by the request whatever a module's options say, runs `after_evaluation` on it, hands it to observers and returns it, so build the package's result from what comes back.
@@ -1245,6 +1246,8 @@ A request cannot make validation do unbounded work. These bounds hold in every S
 - A name in form data has at most 256 steps, and a longer one is left out.
 - A path that names a row more than 1,024 past the end of a view's list places nothing, and the field validates on its own.
 - Validation follows at most 128 references inside one another.
+- A field path of more than 256 steps is validated alone and has no dependents.
+- In a fiber, which has a smaller stack than a thread, a value or a path nested more than 32 deep is read on a new thread, so the fiber answers as a thread does. That thread is given the fiber locals, the thread variables and the Rails execution state of the caller. A value nested deeper than a thread holds fails closed with `refineError`.
 - A handle keeps at most 1,024 field handles, and an instance reports at most 1,024 missing keys before it starts again.
 
 ### Patterns
@@ -1257,7 +1260,7 @@ A schema that cannot be applied fails the values it covers rather than letting t
 
 A mutation's operations apply in order, and each must reach what it changes: every part of its path is there once the operations before it have applied, but for a `set` that adds a key to an object or an item at a list's end, and a path past a reference must reach into that use of the schema. An operation that reaches nothing, such as a `set` under a field that is not there, an `append` to a list that is not there or a `remove` past a list's end, cannot be applied, and the value fails closed at the node with `refineError` and one `schema_mutation_error`, where a view keeps the node as it is. Lint refuses such a mutation, so only a datafile lint never checked holds one.
 
-A node whose mutations' or issue entries' conditions hold a construct the SDK does not read, such as an operator or a key from a newer release, fails closed too, with `refineError` and `schema_keyword_unsupported`, since such conditions would not match and a rule that tightens what the node accepts would let through what it refuses. The SDK's module API answers which construct, through `find_unsupported_condition(conditions, readers)`.
+A node whose mutations' or issue entries' conditions hold a construct the SDK does not read, such as an operator or a key from a newer release, fails closed too, with `refineError` and `schema_keyword_unsupported`, since such conditions would not match and a rule that tightens what the node accepts would let through what it refuses. The SDK's module API answers which construct, through `find_unsupported_condition(conditions, { readers: readers })`.
 
 #### Schema diagnostics
 

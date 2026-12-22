@@ -25,9 +25,6 @@ module Featurevisor
       ANY_VALUE = {}.freeze
 
       attr_reader :f, :api
-      # How many datafiles have been set, which what a handle keeps is labelled by, never the revision alone, since a
-      # datafile set again with the same revision, as tests often do, is another datafile.
-      attr_reader :sets
 
       def initialize(f)
         unless f.respond_to?(:add_module)
@@ -41,21 +38,24 @@ module Featurevisor
         # and what the engine works out of it, such as its variants, by what the entry is.
         @kept = {}.compare_by_identity
         @kept_before = {}.compare_by_identity
-        # What a schema's rules say of it, worked out once per datafile, by what it is and the schema's key.
+        # What a schema's rules say of it, worked out once per datafile, by what it is and the schema's key, each
+        # beside the entry it was worked out from, so it is never older than what it is asked about.
         @facts = {}
         # How many datafiles have been set, which what is reported is kept by, never the revision alone, since a
         # datafile set again with the same revision, as fixtures do, is another datafile.
         @sets = 0
+        # The schema entries of the edition, and the SDK's count when they were last compared.
+        @edition = 0
+        @entries = []
+        @revision = nil
+        @seen = nil
+        @editions = Mutex.new
         @unlisten = f.on("datafile_set", ->(_details) { @mutex.synchronize { @sets += 1; rotate_caches } })
         @reported = {}
         @reported_sets = nil
         # What each schema reads from outside its value, and the version each last made of it.
         @outside = {}
         @fingerprints = {}
-        @context_changes = 0
-        @context_unlisten = nil
-        @listen_mutex = Mutex.new
-        @closed = false
         captured = nil
         takes_name = NAMED_MUTEX.synchronize { NAMED.key?(f.object_id) ? false : (NAMED[f.object_id] = true) }
         # A module without evaluation hooks costs evaluations nothing.
@@ -83,11 +83,8 @@ module Featurevisor
       end
 
       def close
-        @closed = true
         @unlisten&.call
         @unlisten = nil
-        stops = @listen_mutex.synchronize { @context_unlisten.tap { @context_unlisten = nil } }
-        stops&.each(&:call)
         @remove&.call
         @remove = nil
         NAMED_MUTEX.synchronize { NAMED.delete(@f.object_id) } if @holds_name
@@ -130,9 +127,18 @@ module Featurevisor
         kept(node, :compiled) { Engine.compile_node(node, self) }
       end
 
-      # A node's rules with the mutations an id names applied, made by the block once per node and id.
-      def mutated(node, id, &make)
-        kept(node, id, &make)
+      # A node's rules with the mutations an id names applied, made by the block, and the same object for the
+      # same id while the node keeps it.
+      def mutated(node, id)
+        by_id = kept(node, :mutated) { {} }
+        found = by_id[id]
+        return found if found
+
+        made = yield
+        @mutex.synchronize do
+          by_id.clear if by_id.size >= Engine::MAX_COMBINATIONS
+          by_id[id] ||= made
+        end
       end
 
       # What is kept for a node and a kind, made by the block when there is none. Two threads can make it
@@ -153,14 +159,41 @@ module Featurevisor
       end
 
       # What a schema's rules say of it, worked out once per datafile and asked on every validation.
+      # A number that changes when any schema does, whatever revision the datafile gives, since what is kept of
+      # one schema can rest on those it references. Nothing is compared while the SDK counts no change.
+      def edition
+        now = context_version
+        return @edition if now == @seen
+
+        @editions.synchronize do
+          entries = @api[:get_entry_keys].call(SECTION).map { |key| entry(key) }
+          revision = @api[:get_revision].call
+          unless revision == @revision && entries.length == @entries.length && entries.zip(@entries).all? { |one, other| one.equal?(other) }
+            @entries = entries
+            @revision = revision
+            @edition += 1
+          end
+          # Marked last, so another thread that finds it marked finds the new edition.
+          @seen = now
+          @edition
+        end
+      end
+
       def fact(name, key)
         by_key = (@facts[name] ||= {})
-        found = by_key[key]
-        return found unless found.nil?
+        # Read before the entry, so an older entry is never kept as the newer count's.
+        now = context_version
+        held = by_key[key]
+        return held[2] if held && held[1] == now
 
+        current = edition
         # A key the datafile lacks leaves nothing behind, since a request can name any key.
         node = entry(key)
-        node ? (by_key[key] = yield(node)) : false
+        return false unless node
+
+        found = held && held[3] == current && held[0].equal?(node) ? held[2] : yield(node)
+        by_key[key] = [node, now, found, current].freeze
+        found
       end
 
       # Whether a schema's keywords read values, at any node and through references, so its description follows the context.
@@ -231,13 +264,14 @@ module Featurevisor
         return version unless version.is_a?(String) && follows_context?(key)
 
         # Worked out again only once the context, a sticky value or the datafile has changed.
-        stamp = "#{context_version} #{@sets} #{Values.text_of(context)}"
+        stamp = "#{context_version} #{edition} #{Values.text_of(context)}"
         kept = @fingerprints[key]
         return kept[2] if kept && kept[0] == version && kept[1] == stamp
 
         node = entry(key)
         held = @outside[key]
-        reads = held && held[0].equal?(node) ? held[1] : Views.outside_reads_of(node, self).tap { |found| @outside[key] = [node, found] }
+        current = edition
+        reads = held && held[1] == current && held[0].equal?(node) ? held[2] : Views.outside_reads_of(node, self).tap { |found| @outside[key] = [node, current, found] }
         absent = ->(answer) { answer.equal?(Values::ABSENT) ? "\u0000absent" : answer }
         answers = read(key, context) do |_context, match, source|
           answer = lambda do |work|
@@ -316,20 +350,10 @@ module Featurevisor
         evaluation
       end
 
-      # A number that changes when the instance's context or sticky values do, which a view's conditions
-      # read. It listens from the first call on, so an instance without a view never makes the SDK work out what changed.
+      # A number that changes whenever what evaluations read can have: the context, sticky values, the datafile
+      # or the modules. The SDK counts a change before any listener hears of it.
       def context_version
-        # Registered under a mutex of its own, so no lock of the instance is taken while this one is held.
-        if @context_unlisten.nil? && !@closed
-          @listen_mutex.synchronize do
-            if @context_unlisten.nil? && !@closed
-              bump = ->(_details) { @mutex.synchronize { @context_changes += 1 } }
-              @context_unlisten = %w[context_set sticky_features_set sticky_variables_set datafile_set].map { |event| @f.on(event, bump) }
-            end
-          end
-        end
-        # A number is read whole, so it needs no lock.
-        @context_changes
+        @api[:get_generation].call
       end
 
       # Whether this is the first report of the id in the current datafile. What was reported is
@@ -368,6 +392,15 @@ module Featurevisor
                                       message: "Schema #{JSON.generate(schema)} fails the value closed, since " \
                                                "its references nest more than #{Engine::MAX_REFERENCE_DEPTH} deep in the value, or come back to it at the same value.",
                                       details: { schemaKey: schema })
+      end
+
+      def stack_too_deep(schema, error)
+        return unless once?("stack #{schema}")
+
+        @api[:report_diagnostic].call(level: "error", code: "schema_reference_depth",
+                                      message: "Schema #{JSON.generate(schema)} fails the value closed, since it nests deeper " \
+                                               "than the stack of this thread or fiber holds.",
+                                      original_error: error, details: { schemaKey: schema })
       end
 
       # A keyword or a format from a newer release, which fails the values it applies to closed, said once.
