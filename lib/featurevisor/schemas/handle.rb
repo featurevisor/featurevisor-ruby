@@ -92,7 +92,6 @@ module Featurevisor
         @view = view
         @mutex = Mutex.new
         @handles = {}
-        @located = nil
         @memo = nil
         # The schema's node and its valid answer, made once per node and shared, frozen.
         @valid_answer = nil
@@ -169,6 +168,7 @@ module Featurevisor
         result_of(value, input, read, issues)
       end
 
+      # Whether validate finds no issue.
       def valid?(value, context: nil)
         validate(value, context: context).valid?
       end
@@ -233,15 +233,16 @@ module Featurevisor
       # The fields, relative to this handle, whose rules read the field at path, so a form validates them
       # again when it changes: where a mutation's or an issue entry's conditions read it, the fields that
       # mutation changes and the field that entry reports at, matching now or not. A row's path, such as
-      # items.2.room, gives that row's fields, items.2.price.
+      # items.2.room, gives that row's fields, items.2.price, and a key of an open object that key's.
       def dependents(path)
         # No form holds a field so deep, so a path a request makes up costs nothing.
         own = Paths.parse(path)
         return NO_DEPENDENTS if own.length > Paths::MAX_STEPS
 
         index = derive(:dependents, nil, false) { Views.dependents_of(written, store) }
-        read, indexes = Views.canonical_read(own)
-        found = (index&.[](read) || []).map { |dependent| Views.place_indexes(dependent, read, indexes) }
+        general = Store.with_open_keys(own, written, store)
+        read = Views.canonical_read(general)
+        found = (index&.[](read) || []).map { |dependent| Views.place_dependent(dependent, read, own) }
         # What a check in code or an option source reads makes its field one to validate again. A check reads every
         # row its reads name, so its field stays every row's, and one that reads its own field across rows, such as a
         # unique email, makes the other rows' fields dependents.
@@ -251,8 +252,8 @@ module Featurevisor
         # too, the nearest first and never the whole value. Only the prefixes are looked up, not the whole index.
         around = []
         (own.length - 1).downto(1) do |length|
-          key = Views.canonical_read(own[0, length]).first
-          (index&.[](key) || []).each { |dependent| around << Views.place_indexes(dependent, key, indexes) }
+          key = Views.canonical_read(general[0, length])
+          (index&.[](key) || []).each { |dependent| around << Views.place_dependent(dependent, key, own) }
           reads.each { |reading, target| around << target if reading == key && (target != key || target.include?("[]")) }
         end
         # A change here changes everything inside it, so what reads a field inside is a dependent too.
@@ -262,7 +263,7 @@ module Featurevisor
             Paths.starts_with?(Paths.parse(inner), canonical)
         end
         inside = []
-        index&.each { |key, dependents| dependents.each { |dependent| inside << Views.place_indexes(dependent, key, indexes) } if within.call(key) }
+        index&.each { |key, dependents| dependents.each { |dependent| inside << Views.place_dependent(dependent, key, own) } if within.call(key) }
         reads.each { |reading, target| inside << target if within.call(reading) && (target != reading || target.include?("[]")) }
         # Validating this field covers the dependents at or inside it, so they are left out. A dependent that names
         # other rows, such as a unique email across rows, stays.
@@ -479,12 +480,6 @@ module Featurevisor
         end
       end
 
-      # The same handle under a context: a view of its own values, or of nothing outside one.
-      def in_context(context)
-        view = @view ? View.new(@view.values, (@view.context || {}).merge(context), @view.start) : View.new(ABSENT, context, @steps.length)
-        Handle.new(@schemas, @key, @options, @steps, view, @form)
-      end
-
       # What this field starts with, from its saved value or its default, or ABSENT for neither. above holds
       # the schemas it sits in, by key. One that comes back to itself, such as a tree, starts one level deep
       # where nothing is saved, with what a default written in it holds left as it is, and goes no deeper than
@@ -512,8 +507,8 @@ module Featurevisor
         values = {}
         # An object nothing was saved for starts only where the object around it requires it.
         constraints = field_constraints
-        keep = lambda do |name, value|
-          required = constraints[name]&.required
+        keep = lambda do |name, value, listed = true|
+          required = !listed || constraints[name]&.required
           field = child(name)
           # An optional object saved with no value once read, as a form keeps an untouched group, starts as one
           # nothing was saved for, as validating reads it as absent.
@@ -523,9 +518,10 @@ module Featurevisor
         end
         names = field_keys
         names.each { |name| keep.call(name, given.is_a?(Hash) ? given.fetch(name, ABSENT) : ABSENT) }
-        # Any other key is one the schema allows, or one it would refuse the whole form for.
+        # Any other key is one the schema allows, or one it would refuse the whole form for. Somebody added it, so it
+        # stays whatever it holds.
         if given.is_a?(Hash) && derive(:open, false) { |node| Derived.allows_other_keys?(node, store) }
-          given.each { |name, value| keep.call(name, value) unless names.include?(name) }
+          given.each { |name, value| keep.call(name, value, false) unless names.include?(name) }
         end
         given.is_a?(Hash) || (!optional && !values.empty?) ? values : ABSENT
       end
@@ -741,23 +737,32 @@ module Featurevisor
                               inside.map { |step| step.kind == :index ? step.index : step.key }, judged)
           end
         end
-        # An item without a title of its own takes its list's, the nearest list's where lists nest.
-        list_title = nil
-        # Each try walks the path again, so a path longer than any form holds, such as a request makes up, takes
-        # no list's title.
-        (@steps.length > Paths::MAX_STEPS ? -1 : @steps.length - 1).downto(0) do |end_at|
-          break unless %i[index items].include?(@steps[end_at].kind)
-
-          list = Store.locate(store, root.first, @steps[0, end_at], nil, walk)
-          list_title = list && Engine.title_of(list.node, store)
-          break if list_title
-        end
         # An optional object the input does not hold, or that holds no values once read, asks for none of
         # its fields, as validating the whole input does not.
         required = field.required && !(placed && inside.length > 1 && field.around.equal?(ABSENT))
-        Located.new(store.compile(node), node, Engine.lookup(field.mpath, field.scopes, nil, nil, list_title,
-                                                          @steps.last&.kind == :key && field.mpath.last == "*" ? @steps.last.key : nil), required, field.dependent_on,
+        Located.new(store.compile(node), node, Engine.lookup(field.mpath, field.scopes, nil, nil, list_title_of(root.first, @steps, walk),
+                                                          open_key_of(@steps, field.mpath)), required, field.dependent_on,
                     field.around, field.excluded, read, root_view? ? values : read, whole)
+      end
+
+      # The title an item without one of its own takes: its list's, or the nearest list's with one where lists nest.
+      def list_title_of(node, steps, walk, start = nil)
+        # Each try walks the path again, so a path longer than any form holds, such as a request makes up, takes none.
+        return nil if steps.length > Paths::MAX_STEPS
+
+        (steps.length - 1).downto(0) do |length|
+          break unless %i[index items].include?(steps[length].kind)
+
+          list = Store.locate(store, node, steps[0, length], start, walk)
+          title = list && Engine.title_of(list.node, store)
+          return title if title
+        end
+        nil
+      end
+
+      # The key of the open object's value that steps lead to, which its issues carry, and nil elsewhere.
+      def open_key_of(steps, mpath)
+        steps.last.key if steps.last&.kind == :key && mpath.last == "*"
       end
 
       def apply_rules(value, run, root)
@@ -776,8 +781,8 @@ module Featurevisor
             # A key an open object requires is worded by its own key, as validating the whole value words it, while
             # its value's rules are worded by "*".
             mpath = located.lookup.mpath
-            open_key = @steps.last.kind == :key && mpath.last == "*"
-            missing = open_key ? Engine.missing_field([], mpath[0...-1] + [@steps.last.key], located.lookup.scopes, nil, store) :
+            open_key = open_key_of(@steps, mpath)
+            missing = open_key ? Engine.missing_field([], mpath[0...-1] + [open_key], located.lookup.scopes, nil, store) :
                                  Engine.missing_field([], mpath, located.lookup.scopes, located.node, store)
             Engine.report(run, missing, "required", Engine.missing_params(name, located.dependent_on))
           end
@@ -853,8 +858,8 @@ module Featurevisor
         return [] unless @steps.empty?
 
         checks.flat_map do |check|
-          target = Views.canonical_read(check.steps).first
-          check.reads.map { |read| [Views.canonical_read(read).first, target] }
+          target = Views.canonical_read(check.steps)
+          check.reads.map { |read| [Views.canonical_read(read), target] }
         end
       end
 
@@ -934,16 +939,17 @@ module Featurevisor
 
       def report_check(run, located, code, check, path, given = nil)
         # The field as the value's mutations leave it, as the rules' issues name it, so one a mutation adds has its title.
+        steps = Paths.steps_of(path)
         walk = Store::Walk.new(located.value, 0, Views.adjuster(run.match, store, false, run.matches), false)
-        field = Store.locate(store, located.node, Paths.steps_of(path), located.lookup, walk)
-        # An item without a title of its own takes its list's, as the rules' issues do.
-        listed = if path.last.is_a?(Integer)
-                   Engine.title_of(Store.locate(store, located.node, Paths.steps_of(path[0...-1]), located.lookup)&.node, store) ||
-                     (path.length == 1 ? located.lookup.list_title : nil)
-                 elsif path.empty?
-                   located.lookup.list_title
+        field = Store.locate(store, located.node, steps, located.lookup, walk)
+        listed = list_title_of(located.node, steps, walk, located.lookup) ||
+                 (path.all?(Integer) ? located.lookup.list_title : nil)
+        lookup = if field
+                   Engine.lookup(field.mpath, field.scopes, Engine.title_of(field.node, store) || listed, nil, nil,
+                                 open_key_of(@steps + steps, field.mpath))
+                 else
+                   Engine.lookup(located.lookup.mpath + path.map(&:to_s), located.lookup.scopes)
                  end
-        lookup = field ? Engine.lookup(field.mpath, field.scopes, Engine.title_of(field.node, store) || listed) : Engine.lookup(located.lookup.mpath + path.map(&:to_s), located.lookup.scopes)
         params = check.kind == :refine ? (given || {}).transform_keys(&:to_sym).merge(refine: check.key) : { optionSource: check.key }
         reporting = Engine::Run.new(run.schema, run.sources, run.translate, run.match)
         Engine.report(reporting, Engine::Position.new(path, lookup), code, params, code == "refineError" ? nil : check.message)

@@ -200,6 +200,36 @@ RSpec.describe "Featurevisor::Schemas on a built datafile" do
     expect(Featurevisor::Schemas::RenderAs::ALL.sort).to eq(expected["codes"]["renderAs"].sort)
   end
 
+  it "runs checks in code as JavaScript does" do
+    section = expected["checks"]
+    section["cases"].each_with_index do |entry, index|
+      asked = []
+      told = lambda do |key, answer|
+        lambda do |given, _info|
+          asked << [key, given]
+          answer
+        end
+      end
+      f = Featurevisor.create_featurevisor(datafile: JSON.generate(section["datafile"]), log_level: "fatal")
+      refine = entry["refine"].map do |check|
+        Featurevisor::Schemas::Refinement.new(key: check["key"], path: check["path"], reads: check.fetch("reads", []),
+                                              message: check["message"], check: told.call(check["key"], check["answer"]))
+      end
+      sources = entry["optionSources"].map do |source|
+        Featurevisor::Schemas::OptionSource.new(key: source["key"], path: source["path"], reads: source.fetch("reads", []),
+                                                message: source["message"], lookup: told.call(source["key"], source["finds"] ? "found" : nil))
+      end
+      handle = Featurevisor::Schemas.create(f).get(entry["schema"], refine: refine, option_sources: sources)
+      one = entry.key?("input") ? handle.with_input(entry["input"]) : handle
+      one = one.field(entry["field"]) if entry.key?("field")
+      result = one.validate(entry["value"])
+      where = "check #{index} #{entry["schema"]} #{JSON.generate(entry["value"])}"
+      expect(result.issues.map { |issue| canonical(issue.as_json) }).to eq(entry["issues"].map { |issue| canonical(issue) }), "#{where} issues"
+      expect(asked.map { |each| canonical(each) }.sort).to eq(entry["asked"].map { |each| canonical(each) }.sort), "#{where} asked"
+      entry["dependents"].each { |path, dependents| expect(handle.dependents(path)).to eq(dependents), "#{where} dependents of #{path}" }
+    end
+  end
+
   it "lists keys in code point order" do
     f = Featurevisor.create_featurevisor(datafile: JSON.generate(schemaVersion: "4", revision: "1", segments: {}, features: {}, variables: {},
                                                                  schemas: { "é" => { type: "string" }, "z" => { type: "string" }, "😀" => { type: "string" }, "B" => { type: "string" } }), log_level: "fatal")
@@ -357,40 +387,79 @@ RSpec.describe "Featurevisor::Schemas agreement with JavaScript" do
   file = ENV["FEATUREVISOR_SCHEMAS_AGREEMENT"] || File.expand_path("../conformance/schemas-agreement.json", __dir__)
   fixture = JSON.parse(File.read(file, encoding: "UTF-8"), max_nesting: false)
 
+  # Issues as the fixture records them, without the schema they are of, sorted since no order is promised.
+  def recorded(issues)
+    issues.map do |issue|
+      found = { "message" => issue.message, "path" => issue.path, "code" => issue.code, "params" => issue.params }
+      found["mutation"] = issue.mutation if issue.mutation
+      canonical(found)
+    end.sort
+  end
+
+  def unordered(issues)
+    issues.map { |issue| canonical(issue) }.sort
+  end
+
+  # What a value holds at a field's path, or the engine's marker for none, since Ruby has no public one.
+  def value_at(value, path)
+    path.split(".").reduce(value) do |current, step|
+      if current.is_a?(Hash) && current.key?(step) then current[step]
+      elsif current.is_a?(Array) && step.match?(/\A\d+\z/) && step.to_i < current.length then current[step.to_i]
+      else break Featurevisor::Schemas.const_get(:Values)::ABSENT
+      end
+    end
+  end
+
+  # What a field's handle says, leaving out what says nothing, as the fixture does.
+  def said(field)
+    object = field.render_as == "object"
+    { "annotations" => field.annotations,
+      "constraints" => object ? field.field_constraints.transform_values { |value| constraints_of(value) } : constraints_of(field.constraints),
+      "options" => object ? field.field_options.transform_values { |list| list.map(&:fields) } : field.options.map(&:fields),
+      "renderAs" => field.render_as, "excluded" => field.excluded? }.reject { |_name, value| value.nil? || value == false || value == {} || value == [] }
+  end
+
   it "is the version this runner knows" do
     expect(fixture["kind"]).to eq("featurevisor.schemas-agreement")
-    expect(fixture["schemaVersion"]).to eq(1)
+    expect(fixture["schemaVersion"]).to eq(2)
     expect(fixture["cases"]).not_to be_empty
   end
 
   fixture["cases"].each_with_index do |test_case, index|
     it "case #{index}" do
-      datafile = { schemaVersion: "4", revision: "1", segments: {}, features: {}, variables: {}, schemas: test_case["schemas"] }
-      f = Featurevisor.create_featurevisor(datafile: JSON.generate(datafile), log_level: "fatal")
+      datafile = { schemaVersion: "4", revision: "1", segments: fixture["segments"], features: {}, variables: fixture["variables"],
+                   schemas: test_case["schemas"] }
+      f = Featurevisor.create_featurevisor(datafile: JSON.generate(datafile), context: test_case["context"].transform_keys(&:to_sym),
+                                           log_level: "fatal")
       handle = Featurevisor::Schemas.create(f).get("form")
       expect(handle.reads.sort).to eq(test_case["reads"].sort)
       test_case["values"].each_with_index do |expected, position|
-        where = "value #{position}: #{JSON.generate(test_case["schemas"])} #{JSON.generate(expected["value"])}"
-        given = Marshal.load(Marshal.dump(expected["value"]))
-        result = handle.validate(expected["value"])
-        expect(expected["value"]).to eq(given), "#{where} changed the value given"
-        wanted = expected["issues"].map { |issue| canonical(issue.merge("schema" => "form")) }.sort
-        expect(result.issues.map { |issue| portable(issue, message: true) }.sort).to eq(wanted), "#{where} issues"
-        expect(canonical(result.value)).to eq(canonical(expected["validated"])), "#{where} validated" if result.valid?
-        view = handle.with_input(expected["value"])
+        where = "value #{position}: #{JSON.generate(test_case["schemas"])} #{JSON.generate(test_case["context"])} #{JSON.generate(expected["value"])}"
+        value = Marshal.load(Marshal.dump(expected["value"]))
+        view = handle.with_input(value)
+        result = handle.validate(value)
+        expect(recorded(result.issues)).to eq(unordered(expected["issues"])), "#{where} issues"
+        if result.valid?
+          expect(canonical(result.value)).to eq(canonical(expected["validated"])), "#{where} validated"
+        else
+          flat = result.flattened.as_json
+          sorted = ->(fields) { fields.transform_values(&:sort) }
+          expect(flat["formErrors"].sort).to eq(expected["flat"]["formErrors"].sort), "#{where} form errors"
+          expect(canonical(sorted.call(flat["fieldErrors"]))).to eq(canonical(sorted.call(expected["flat"]["fieldErrors"]))), "#{where} field errors"
+          places = Featurevisor::Schemas.order_issues(result.issues, view).map(&:path)
+          expect(places.chunk_while { |one, other| one == other }.map(&:first)).to eq(expected["ordered"]), "#{where} ordered"
+        end
+        expect(value).to eq(expected["value"]), "#{where} changed the value given"
         expect(canonical(view.payload)).to eq(canonical(expected["payload"])), "#{where} payload"
-        expect(canonical("required" => view.progress.required, "missing" => view.progress.missing)).to eq(canonical(expected["progress"])), "#{where} progress"
-        expect(canonical(handle.starting_values(expected["value"]))).to eq(canonical(expected["startingValues"])), "#{where} starting values"
-        expected["fields"].each do |path, wanted_field|
+        expect(canonical(view.progress.as_json)).to eq(canonical(expected["progress"])), "#{where} progress"
+        expect(canonical(handle.starting_values(value))).to eq(canonical(expected["startingValues"])), "#{where} starting values"
+        expect(canonical(handle.from_form_data(expected["post"]))).to eq(canonical(expected["posted"])), "#{where} posted"
+        expected["fields"].each do |path, wanted|
           field = view.field(path)
-          object = field.render_as == "object"
-          got = { "constraints" => object ? field.field_constraints.transform_values { |value| constraints_of(value) } : constraints_of(field.constraints),
-                  "options" => object ? field.field_options.transform_values { |list| list.map(&:fields) } : field.options.map(&:fields),
-                  "renderAs" => field.render_as, "excluded" => field.excluded? }
-          %w[constraints options renderAs excluded].each do |name|
-            expect(canonical(got[name])).to eq(canonical(wanted_field[name])), "#{where} field #{path} #{name}"
-          end
-          expect(view.dependents(path).sort).to eq(wanted_field["dependents"].sort), "#{where} field #{path} dependents"
+          expect(canonical(said(field))).to eq(canonical(wanted.except("dependents", "issues"))), "#{where} field #{path}"
+          expect(handle.dependents(path).sort).to eq(wanted.fetch("dependents", []).sort), "#{where} field #{path} dependents"
+          issues = field.validate(value_at(value, path)).issues
+          expect(recorded(issues)).to eq(unordered(wanted.fetch("issues", []))), "#{where} field #{path} issues"
         end
       end
     end

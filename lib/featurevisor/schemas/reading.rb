@@ -46,7 +46,7 @@ module Featurevisor
         node = Engine.resolve_node(field, resolver)
         return false unless node.is_a?(Hash)
 
-        Derived.object_node?(node) || !Variants.variants_of(node, resolver).nil? ||
+        Derived.object_node?(node) ||
           (node = Derived.non_null_branch(node, resolver)).is_a?(Hash) && Derived.object_node?(node)
       end
 
@@ -171,7 +171,7 @@ module Featurevisor
         properties = Engine.named_fields(node[:properties], @resolver)
         additional = node[:additionalProperties]
         copy = nil
-        required = nil
+        empty = nil
         value.each do |key, given|
           field = properties.fetch(key, additional)
           next unless field.is_a?(Hash)
@@ -179,11 +179,7 @@ module Featurevisor
           # Whether the value is blank is asked before the field's node is resolved for what it says of blank.
           absent = (!@keep_excluded && field[:excluded] == true) || (Reading.blank?(given) && Engine.child(Engine.resolve_node(field, @resolver), :blank) == "absent")
           found = absent ? nil : read(field, given, depth)
-          # An optional object left with no values, as a form's untouched group is, is not there.
-          if !absent && properties.key?(key) && found.is_a?(Hash) && found.empty? && Reading.holds_object?(field, @resolver)
-            required ||= Engine.required_keys(node, value)
-            absent = !required.key?(key)
-          end
+          (empty ||= []) << key if !absent && properties.key?(key) && found.is_a?(Hash) && found.empty? && Reading.holds_object?(field, @resolver)
           next if !absent && Values.same_read?(found, given)
 
           copy ||= value.dup
@@ -191,7 +187,27 @@ module Featurevisor
           else copy[key] = found
           end
         end
+        untouched = empty && not_asked_for(node, copy || value, empty)
+        if untouched && !untouched.empty?
+          copy ||= value.dup
+          untouched.each { |key| copy.delete(key) }
+        end
         copy || value
+      end
+
+      # Of an object's keys whose own object holds nothing, as a form's untouched group does, those that nothing
+      # asks for, which are not there. One that is asked for is there, and so can bring others in turn.
+      def not_asked_for(node, value, empty)
+        held = value.reject { |key, _| empty.include?(key) }
+        left = empty
+        until left.empty?
+          required = Engine.required_keys(node, held)
+          asked, left = left.partition { |key| required.key?(key) }
+          break if asked.empty?
+
+          asked.each { |key| held[key] = value[key] }
+        end
+        left
       end
 
       def under(node, value, depth)

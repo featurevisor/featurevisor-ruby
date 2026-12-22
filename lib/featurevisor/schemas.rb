@@ -77,6 +77,7 @@ module Featurevisor
         Paths.format_path(path)
       end
 
+      # A copy with another message or mutation.
       def with(message: self.message, mutation: self.mutation)
         Issue.new(message, path, code, params, schema, mutation)
       end
@@ -149,6 +150,7 @@ module Featurevisor
         super("#{schema}: #{count}. #{issues.first&.message}".strip)
       end
 
+      # The issues by field, as a result's are.
       def flattened
         FLATTEN.call(issues)
       end
@@ -249,6 +251,7 @@ module Featurevisor
         new(value, fields.freeze)
       end
 
+      # What the choice is called, or nil when neither the schema nor the source says.
       def title
         fields["title"].is_a?(String) ? fields["title"] : nil
       end
@@ -262,6 +265,7 @@ module Featurevisor
         fields.to_json(*args)
       end
 
+      # Anything else said about the choice, such as option[:flag].
       def [](name)
         fields[name.to_s]
       end
@@ -297,10 +301,12 @@ module Featurevisor
         end
       end
 
+      # Validates a value against a schema, as its handle's validate does.
       def validate(key, value, context: nil)
         get(key).validate(value, context: context)
       end
 
+      # Whether validate finds no issue.
       def valid?(key, value, context: nil)
         get(key).valid?(value, context: context)
       end

@@ -142,13 +142,6 @@ module Featurevisor
           @scopes = scopes
           @title = title
         end
-
-        # The same place with other messages and another title, such as a node's own.
-        def worded(scopes, title)
-          copy = dup
-          copy.word(scopes, title)
-          copy
-        end
       end
 
       # The edition of the schemas it was worked out in, and the branch that takes each kind of value when no two take
@@ -1080,10 +1073,10 @@ module Featurevisor
         node.is_a?(Hash) && node[:mutations].is_a?(Array) && !node[:mutations].empty?
       end
 
-      # Which of a node's mutations match the value at it, as an id such as "0,2,".
       MAX_MATCHES = 32
 
-      # With a memo, a short list the validation keeps of node, value and id, it asks once for a node and a value.
+      # Which of a node's mutations match the value at it, as an id such as "0,2,". With a memo, a short list
+      # the validation keeps of node, value and id, it asks once for a node and a value.
       def matching_mutations(node, value, match, memo = nil)
         if memo
           memo.each { |held| return held[2] if held[1].equal?(value) && held[0].equal?(node) }
@@ -1397,8 +1390,11 @@ module Featurevisor
               own_scopes(field, at.mlevel + depth + 1, resolver, scopes)
             end
             title = parts.empty? ? at.lookup.title : title_of(field, resolver)
+            # An entry about the node itself is titled, and names its key, as the node's rules are.
+            list_title, value_key = at.lookup.list_title, at.value_key if parts.empty?
             target = Position.new(at.path + parts, lookup(at.lookup.mpath + parts, scopes, title,
-                                                          entry[:message].is_a?(String) ? entry[:message] : nil), nil)
+                                                          entry[:message].is_a?(String) ? entry[:message] : nil,
+                                                          list_title, value_key), nil)
             # The entry's own params, read only now that it reports, never over refine or title.
             params = entry[:params].is_a?(Hash) ? entry_params(entry[:params], value, run.read) : {}
             report(run, target, "refine", params.merge(refine: entry[:key]))

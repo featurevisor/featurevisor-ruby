@@ -211,11 +211,6 @@ module Featurevisor
         end
       end
 
-      # The value as validating reads it: the value itself when it is plain, and else its plain copy.
-      def read_as_given(value)
-        plain?(value) ? value : plain(value)
-      end
-
       # A number as JavaScript writes it: 2 for 2.0, 0.0001, 1e+21. The digits are the shortest that read
       # back as the same double, which Float#to_s gives, placed as JavaScript places them.
       def number_text(value)
@@ -256,11 +251,6 @@ module Featurevisor
         when Hash then "{#{value.map { |key, item| "#{JSON.generate(key.to_s)}:#{stringify(item)}" }.join(",")}}"
         else JSON.generate(value.to_s)
         end
-      end
-
-      # A key of a schema node, which the SDK decodes as a symbol.
-      def child(node, key)
-        node.is_a?(Hash) ? node[key.to_sym] : nil
       end
 
       # The key's value in a value being validated, whose keys are text, or ABSENT for anything else.

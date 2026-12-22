@@ -19,7 +19,6 @@ module Featurevisor
       # How deep a value read from names is settled, since a name can lead through a schema that comes back to
       # itself as far as its length allows.
       MAX_DEPTH = 1024
-      # How many steps a name can have. A request chooses its names, and none of a form's goes deeper.
       ABSENT = Values::ABSENT
       # Where a name leads, with its node as a form reads its text.
       Found = Struct.new(:node)
@@ -310,11 +309,6 @@ module Featurevisor
       # A node as a form reads its text: with what its keywords read answered, such as a list of choices.
       def described(node, read, around)
         read && node.is_a?(Hash) && !Keywords.read_keywords(node).empty? ? Keywords.describe_node(node, read, around) : node
-      end
-
-      # What a handle's schema reads from the names and texts of form data, in the order given.
-      def read(node, data, resolver)
-        read_entries(node, entries_of(data), resolver, Store::Walk.new(ABSENT, 0, ->(each, _value) { each }, false)).first
       end
 
       # Each name is found as validating walks to it: every row and open value under the mutations its own value

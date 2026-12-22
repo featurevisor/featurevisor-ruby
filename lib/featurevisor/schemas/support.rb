@@ -279,7 +279,7 @@ module Featurevisor
         steps[from..].each do |step|
           return nil unless node.is_a?(Hash)
 
-          node = Values.child(node, step)
+          node = node[step.to_sym]
         end
         node.is_a?(Hash) ? node : nil
       end

@@ -742,6 +742,7 @@ A `Featurevisor::Schemas::Error` has the schema's key in `schema`, its `issues` 
 
 ```ruby
 class SignUpsController < ApplicationController
+  # s is a method of your application's that gives its schemas instance
   def create
     value = s.parse('signUp', params.to_unsafe_h)
 
@@ -850,10 +851,10 @@ A handle is stable and reads the current datafile whenever it is used. Keep one 
 | `excluded?`                                 | Whether the field [does not apply](#leave-out-what-does-not-apply) now                                                 |
 | `payload`                                   | With an input, that input [as the rules read it](#leave-out-what-does-not-apply)                                       |
 | `progress`                                  | The fields required now, and those [without a value](#show-what-is-left)                                               |
-| `reads`                                     | The fields its rules' conditions read                                                                                  |
+| `reads`                                     | The fields its rules and checks in code read                                                                           |
 | `dependents(path)`                          | The fields to [validate again](#validate-again-at-the-right-time) when one changes                                     |
 | `version`                                   | Text that changes when the same value could [validate otherwise](#validate-again-at-the-right-time)                    |
-| `subscribe { }`                             | A call when a [new datafile](#listen-for-changes) changes the schema                                                   |
+| `subscribe { }`                             | A call when `version` [changes](#listen-for-changes)                                                                   |
 | `schema_hash`                               | Text the build writes, which changes with the schema or what its conditions read                                       |
 | `key`, `path`, `name`                       | The schema's key, and the field's path and own name                                                                    |
 
@@ -881,7 +882,6 @@ sign_up.field_constraints.transform_values(&:as_json)
 #   'taxId' => {},
 #   'referredBy' => { 'minLength' => 2 },
 #   'invites' => { 'multiple' => true },
-#   ...and the fields of address, such as 'address.city'
 # }
 
 sign_up.field('displayName').constraints
@@ -971,7 +971,7 @@ It checks nothing and changes nothing you give it, though the values you saved c
 
 ### Follow the values typed so far
 
-A handle's constraints and choices describe the schema's own rules, with the mutations that always apply. `with_input(input)` gives the same handle with an input, such as a form's values, and the [mutations](https://featurevisor.com/docs/schemas/mutations/) that match it applied. A tax ID then shows as required once a business account is chosen, before anything is sent:
+Without an input, a handle's constraints and choices apply only the mutations whose conditions read none, answered with the instance's context. `with_input(input)` gives the same handle with an input, such as a form's values, and the [mutations](https://featurevisor.com/docs/schemas/mutations/) that match it applied. A tax ID then shows as required once a business account is chosen, before anything is sent:
 
 ```ruby
 values = {
@@ -987,7 +987,7 @@ Every member follows the input, at every depth: `constraints`, `options`, `rende
 
 A limit looked up by another field waits while that field has no value, null included: the form is not filled in yet, so the keyword is left out and nothing is reported, whatever `ifMissing` says, unless it gives a `value`, which is used.
 
-A handle outside a view describes the schema with the mutations whose conditions read no input, answered with the instance's context, so a rollout's or a country's rules show without an input. A mutation whose conditions read the input applies only in a view. Make one where you render rather than keeping one. A view follows the instance's context too, so after `f.set_context({ plan: 'paid' })` its `constraints` give the display name a `max_length` of 80, from the `longerNames` mutation. `reads` lists the fields that the conditions of a handle's mutations and issues read, so a form can render again only when one of them changes. For `signUp`, that is `['accountType', 'country', 'confirmEmail', 'email', 'displayName', 'invites[].admin']`.
+A mutation whose conditions read the input applies only in a view. Make one where you render rather than keeping one. A view follows the instance's context too, so after `f.set_context({ plan: 'paid' })` its `constraints` give the display name a `max_length` of 80, from the `longerNames` mutation. `reads` lists the fields that the conditions of a handle's mutations and issues read, so a form can render again only when one of them changes. For `signUp`, that is `['accountType', 'country', 'confirmEmail', 'email', 'displayName', 'invites[].admin']`.
 
 ### Leave out what does not apply
 
@@ -1026,7 +1026,7 @@ progress.required # ['email', 'confirmEmail', 'displayName', 'country', 'account
 progress.missing  # ['email', 'confirmEmail', 'country', 'taxId']
 ```
 
-`progress` counts the fields that take a value, never an object: a required object's own required fields count instead, whether it holds a value yet or not. A field is missing when it has no value, when it is a list with nothing in it, or when its value is no longer one of its choices, those a keyword reads included, such as a list a lookup gives for the country chosen. Within an object, the fields come in the order `required` lists them, then those `dependentRequired` brings, then what the fields hold, by field name in order of code points, and rows by index.
+`progress` counts the fields that take a value, never an object: a required object's own required fields count instead, whether it holds a value yet or not. A field is missing when it has no value, when it is a list with nothing in it, or when its value is no longer one of its choices, those a keyword reads included, such as a list a lookup gives for the country chosen. Within an object, the fields come in the order `required` lists them, then those `dependentRequired` brings, then what the fields hold, by field name in order of code points, rows by index, and an open object's other keys by name. A schema that holds itself counts at every depth the values reach.
 
 ### Validate again at the right time
 
@@ -1037,6 +1037,8 @@ sign_up.dependents('accountType')    # ['taxId']
 sign_up.dependents('email')          # ['confirmEmail', 'displayName']
 sign_up.dependents('invites.2.admin') # ['invites.2.name']
 ```
+
+A row's field gives that row's fields, and a key of an object that takes any key gives that key's, so `labels.nl.text` answers `labels.nl.note`.
 
 A change to a field also changes what it sits in, and a change to a group or a list changes everything inside it. So a check that reads `lines` is a dependent of `lines.0.qty`, and a rule that asks whether `other` exists is one of `other.city`, since filling the city in is what makes the group exist. `dependents` gives what reads the path itself, then what reads around it, the nearest group first, then what reads a field inside it, then what checks in code read there. It leaves out the fields at or inside the path, since validating the path covers them. For `invites.0`, a unique email check still gives `invites[].email`, since it names the other rows, and a dependent such as `invites.0.name` is left out. The fields of an object its parent always requires do not list each other, since an object that is required is there whatever its fields hold.
 
@@ -1278,7 +1280,7 @@ A schemas instance reports through the same [diagnostics](#diagnostics), so a sc
 | `schema_keyword_unsupported` | The schema has a rule or a `format` this release of the package does not know, which a newer package wrote, or conditions with a construct the SDK does not read, such as an operator from a newer release, under `keyword: 'conditions'` with the `construct` in its details. Upgrade the gem, or keep it out of what the target delivers |
 | `schema_read_skipped`        | `ifMissing: skip` let a value pass without its limit, at `debug`                                                                                                                                                                                                                                                                           |
 
-Each but the last fails the value closed, with the issue [Read the issues](#read-the-issues) lists for it. They are reported once until the next datafile, for each schema and what went wrong in it. `schema_read_skipped` is reported every time, so telemetry can count what passed without its limit. The `schema_check_error` `details` hold `schemaKey`, `check`, the check's key, and `path`, the check's path as written or an empty string. The `schema_reference_depth` message reads `Schema "tree" fails the value closed, since its references nest more than 128 deep in the value, or come back to it at the same value.`
+Each but the last fails the value closed, with the issue [Read the issues](#read-the-issues) lists for it. They are reported once until the next datafile, for each schema and what went wrong in it. `schema_read_skipped` is reported every time, so telemetry can count what passed without its limit. `schema_pattern_unsupported` holds only the `pattern` and is reported once for each pattern. The `schema_check_error` `details` hold `schemaKey`, `check`, the check's key, and `path`, the check's path as written or an empty string. The `schema_reference_depth` message reads `Schema "tree" fails the value closed, since its references nest more than 128 deep in the value, or come back to it at the same value.`
 
 ## Close
 

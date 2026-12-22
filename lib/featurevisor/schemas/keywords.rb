@@ -19,9 +19,9 @@ module Featurevisor
 
       module_function
 
-      # The keywords of a node that read their value, since no keyword that can be one holds a map otherwise.
       NONE = [].freeze
 
+      # The keywords of a node that read their value, since no keyword that can be one holds a map otherwise.
       # Most nodes read nothing, which allocates nothing.
       def read_keywords(node)
         found = nil

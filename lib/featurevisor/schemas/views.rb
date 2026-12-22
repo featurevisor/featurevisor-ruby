@@ -604,6 +604,8 @@ module Featurevisor
           next(seen.include?(key) ? found : own_fields.call(Engine.reference_of(current, resolver), seen + [key], found)) if key.is_a?(String)
 
           current[:properties].each_key { |name| found[name.to_s] = true } if current[:properties].is_a?(Hash)
+          # An open object can require a key it does not list.
+          current[:required].each { |name| found[name] = true if name.is_a?(String) } if current[:required].is_a?(Array)
           current[:oneOf].each { |branch| own_fields.call(branch, seen, found) } if current[:oneOf].is_a?(Array)
           found
         end
@@ -670,37 +672,23 @@ module Featurevisor
         index.transform_values!(&:keys)
       end
 
-      # A path as reads_of writes it, with [] for every index, and the indexes it held in order.
+      # A path as reads_of writes it, with [] for every index.
       def canonical_read(steps)
-        path = +""
-        indexes = []
-        steps.each do |step|
-          case step.kind
-          when :key then path = join_key(path, step.key)
-          when :values then path = join_read(path, "*")
-          else
-            path = "#{path}[]"
-            indexes << step.index if step.kind == :index
-          end
-        end
-        [path, indexes]
+        Paths.format_steps(steps.map { |step| step.kind == :index ? Paths::ITEMS : step })
       end
 
-      # A dependent's path for a form library, with the indexes of the field that changed where the two share
-      # a list, so a row's dependents are that row's: items[].price for items.2.room is items.2.price. A list
-      # they do not share keeps [].
-      def place_indexes(dependent, changed, indexes)
-        parts = dependent.split("[]", -1)
-        changed_parts = changed.split("[]", -1)
-        out = parts[0]
-        (1...parts.length).each do |list|
-          # The same list in both, reached by the same fields, and an index the change names.
-          shared = list - 1 < indexes.length && parts[0...list].join("[]") == changed_parts[0...list].join("[]")
-          return "#{out}[]#{parts[list..].join("[]")}" unless shared
-
-          out = "#{out.empty? ? "" : "#{out}."}#{indexes[list - 1]}#{parts[list]}"
+      # A dependent's path for a form library, by the row and the key of the field that changed where the two
+      # share a list or an open object, so a row's dependents are that row's: items[].price for items.2.room is
+      # items.2.price, and labels.*.note for labels.nl.text is labels.nl.note. What they do not share keeps []
+      # and *. read is what the change was found by, as reads_of writes it.
+      def place_dependent(dependent, read, changed)
+        read_steps = Paths.parse(read)
+        shared = true
+        placed = Paths.parse(dependent).each_with_index.map do |step, at|
+          shared &&= at < changed.length && step == read_steps[at]
+          shared ? changed[at] : step
         end
-        out
+        Paths.format_steps(placed)
       end
 
       # Whether a value is one of a field's choices now, or the field has none. A list of choices is, while one of
@@ -714,12 +702,16 @@ module Featurevisor
       end
 
       # The fields required now in a value, by dots with each row's index, with each node's matching
-      # mutations applied for the value at it, inside the objects and rows the value holds, and those of them
-      # without a value. A field that is absent is missing, as validation reads it.
+      # mutations applied for the value at it, inside the objects, open keys and rows the value holds, and those
+      # of them without a value. A field that is absent is missing, as validation reads it.
       def progress_of(node, value, adjust, resolver, read = nil)
         required = []
         missing = []
-        visit = lambda do |current, at, held, seen|
+        # seen is the schemas followed at this place in the value, which going deeper into it starts again, so a
+        # schema that holds itself counts at every depth, as far as validating follows one.
+        visit = lambda do |current, at, held, depth = 0, seen = []|
+          next if depth > Engine::MAX_REFERENCE_DEPTH
+
           resolved = adjust.call(current, held)
           followed = seen.dup
           while resolved.is_a?(Hash) && resolved[:schema].is_a?(String)
@@ -738,13 +730,13 @@ module Featurevisor
             Variants.variant_for(each, held, resolver) || (each[:oneOf].is_a?(Array) ? Engine.sole_branch(each, held, resolver) : nil)
           end
           branch = inner.call(resolved)
-          next visit.call(branch, at, held, followed) if branch
+          next visit.call(branch, at, held, depth, followed) if branch
           next unless resolved.is_a?(Hash)
 
           if held.is_a?(Array)
             next unless resolved.key?(:items)
 
-            held.each_with_index { |item, position| visit.call(resolved[:items], join_read(at, position.to_s), item, followed) }
+            held.each_with_index { |item, position| visit.call(resolved[:items], join_read(at, position.to_s), item, depth + 1) }
             next
           end
           next unless held.is_a?(Hash)
@@ -769,13 +761,17 @@ module Featurevisor
             child = Values.child_of(held, name)
             field = properties[name]
             if !child.equal?(ABSENT)
-              visit.call(field, join_key(at, name), child, followed)
+              visit.call(field, join_key(at, name), child, depth + 1)
             elsif keys.key?(name) && !(field.is_a?(Hash) && field[:excluded] == true) && Reading.holds_object?(field, resolver)
-              visit.call(field, join_key(at, name), {}, followed)
+              visit.call(field, join_key(at, name), {}, depth + 1, followed)
             end
           end
+          additional = resolved[:additionalProperties]
+          next unless additional.is_a?(Hash)
+
+          (held.keys - properties.keys).sort.each { |name| visit.call(additional, join_key(at, name), held[name], depth + 1) }
         end
-        visit.call(node, "", value, [])
+        visit.call(node, "", value)
         Schemas::Progress.new(required, missing)
       end
     end

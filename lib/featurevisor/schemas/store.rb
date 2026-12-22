@@ -72,8 +72,7 @@ module Featurevisor
           close
           raise ArgumentError, "featurevisor-schemas needs a featurevisor gem whose modules can read datafile sections"
         end
-        # Validations answer through every module phase since the evaluation contract, which
-        # renamed the earlier evaluate to read, so a gem from before has no read.
+        # Validations answer through every module phase, which a gem has when it has read.
         unless captured[:read]
           close
           raise ArgumentError, "featurevisor-schemas needs a featurevisor gem whose modules answer package evaluations, " \
@@ -107,9 +106,7 @@ module Featurevisor
       end
 
       # A schema's node, without compiling it, for what reads a node: references, annotations and messages.
-      def node(key)
-        entry(key)
-      end
+      alias node entry
 
       # The schema's node and validator. Compiling reads only the nodes of the schemas it references,
       # so a schema that references itself compiles.
@@ -158,7 +155,6 @@ module Featurevisor
         @mutex.synchronize { current_caches && ((held(node) || (@kept[node] = {}))[kind] = value) }
       end
 
-      # What a schema's rules say of it, worked out once per datafile and asked on every validation.
       # A number that changes when any schema does, whatever revision the datafile gives, since what is kept of
       # one schema can rest on those it references. Nothing is compared while the SDK counts no change.
       def edition
@@ -179,6 +175,7 @@ module Featurevisor
         end
       end
 
+      # What a schema's rules say of it, worked out once per datafile and asked on every validation.
       def fact(name, key)
         by_key = (@facts[name] ||= {})
         # Read before the entry, so an older entry is never kept as the newer count's.
@@ -357,7 +354,7 @@ module Featurevisor
       end
 
       # Whether this is the first report of the id in the current datafile. What was reported is
-      # forgotten when the datafile's revision changes.
+      # forgotten when a datafile is set.
       def once?(id)
         @mutex.synchronize do
           # Keys a request names can be anything, so what is remembered is bounded, and told again past it.
@@ -623,6 +620,15 @@ module Featurevisor
           yield index, node if block_given?
         end
         Location.new(node, mpath, scopes, value, required, dependent_on, around, excluded, open, read_only)
+      end
+
+      # A path's steps with * for each key an open object does not list, as the paths of what rules read name
+      # one. A path the schema does not describe is as it was.
+      def self.with_open_keys(steps, root, resolver)
+        found = locate(resolver, root, steps)
+        return steps unless found&.mpath&.include?("*")
+
+        steps.zip(found.mpath).map { |step, at| at == "*" && step.kind == :key && step.key != "*" ? Paths::VALUES : step }
       end
     end
   end

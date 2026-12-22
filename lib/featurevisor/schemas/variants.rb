@@ -88,7 +88,11 @@ module Featurevisor
           options[(branch.value.is_a?(String) ? branch.value : Values.stringify(branch.value)).to_sym] = said unless said.empty?
         end
         own = shared.is_a?(Hash) ? shared : {}
-        choice = (fields_of(found.branches.first.node)[key] || {}).merge(own).merge(
+        # Followed, since a reference left in would lead to the first branch's constant for every branch.
+        first = fields_of(found.branches.first.node)[key]
+        rules = Engine.follow_node(first, resolver) || {}
+        messages = (rules[:messages] || {}).merge(first[:messages] || {})
+        choice = rules.merge(messages: messages).merge(own).merge(
           enum: found.branches.map(&:value),
           annotations: { options: options }.merge(own[:annotations] || {})
         )
@@ -116,7 +120,7 @@ module Featurevisor
         # The node's own messages, mutations and issues apply around its variants, and a branch's inside it.
         %i[oneOf messages issues].each { |keyword| settled[keyword] = branch[keyword] unless branch[keyword].nil? }
         if branch[:mutations].is_a?(Array)
-          shared = settled.merge(required: listed.call([found.key], node[:required]))
+          shared = listed.call([found.key], node[:required])
           settled[:mutations] = branch[:mutations].map do |mutation|
             mutation.merge(operations: mutation[:operations].map { |each| beside(each, node, shared) })
           end
@@ -126,7 +130,7 @@ module Featurevisor
 
       # A branch's operation on the variant it is part of. One that sets or removes a whole list or map of
       # the branch's, such as its required, leaves what the node shares in place, and says which keys are its own.
-      def beside(operation, node, shared)
+      def beside(operation, node, required)
         path = operation[:path]
         op = operation[:op]
         return operation unless path.is_a?(Array) && path.length == 1 && %w[set remove].include?(op)
@@ -135,7 +139,7 @@ module Featurevisor
         value = operation[:value]
         case keyword
         when "required"
-          { op: "set", path: path, value: shared[:required] + (value.is_a?(Array) ? value : []), own: value.is_a?(Array) ? value : [] }
+          { op: "set", path: path, value: required + (value.is_a?(Array) ? value : []), own: value.is_a?(Array) ? value : [] }
         when "properties", "dependentRequired"
           { op: "set", path: path, value: (node[keyword.to_sym] || {}).merge(value.is_a?(Hash) ? value : {}),
             own: value.is_a?(Hash) ? value.keys.map(&:to_s) : [] }
@@ -155,20 +159,21 @@ module Featurevisor
         settled_at(node, entry, chosen(entry.found, value), resolver)
       end
 
-      # The first variant that has a field, for a path in a schema that no value has chosen a variant of.
+      # The first variant that has a field the variants do not share, for a path no value has chosen one for.
       def variant_with(node, key, resolver)
         entry = known_of(node, resolver)
         return nil unless entry&.found
 
         name = key.to_sym
-        shared = key == entry.found.key || fields_of(node).key?(name)
-        index = shared ? -1 : (entry.found.branches.index { |branch| fields_of(branch.node).key?(name) } || -1)
+        index = entry.found.branches.index { |branch| fields_of(branch.node).key?(name) } || -1
         settled_at(node, entry, index, resolver)
       end
 
       # The variants no value has chosen, whose additionalProperties says only that nobody can tell an extra key yet,
       # not that any key is a field.
       UNCHOSEN = ObjectSpace::WeakMap.new
+      SETTLING = Mutex.new
+      private_constant :SETTLING
 
       def unchosen?(node)
         UNCHOSEN.key?(node)
@@ -181,7 +186,7 @@ module Featurevisor
         # Two threads may settle one variant, and the first to store it wins, so every caller gets the same object.
         made = settle(node, entry.found, index, resolver)
         UNCHOSEN[made] = true if index == -1
-        entry.settled[index] ||= made
+        SETTLING.synchronize { entry.settled[index] ||= made }
       end
 
       # Whether a field belongs to one of a node's variants, rather than to them all.
